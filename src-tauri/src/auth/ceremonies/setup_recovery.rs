@@ -120,7 +120,6 @@ pub async fn setup_recovery(
 
 #[cfg(test)]
 mod tests {
-    use super::super::helpers::*;
     use super::super::test_support::*;
     use super::*;
     use base64::Engine;

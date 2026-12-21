@@ -320,7 +320,6 @@ fn map_manifest_backup_sync_error(error: ManifestBackupSyncError) -> Authenticat
 
 #[cfg(test)]
 mod tests {
-    use super::super::helpers::*;
     use super::super::test_support::*;
     use super::*;
     use base64::Engine;

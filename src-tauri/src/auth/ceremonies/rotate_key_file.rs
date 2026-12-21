@@ -199,7 +199,6 @@ pub async fn rotate_key_file(
 
 #[cfg(test)]
 mod tests {
-    use super::super::helpers::*;
     use super::super::test_support::*;
     use super::*;
     use async_trait::async_trait;
