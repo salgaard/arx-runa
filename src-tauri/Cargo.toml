@@ -61,7 +61,7 @@ secrecy = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 # --- Storage (design.md Backend Storage table — Phase 3+) ---
-rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 hex = "0.4"
