@@ -3,6 +3,9 @@ name: Security Audit
 on:
   pull_request:
     branches: [master, development]
+  # Catches newly disclosed CVEs in dependencies even when no code has been pushed.
+  schedule:
+    - cron: "0 3 * * 0" # weekly Sunday 03:00 UTC
   # Run by hand from the Actions tab to check for newly disclosed CVEs.
   workflow_dispatch:
 
