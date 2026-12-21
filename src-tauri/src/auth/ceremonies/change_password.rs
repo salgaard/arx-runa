@@ -182,7 +182,6 @@ pub async fn change_password(
 
 #[cfg(test)]
 mod tests {
-    use super::super::helpers::*;
     use super::super::test_support::*;
     use super::*;
     use async_trait::async_trait;
