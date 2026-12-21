@@ -159,6 +159,16 @@ jobs:
                 path="${artifact//\\//}"
                 [ -d "$path" ] && continue
                 [ "$(basename "$path")" = "latest.json" ] && continue
+                # latest.json links to the macOS updater bundle as "*_universal.app.tar.gz"
+                # (tauri-action's name for it), but the file on disk has no "_universal".
+                case "$path" in
+                  *.app.tar.gz | *.app.tar.gz.sig)
+                    name="$(basename "$path")"
+                    renamed="$RUNNER_TEMP/${name/.app.tar.gz/_universal.app.tar.gz}"
+                    cp "$path" "$renamed"
+                    path="$renamed"
+                    ;;
+                esac
                 gh release upload "$TAG" "$path" --repo "$REPO" --clobber
               done
 
