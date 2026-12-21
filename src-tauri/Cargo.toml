@@ -44,7 +44,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 regex = "1"
 tauri-plugin-shell = "2"
-tauri-plugin-updater = "2"
+tauri-plugin-updater = "2.14.1"
 
 # --- Cryptography (design.md Backend Cryptography table — Phase 1+) ---
 chacha20poly1305 = "0.10"
@@ -61,7 +61,7 @@ secrecy = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 # --- Storage (design.md Backend Storage table — Phase 3+) ---
-rusqlite = { version = "0.39", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 hex = "0.4"
