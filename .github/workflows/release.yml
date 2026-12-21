@@ -104,7 +104,8 @@ jobs:
             chmod +x src-tauri/bin/rclone-x86_64-unknown-linux-gnu
           elif [[ "$RUNNER_OS" == "Windows" ]]; then
             curl -fsSL "https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-windows-amd64.zip" -o rclone.zip
-            unzip -j rclone.zip "*/rclone.exe" -d src-tauri/bin
+            # The Windows runner image no longer ships unzip; use the built-in bsdtar.
+            "$SYSTEMROOT/System32/tar.exe" -xf rclone.zip --strip-components=1 -C src-tauri/bin "*/rclone.exe"
             mv src-tauri/bin/rclone.exe "src-tauri/bin/rclone-x86_64-pc-windows-msvc.exe"
           elif [[ "$RUNNER_OS" == "macOS" ]]; then
             curl -fsSL "https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-osx-arm64.zip" -o rclone-arm.zip
