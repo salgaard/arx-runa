@@ -1,8 +1,7 @@
 name: CI
 
+# PRs only: master only changes through PRs, so a run after merge would repeat the same tests.
 on:
-  push:
-    branches: [master]
   pull_request:
     branches: [master]
 
