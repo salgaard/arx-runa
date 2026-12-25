@@ -146,6 +146,8 @@ async function openTestVault(browser) {
   if (!targetCard) {
     throw new Error(`Test vault card not found: ${TEST_VAULT_NAME}`);
   }
+  // A message in the top right corner can cover the card for a few seconds.
+  await targetCard.waitForClickable({ timeout: 10000 });
   await targetCard.click();
 }
 
@@ -177,7 +179,7 @@ async function unlockExistingVault(browser) {
  */
 async function lockVault(browser) {
   const lockBtn = await browser.$('[data-testid="lock-button"]');
-  await lockBtn.waitForExist({ timeout: 5000 });
+  await lockBtn.waitForClickable({ timeout: 10000 });
   await lockBtn.click();
 
   await browser.waitUntil(

@@ -104,7 +104,8 @@ describe("Loading states: vault creation", function () {
     // Vault is unlocked from the previous test. Trigger a sync and check the
     // button state transitions correctly.
     const syncBtn = await browser.$('[data-testid="sync-button"]');
-    await syncBtn.waitForExist({ timeout: 10000 });
+    // The message about the new vault covers the button for a few seconds.
+    await syncBtn.waitForClickable({ timeout: 10000 });
 
     // Only check if there is something to sync or if sync is available.
     const isDisabledBefore = await syncBtn.getAttribute("disabled");
