@@ -232,7 +232,8 @@ In the interactive config wizard:
 
 1. Choose **n** → new remote. Name it anything (e.g. `gdrive-test`).
 2. Choose **Google Drive** from the storage type list.
-3. Leave Client ID and Secret blank (uses rclone's built-in credentials).
+3. Leave Client ID and Secret blank (uses rclone's built-in credentials). rclone 1.75 and newer then asks
+   whether to keep using the shared client ID: answer **y**.
 4. Follow the browser OAuth flow.
 5. When done, open the rclone config file and find the `[gdrive-test]` section:
    - Windows: `%APPDATA%\rclone\rclone.conf`
