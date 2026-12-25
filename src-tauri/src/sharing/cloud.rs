@@ -17,6 +17,7 @@ use crate::crypto::{
 };
 use crate::sharing::error::SharingError;
 use crate::sharing::packages::create_share_package;
+use crate::sharing::received_remote::{DriveScope, ReceivedRemote, b2_remote, drive_remote};
 use crate::sharing::store::{FileShareSnapshot, ShareRecord, SharingStore};
 use crate::sharing::types::ContactId;
 use crate::storage::CloudTransport;
@@ -381,36 +382,8 @@ async fn build_b2_share_transport(
     endpoint: &serde_json::Value,
     conf_path: &Path,
 ) -> Result<crate::storage::cloud::RcloneTransport, SharingError> {
-    let key_id = endpoint
-        .get("key_id")
-        .and_then(|v| v.as_str())
-        .ok_or(SharingError::InvalidSharePackage)?;
-    let app_key = endpoint
-        .get("application_key")
-        .and_then(|v| v.as_str())
-        .ok_or(SharingError::InvalidSharePackage)?;
-    let bucket = endpoint
-        .get("bucket")
-        .and_then(|v| v.as_str())
-        .ok_or(SharingError::InvalidSharePackage)?;
-    let path_prefix = endpoint
-        .get("path_prefix")
-        .and_then(|v| v.as_str())
-        .ok_or(SharingError::InvalidSharePackage)?;
-
-    let conf_content = format!("[arxshare-dl]\ntype = b2\naccount = {key_id}\nkey = {app_key}\n");
-    tokio::fs::write(conf_path, conf_content.as_bytes())
-        .await
-        .map_err(|e| SharingError::CloudOperation(format!("temp conf write failed: {e}")))?;
-
-    let remote_root = format!("arxshare-dl:{bucket}/{}", path_prefix.trim_end_matches('/'));
-    Ok(
-        crate::storage::cloud::RcloneTransport::new_for_share_download(
-            bin.to_path_buf(),
-            conf_path.to_path_buf(),
-            remote_root,
-        ),
-    )
+    let remote = b2_remote("arxshare-dl", endpoint)?;
+    write_share_download_config(bin, conf_path, remote).await
 }
 
 /// Writes a temporary rclone conf and builds an `RcloneTransport` for a Google Drive shared download.
@@ -419,25 +392,17 @@ async fn build_gdrive_share_transport(
     endpoint: &serde_json::Value,
     conf_path: &Path,
 ) -> Result<crate::storage::cloud::RcloneTransport, SharingError> {
-    let folder_id = endpoint
-        .get("folder_id")
-        .and_then(|v| v.as_str())
-        .ok_or(SharingError::InvalidSharePackage)?;
-    let sa_json_raw = endpoint
-        .get("sa_credentials_json")
-        .and_then(|v| v.as_str())
-        .ok_or(SharingError::InvalidSharePackage)?;
-    let sa_json_compact = serde_json::from_str::<serde_json::Value>(sa_json_raw)
-        .ok()
-        .and_then(|v| serde_json::to_string(&v).ok())
-        .ok_or(SharingError::InvalidSharePackage)?;
+    let remote = drive_remote("arxshare-gdl", DriveScope::ReadOnly, endpoint)?;
+    write_share_download_config(bin, conf_path, remote).await
+}
 
-    let conf_content = format!(
-        "[arxshare-gdl]\ntype = drive\nscope = drive.readonly\n\
-         service_account_credentials = {sa_json_compact}\n\
-         root_folder_id = {folder_id}\n"
-    );
-    tokio::fs::write(conf_path, conf_content.as_bytes())
+/// Writes the rclone conf of a validated remote and returns a transport that uses it.
+async fn write_share_download_config(
+    bin: &Path,
+    conf_path: &Path,
+    remote: ReceivedRemote,
+) -> Result<crate::storage::cloud::RcloneTransport, SharingError> {
+    tokio::fs::write(conf_path, remote.config.as_bytes())
         .await
         .map_err(|e| SharingError::CloudOperation(format!("temp conf write failed: {e}")))?;
 
@@ -445,7 +410,7 @@ async fn build_gdrive_share_transport(
         crate::storage::cloud::RcloneTransport::new_for_share_download(
             bin.to_path_buf(),
             conf_path.to_path_buf(),
-            "arxshare-gdl:".to_owned(),
+            remote.root,
         ),
     )
 }

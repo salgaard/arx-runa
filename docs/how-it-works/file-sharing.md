@@ -27,6 +27,8 @@ The result is a **share package** — a small file (`.arxshare`) that contains:
 
 You deliver the share package the same way you exchanged public keys: out-of-band, through a channel of your choosing.
 
+Arx Runa cannot prove who made a share package. Anyone who has your public key can create one for you, so only import packages from people you trust, received through a channel you trust.
+
 ```mermaid
 sequenceDiagram
     participant Owner as Owner (Arx Runa)

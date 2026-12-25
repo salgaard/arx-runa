@@ -1204,7 +1204,7 @@ fn read_node(row: &rusqlite::Row<'_>) -> Result<Node, rusqlite::Error> {
         })?),
         None => None,
     };
-    let node_type = NodeType::try_from(node_type_text.as_str()).map_err(|error| {
+    let node_type = node_type_text.parse::<NodeType>().map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(
             2,
             rusqlite::types::Type::Text,
@@ -1406,7 +1406,7 @@ impl MetadataStore for SqlCipherMetadataStore {
                     .optional()
                     .map_err(StorageError::from_rusqlite)?
                     .map(|value| {
-                        NodeType::try_from(value.as_str()).map_err(|_| {
+                        value.parse::<NodeType>().map_err(|_| {
                             StorageError::Database("invalid node_type stored for chunk node".to_owned())
                         })
                     })
