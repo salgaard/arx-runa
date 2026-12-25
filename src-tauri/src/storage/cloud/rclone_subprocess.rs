@@ -90,6 +90,10 @@ fn classify_non_zero_exit(
     stderr_raw: &str,
     stderr_sanitised: &str,
 ) -> Result<String, CloudTransportError> {
+    if let Some(activation_url) = google_drive_activation_url(stderr_raw) {
+        tracing::warn!("the Google Drive API is turned off for this client ID");
+        return Err(CloudTransportError::GoogleDriveApiDisabled { activation_url });
+    }
     if is_authentication_failure(stderr_raw) {
         tracing::warn!(
             exit_code = exit_code,
@@ -109,6 +113,26 @@ fn classify_non_zero_exit(
     Err(CloudTransportError::RcloneProcessFailed {
         exit_code,
         stderr_sanitised: stderr_sanitised.to_owned(),
+    })
+}
+
+/// Returns the page for turning on the Google Drive API if Google says that it is off.
+///
+/// Only the project number is taken from the message, so the address is always Google's.
+fn google_drive_activation_url(stderr_raw: &str) -> Option<String> {
+    const PAGE: &str =
+        "https://console.developers.google.com/apis/api/drive.googleapis.com/overview";
+    if !stderr_raw.contains("SERVICE_DISABLED") && !stderr_raw.contains("accessNotConfigured") {
+        return None;
+    }
+    let project: String = stderr_raw
+        .split_once("overview?project=")
+        .map(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect())
+        .unwrap_or_default();
+    Some(if project.is_empty() {
+        PAGE.to_owned()
+    } else {
+        format!("{PAGE}?project={project}")
     })
 }
 
@@ -135,7 +159,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use super::run_rclone;
+    use super::{classify_non_zero_exit, run_rclone};
     use crate::storage::cloud::CloudTransportError;
 
     #[cfg(unix)]
@@ -152,6 +176,25 @@ mod tests {
     #[cfg(windows)]
     fn fixture_binary() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_rclone.cmd")
+    }
+
+    #[test]
+    fn test_disabled_google_drive_api_tells_the_user_where_to_turn_it_on() {
+        let stderr = r#"CRITICAL: Failed to create file system for "a:b": googleapi: Error 403: Google Drive API has not been used in project 123456789 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=123456789 then retry. Details: [ { "reason": "SERVICE_DISABLED" } ] , accessNotConfigured"#;
+        let error = classify_non_zero_exit(1, stderr, stderr).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Google Drive is not turned on for your client ID yet. Open https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=123456789 and click Enable. Then wait a few minutes and try again."
+        );
+    }
+
+    #[test]
+    fn test_other_google_errors_are_not_taken_for_a_disabled_api() {
+        let stderr = "googleapi: Error 403: User rate limit exceeded";
+        assert!(matches!(
+            classify_non_zero_exit(1, stderr, stderr),
+            Err(CloudTransportError::RcloneProcessFailed { .. })
+        ));
     }
 
     #[tokio::test]

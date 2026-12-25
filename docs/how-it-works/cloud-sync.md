@@ -49,6 +49,8 @@ Cloud credentials are never written to disk in plaintext. They are stored as enc
 
 You can configure one primary destination and any number of backup destinations. Every push goes to the primary; backups are mirrored from the primary on demand or on schedule using `rclone sync`. Because the blobs are already encrypted before they leave your device, copying them to a second cloud provider requires no re-encryption — the same XChaCha20-Poly1305 ciphertext lands verbatim on the backup. Losing your primary provider does not mean losing your data.
 
+Each vault needs its own folder. Arx Runa refuses to create, sync, back up or move a vault to a folder that already holds another vault, because that would overwrite it.
+
 ## The vault header in the cloud
 
 One file in the cloud is intentionally readable before you authenticate: `vault-header.json`. It contains the Argon2id salt and parameters your device needs to re-derive your keys on a new machine, and the BLAKE3 fingerprint that identifies your USB key file. It contains no key material and no decryptable content. Anyone who downloads it learns only that Arx Runa is being used and which Argon2id parameters were chosen — the same information that would be visible on the login screen of any app.

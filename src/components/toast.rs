@@ -17,6 +17,47 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
+use crate::invoke::invoke_command;
+use crate::ipc_types::OpenUrlRequest;
+
+/// The only pages a message can link to. Messages can contain text from other programs, so
+/// other addresses stay plain text.
+const LINK_PREFIX: &str = "https://console.developers.google.com/";
+
+/// Splits a message at its first link: the text before it, the link and the text after it.
+fn split_at_link(message: &str) -> Option<(&str, &str, &str)> {
+    let start = message.find(LINK_PREFIX)?;
+    let (before, rest) = message.split_at(start);
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let link = rest[..end].trim_end_matches(['.', ',']);
+    Some((before, link, &rest[link.len()..]))
+}
+
+/// Shows a message, with a link to Google's settings page if it has one.
+fn render_message(message: &str) -> AnyView {
+    let Some((before, link, after)) = split_at_link(message) else {
+        return message.to_owned().into_any();
+    };
+    let url = link.to_owned();
+    view! {
+        {before.to_owned()}
+        <button
+            type="button"
+            class="underline cursor-pointer hover:opacity-70"
+            on:click=move |_| {
+                let url = url.clone();
+                leptos::task::spawn_local(async move {
+                    let _ = invoke_command::<_, ()>("open_url", &OpenUrlRequest { url }).await;
+                });
+            }
+        >
+            "Google's settings page ↗"
+        </button>
+        {after.to_owned()}
+    }
+    .into_any()
+}
+
 /// Toast notification type, determining visual style and auto-dismiss behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastType {
@@ -93,20 +134,25 @@ fn ToastNotification(toast: ToastItem, on_dismiss: impl Fn() + 'static) -> impl 
     let css_class = toast_type.css_class();
     let icon = match toast_type {
         ToastType::Success => "✓",
-        ToastType::Error => "✕",
+        ToastType::Error => "!",
         ToastType::Info => "ⓘ",
         ToastType::Warning => "⚠",
     };
 
     view! {
         <div class=format!("toast-item {}", css_class)>
-            <div class="flex items-center gap-3 w-full">
+            <div class="flex items-start gap-3 w-full min-w-0">
                 <span class="text-lg font-bold flex-shrink-0">{icon}</span>
-                <span class="text-sm flex-1 break-words">{toast.message.clone()}</span>
+                // `min-w-0` lets a long word wrap instead of pushing the button out of the window.
+                <span class="text-sm flex-1 min-w-0 break-words max-h-48 overflow-y-auto">
+                    {render_message(&toast.message)}
+                </span>
                 {if matches!(toast_type, ToastType::Error) {
                     view! {
                         <button
-                            class="ml-2 text-xs cursor-pointer hover:opacity-70 transition-opacity flex-shrink-0"
+                            class="ml-2 px-1 text-sm cursor-pointer hover:opacity-70 transition-opacity flex-shrink-0"
+                            data-testid="toast-dismiss"
+                            aria-label="Close message"
                             on:click=move |_| {
                                 on_dismiss_rc();
                                 dismissed_signal.set(true);
@@ -271,3 +317,22 @@ pub fn ToastProvider(children: Children) -> impl IntoView {
 
 /// No-op: toast styles are now defined in `input.css` `@layer components`.
 pub fn inject_toast_styles() {}
+
+#[cfg(test)]
+mod tests {
+    use super::split_at_link;
+
+    #[test]
+    fn test_only_google_console_addresses_become_links() {
+        let link = "https://console.developers.google.com/apis/x?project=1";
+        assert_eq!(
+            split_at_link(&format!("Open {link} and click Enable.")),
+            Some(("Open ", link, " and click Enable."))
+        );
+        assert_eq!(
+            split_at_link(&format!("See {link}.")),
+            Some(("See ", link, "."))
+        );
+        assert_eq!(split_at_link("See https://example.com/ now"), None);
+    }
+}
