@@ -4,25 +4,17 @@ This section explains how Arx Runa is structured internally — the components, 
 
 ## Sections
 
-### [Design Documents](designs/README.md)
-
-Detailed specifications for each part of the system: authentication, encryption, file storage, cloud sync, and the user interface. Each design document explains the goals, the approach taken, and the security properties it must uphold.
-
 ### [Global Design Invariants](design-invariants.md)
 
-Cross-phase contracts that apply across all designs, including AAD binding, nonce generation policy, HKDF constants, chunk-size contract, cloud path contract, and Zero-Trace handling rules. Includes MVP scope note and deferred items reference.
+The rules the code must always follow, such as how keys are derived, how files are encrypted and what may be written to disk. This page is kept up to date with the code.
 
-### [Deferred Items Inventory](deferred-items-inventory.md)
+### [Design Documents](designs/README.md)
 
-Complete audit of all phases (0–6.9): resolved handoffs, forward declarations, architectural decisions, intentional MVP limitations, out-of-scope items, and Phase 7+ candidates. **Start here** if planning Phase 7+ features.
-
-### [Phase 7 Roadmap](phase-7-roadmap.md)
-
-Planning document for Phase 7 and beyond: prioritized feature candidates, effort estimates, design dependencies, and success criteria derived from the Deferred Items Inventory.
+Detailed specifications for each part of the system: authentication, encryption, file storage, cloud sync, and the user interface. Each design document explains the goals, the approach taken, and the security properties it must uphold. They are history: they show the design as it was planned, and they aren't kept up to date.
 
 ### [Diagrams](diagrams/INDEX.md)
 
-Visual diagrams showing:
+Also history. They show:
 - How keys are derived from your password
 - How a file flows from your device to the cloud (and back)
 - How the chunk encryption pipeline works

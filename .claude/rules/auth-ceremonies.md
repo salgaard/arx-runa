@@ -8,6 +8,7 @@ paths:
 > Loads in addition to auth.md.
 
 - `master_key` must not escape ceremony function body — no struct may hold `master_key`/`MasterKey`; bind as `Zeroizing<[u8; 32]>` in ceremony-local scope only
+- A new `master_key` changes every derived key. Update everything encrypted with the old ones (database, wrapped file, share and identity keys, recovery slots, header, manifest backup), and make sure the vault still opens if any step fails. The code doesn't do this everywhere yet: see issues 1, 2 and 4 in `docs/known-issues.md`
 - `install_session` and `swap_active_session` accept pre-derived keys; neither re-runs KDF
 - `MANIFEST_BACKUP_BLOB_NAME` is owned by `storage::cloud::manifest_backup` — do not re-declare in `auth::ceremonies`
 - `vault_identity` is written once in `create_vault`, re-wrapped in `change_password`/`rotate_key_file`; sharing code may read `vault_identity.public_key` only — never insert, update, or delete that row

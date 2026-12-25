@@ -16,7 +16,7 @@ paths:
 | `erDiagram` | SQLCipher schema, manifest structure |
 | `classDiagram` | Rust traits, type hierarchies |
 | `stateDiagram-v2` | Session lifecycle, vault state machine |
-| `graph TD` | Information flows, SSOT diagrams |
+| `graph TD` | Information flows |
 
 Stick to these six types only. Experimental types (`architecture-beta`, `C4`, `timeline`) not used for core docs.
 

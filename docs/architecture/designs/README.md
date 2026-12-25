@@ -1,5 +1,7 @@
 # Design Documents
 
+> **History:** these documents show the design as it was planned, and they aren't kept up to date. The rules that still apply are in [Global Design Invariants](../design-invariants.md). If something here disagrees with the code, the code is right.
+
 Each major part of Arx Runa has a dedicated design document covering how it works, what security properties it must uphold, and how it fits into the overall system.
 
 ## Design Documents
@@ -18,6 +20,4 @@ Each major part of Arx Runa has a dedicated design document covering how it work
 Each design folder contains:
 - **`design.md`** — The full specification: goals, data models, security analysis, implementation notes, and a canonical **Contract Surface** section
 - **`diagrams/`** — Diagrams illustrating the flows described in the design
-- **`sub-phases/`** (where present) — The design broken into smaller implementation steps, each with its own roadmap
 
-`sub-phases/` and `diagrams/` should reference contract anchors in `design.md` instead of duplicating command/schema/wire contract details.

@@ -1,5 +1,7 @@
 # Functional Requirements
 
+> **History:** these are the requirements from when the app was planned, and they aren't kept up to date. If something here disagrees with the code, the code is right.
+
 This document captures the functional requirements for Arx Runa — the statements of what the
 system **must** do. It sits between the use-cases (what users do end-to-end) and the design
 documents (how we implement each capability).

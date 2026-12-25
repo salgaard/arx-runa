@@ -6,7 +6,7 @@ paths:
 
 # Sharing
 
-> Design: `docs/architecture/designs/file-sharing/design.md`
+> Design (history): `docs/architecture/designs/file-sharing/design.md`
 
 - `SharingStore` is the sharing storage boundary in `sharing::store`; never extend `MetadataStore` with sharing-specific methods
 - `sharing::` treats `vault_identity` as read-only; identity generation stays in `auth::ceremonies::create::create_vault`
@@ -16,4 +16,5 @@ paths:
 - `SharingError::AuthenticationFailed` → `IpcError::AuthenticationFailed` with fixed user-safe string; `ipc` adapters must never include KEM/CTX context bytes
 - Contacts CRUD in `storage::sharing`; do not colocate in `storage::sqlcipher` — mirror destination-session split
 - Revocation blob deletion: sequential loop; on failure return `SharingError::RevocationPartial { failed_index }` with `shares.revoked_at` unchanged (retryable)
-- Strong revocation: rotate `file_key` and `file_share_id` atomically at manifest layer (`replace_file_key_and_chunks`) before shared-folder cleanup
+- Shares never contain the vault's own `file_key`: `sharing::cloud` re-encrypts under a fresh share key, so revocation doesn't rotate `file_key`
+- `revoke_share` deletes the shared blobs and the `file_shares` snapshot only for the last active share of a `file_share_id`; before that, they stay for the other recipients

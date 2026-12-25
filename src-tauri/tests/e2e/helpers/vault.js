@@ -3,6 +3,10 @@
 // Vault creation always uses Tier 1 (password only) to avoid the key-file
 // file-picker dialog, which cannot be automated via WebDriver.
 
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
 const TEST_VAULT_PASSWORD = "e2e-test-password-arx-runa-2026";
 const TEST_VAULT_NAME = "e2e-test-vault";
 const LOADING_STATE_VAULT_NAME = "loading-state-test-vault";
@@ -21,6 +25,15 @@ async function dismissDemoWarning(browser) {
     await dismiss.click();
     await dismiss.waitForExist({ reverse: true, timeout: 5000 });
   }
+}
+
+/**
+ * Returns whether the picker shows at least one vault card. Earlier suites leave
+ * their own cards behind, and WebdriverIO 10 rejects `$` when it matches several.
+ */
+async function hasVaultCard(browser) {
+  const cards = await browser.$$('[data-testid="vault-card"]');
+  return cards.length > 0;
 }
 
 /**
@@ -111,16 +124,32 @@ async function createAndUnlockVault(browser) {
 }
 
 /**
- * Unlocks an existing vault. Expects a vault card to be visible in the picker.
+ * Waits until no messages are left in the top right corner, and closes the ones that stay.
+ *
+ * Every unlock shows one for a few seconds. They stack up and cover the vault cards and the
+ * sync button, and a covered element can't be clicked.
  */
-async function unlockExistingVault(browser) {
-  // CI runners may have multiple vault cards from previous suites. Select by
-  // known test vault name so we don't submit this password to the wrong vault.
+async function clearMessages(browser) {
   await browser.waitUntil(
-    async () => {
-      const cards = await browser.$$('[data-testid="vault-card"]');
-      return cards.length > 0;
-    },
+    () =>
+      browser.execute(() => {
+        const messages = document.querySelectorAll(".toast-item");
+        messages.forEach((message) => message.querySelector("button")?.click());
+        return messages.length === 0;
+      }),
+    { timeout: 15000, timeoutMsg: "Messages still cover the window after 15s" },
+  );
+}
+
+/**
+ * Clicks the test vault's card in the picker, which opens the password form.
+ */
+async function openTestVault(browser) {
+  // The picker may show several vault cards, from previous suites or the
+  // developer's own vaults. Select by known test vault name so we don't submit
+  // a password to the wrong vault.
+  await browser.waitUntil(
+    () => hasVaultCard(browser),
     { timeout: 20000, timeoutMsg: "No vault cards found in picker" },
   );
   const vaultCards = await browser.$$('[data-testid="vault-card"]');
@@ -135,7 +164,15 @@ async function unlockExistingVault(browser) {
   if (!targetCard) {
     throw new Error(`Test vault card not found: ${TEST_VAULT_NAME}`);
   }
+  await clearMessages(browser);
   await targetCard.click();
+}
+
+/**
+ * Unlocks the test vault. Expects the vault picker to be visible on entry.
+ */
+async function unlockExistingVault(browser) {
+  await openTestVault(browser);
 
   const passwordInput = await browser.$('[data-testid="password-input"]');
   await passwordInput.waitForExist({ timeout: 10000 });
@@ -164,12 +201,69 @@ async function lockVault(browser) {
 
   await browser.waitUntil(
     async () => {
-      const card = await browser.$('[data-testid="vault-card"]');
       const createBtn = await browser.$('[data-testid="create-vault-button"]');
-      return (await card.isExisting()) || (await createBtn.isExisting());
+      return (await hasVaultCard(browser)) || (await createBtn.isExisting());
     },
     { timeout: 20000, timeoutMsg: "Vault did not lock within 20s" },
   );
 }
 
-module.exports = { TEST_VAULT_NAME, LOADING_STATE_VAULT_NAME, createAndUnlockVault, unlockExistingVault, lockVault, dismissDemoWarning };
+// Removes vault directories created by the e2e tests and run-app.js.
+// Matches by name in vault-header.json so no UUID needs to be tracked.
+function cleanupTestVaults() {
+  const platform = os.platform();
+  let dataDir;
+  if (platform === "win32") {
+    dataDir = process.env.APPDATA;
+  } else if (platform === "darwin") {
+    dataDir = path.join(os.homedir(), "Library", "Application Support");
+  } else {
+    dataDir =
+      process.env.XDG_DATA_HOME ||
+      path.join(os.homedir(), ".local", "share");
+  }
+
+  if (!dataDir) {
+    console.warn("[e2e cleanup] Cannot determine data dir; skipping vault cleanup");
+    return;
+  }
+
+  const vaultRoot = path.join(dataDir, "arx-runa", "vaults");
+  if (!fs.existsSync(vaultRoot)) return;
+
+  let removed = 0;
+  for (const entry of fs.readdirSync(vaultRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const vaultDir = path.join(vaultRoot, entry.name);
+    const headerPath = path.join(vaultDir, "vault-header.json");
+    if (!fs.existsSync(headerPath)) continue;
+    try {
+      const header = JSON.parse(fs.readFileSync(headerPath, "utf8"));
+      if (header.name === TEST_VAULT_NAME || header.name === LOADING_STATE_VAULT_NAME) {
+        fs.rmSync(vaultDir, { recursive: true, force: true });
+        console.log(`[e2e cleanup] Removed test vault: ${vaultDir}`);
+        removed++;
+      }
+    } catch (err) {
+      console.warn(
+        `[e2e cleanup] Could not process ${headerPath}: ${err.message}`,
+      );
+    }
+  }
+  if (removed === 0) {
+    console.log("[e2e cleanup] No test vaults found to remove");
+  }
+}
+
+module.exports = {
+  cleanupTestVaults,
+  TEST_VAULT_NAME,
+  LOADING_STATE_VAULT_NAME,
+  createAndUnlockVault,
+  unlockExistingVault,
+  lockVault,
+  dismissDemoWarning,
+  hasVaultCard,
+  openTestVault,
+  clearMessages,
+};

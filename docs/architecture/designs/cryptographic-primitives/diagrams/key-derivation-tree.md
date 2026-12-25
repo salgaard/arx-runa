@@ -89,6 +89,5 @@ For the opt-in recovery path, see [key-derivation-recovery-slot.md](key-derivati
 ## Related
 
 - Recovery slot derivation: [key-derivation-recovery-slot.md](key-derivation-recovery-slot.md)
-- Report log: [../../../../report-log/2026-03-28-225617-problem-formulation.md](../../../../report-log/2026-03-28-225617-problem-formulation.md)
 - Source files: `src-tauri/src/auth/` (Argon2id + session keys), `src-tauri/src/crypto/` (HKDF derivation)
 - Design document: [../design.md](../design.md)

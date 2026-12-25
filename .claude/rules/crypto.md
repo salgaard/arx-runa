@@ -5,7 +5,7 @@ paths:
 
 # Crypto
 
-> Design: `docs/architecture/designs/cryptographic-primitives/design.md`
+> Design (history): `docs/architecture/designs/cryptographic-primitives/design.md`
 
 - Cipher: `XChaCha20Poly1305` only (192-bit nonce); AES-GCM rejected
 - Nonces: 24 bytes via CSPRNG per chunk — never sequential/derived

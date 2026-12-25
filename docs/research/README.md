@@ -1,5 +1,7 @@
 # Deep Dives
 
+> **History:** these pages were written while Arx Runa was designed, and they aren't updated. [How It Works](../how-it-works/README.md) describes the app as it is now.
+
 In-depth technical explorations of specific design decisions in Arx Runa — covering cryptographic primitive choices, key recovery trade-offs, and padding strategies. Each document surveys alternatives, evaluates them against the zero-knowledge threat model, and records the rationale for what was chosen.
 
 ---
