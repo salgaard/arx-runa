@@ -1,5 +1,7 @@
 # Arx Runa — Chunking and Manifest Design
 
+> **History:** this page shows the design as it was planned, and it isn't kept up to date. If it disagrees with the code, the code is right. The rules that still apply are in [Global Design Invariants](../../design-invariants.md).
+
 > Status: Design complete. Implementation live.
 > Last updated: 2026-05-15
 
@@ -836,9 +838,9 @@ These decisions are intentional MVP scope limitations that will persist through 
 
 | Decision | Status | Rationale | Notes |
 |----------|--------|-----------|-------|
-| **c-uuid-nodeid-migration** — NodeId at domain, Uuid at trait | ✅ Finalized | Type safety is provided at domain layer via `NodeId` wrapper; trait boundary uses `Uuid` for persistence contract abstraction. This is intentional architectural layering, not a gap to be filled. Avoids broad API churn across Phase 3–5 contracts. | Documented in [Deferred Items Inventory](../../deferred-items-inventory.md) Category C |
-| **c-directory-deletion** — Files-only in Phase 6 | ✅ Finalized | Directory deletion requires recursive enumeration and cascade blob cleanup. MVP focuses on per-file operations. `delete_directory` is a Phase 7+ feature with separate IPC command + MetadataStore extension. | Documented in [Deferred Items Inventory](../../deferred-items-inventory.md) Category C; see `File Deletion (MVP)` section above |
-| **c-inapp-file-viewer** — Backend ready, UI deferred | ✅ Finalized | `get_file_content` command is implemented with 50 MiB cap. Infrastructure is production-ready; in-app viewer UI is Phase 6.8+ feature. Future phases can add viewers (text, image, PDF) without backend changes. | Command registered in canonical surface; UI consumer deferred per [Deferred Items Inventory](../../deferred-items-inventory.md) Category D |
+| **c-uuid-nodeid-migration** — NodeId at domain, Uuid at trait | ✅ Finalized | Type safety is provided at domain layer via `NodeId` wrapper; trait boundary uses `Uuid` for persistence contract abstraction. This is intentional architectural layering, not a gap to be filled. Avoids broad API churn across Phase 3–5 contracts. | Documented in Deferred Items Inventory Category C |
+| **c-directory-deletion** — Files-only in Phase 6 | ✅ Finalized | Directory deletion requires recursive enumeration and cascade blob cleanup. MVP focuses on per-file operations. `delete_directory` is a Phase 7+ feature with separate IPC command + MetadataStore extension. | Documented in Deferred Items Inventory Category C; see `File Deletion (MVP)` section above |
+| **c-inapp-file-viewer** — Backend ready, UI deferred | ✅ Finalized | `get_file_content` command is implemented with 50 MiB cap. Infrastructure is production-ready; in-app viewer UI is Phase 6.8+ feature. Future phases can add viewers (text, image, PDF) without backend changes. | Command registered in canonical surface; UI consumer deferred per Deferred Items Inventory Category D |
 
 ---
 

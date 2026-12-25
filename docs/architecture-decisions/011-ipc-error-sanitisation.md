@@ -177,8 +177,6 @@ Frontend must zeroize password UI state before clearing and never store it.
 ## Cross-References
 
 - [Tauri IPC & Frontend Design](../architecture/designs/tauri-ipc-and-frontend/design.md) — Error Sanitisation section
-- [Error Sanitisation Audit](../architecture/designs/tauri-ipc-and-frontend/sub-phases/6.1-ipc-core-and-error-sanitisation.md) — Implementation notes
-- [Zero-Trace Security Hardening](../architecture/designs/tauri-ipc-and-frontend/sub-phases/6.4-zero-trace-and-security-hardening.md) — Integration with frontend state clearing
 - Sharing Error Hygiene Rules (`.claude/rules/sharing.md`) — HPKE error masking requirements
 
 ---
