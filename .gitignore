@@ -22,14 +22,12 @@ docs/book/
 
 docs/report/mermaid-tmp
 docs/report/code-tmp
-.claude
-.github/instructions
-.github/hooks
-.github/plans
-docs/report
-docs/notes
-docs/design-reviews
-docs/deferred_items_handling
-docs/architecture-decisions
-docs/report-log
-docs/research-alternatives
+
+# One-time plans, reviews and status reports - kept local
+.claude/plans/
+.claude/reviews/
+.claude/runs/
+.claude/worktrees/
+.github/plans/
+docs/deferred_items_handling/
+docs/research-alternatives/
