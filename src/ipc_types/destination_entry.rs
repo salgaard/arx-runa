@@ -25,4 +25,7 @@ pub struct DestinationEntry {
     pub backup_mode: Option<String>,
     /// Whether this destination supports file sharing (Backblaze B2 and Google Drive only).
     pub sharing_supported: bool,
+    /// `true` for a Google Drive login made through rclone's shared client ID, which Google
+    /// is shutting down.
+    pub uses_shared_google_login: bool,
 }

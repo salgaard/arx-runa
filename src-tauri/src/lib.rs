@@ -174,12 +174,13 @@ pub fn run() {
             ui::sync_commands::migrate_vault,
             ui::sync_commands::sync_backup,
             ui::sync_commands::get_backup_health,
-            // Destinations (9)
+            // Destinations (10)
             ui::destination_commands::add_destination,
             ui::destination_commands::list_destinations,
             ui::destination_commands::delete_destination,
             ui::destination_commands::set_primary_destination,
             ui::destination_commands::begin_google_drive_setup,
+            ui::destination_commands::replace_google_drive_login,
             ui::destination_commands::begin_onedrive_setup,
             ui::destination_commands::poll_oauth_setup,
             ui::destination_commands::select_oauth_drive,

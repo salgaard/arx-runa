@@ -597,6 +597,31 @@ impl SqlCipherMetadataStore {
         .await
     }
 
+    /// Replaces the stored login of a destination.
+    ///
+    /// Returns `StorageError::NotFound` if `destination_id` does not exist.
+    /// Intentionally SQLCipher-specific; this method is not exposed on
+    /// [`MetadataStore`].
+    pub(crate) async fn update_destination_rclone_config(
+        &self,
+        destination_id: String,
+        rclone_config_blob: String,
+    ) -> Result<(), StorageError> {
+        self.with_connection_blocking(move |conn| {
+            let rows_changed = conn
+                .execute(
+                    "UPDATE destination_sessions SET rclone_config_blob = ?2 WHERE destination_id = ?1",
+                    params![destination_id, rclone_config_blob],
+                )
+                .map_err(StorageError::from_rusqlite)?;
+            if rows_changed == 0 {
+                return Err(StorageError::NotFound);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Atomically promotes `new_primary_id` to primary, demoting all others.
     ///
     /// Returns `StorageError::NotFound` if `new_primary_id` does not exist.

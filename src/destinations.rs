@@ -8,8 +8,8 @@ use crate::dialog::open_file_dialog;
 use crate::invoke::invoke_command;
 use crate::ipc_types::{
     AddDestinationRequest, DeleteDestinationRequest, DestinationEntry, DestinationHealth,
-    DestinationSessionConfig, OpenUrlRequest, SetGdriveServiceAccountRequest,
-    SetPrimaryDestinationRequest,
+    DestinationSessionConfig, OpenUrlRequest, ReplaceGoogleDriveLoginRequest,
+    SetGdriveServiceAccountRequest, SetPrimaryDestinationRequest,
 };
 use crate::state::use_sync;
 
@@ -297,6 +297,95 @@ fn GdriveShareStatus() -> impl IntoView {
     }
 }
 
+// ─── GoogleLoginModal ─────────────────────────────────────────────────────────
+
+/// Dialog that signs an existing Google Drive destination in again.
+///
+/// Used to change to another client ID, or when the old login has stopped working. The
+/// backend refuses a login that doesn't lead to this vault.
+#[component]
+fn GoogleLoginModal(
+    destination_id: String,
+    on_close: impl Fn() + Clone + Send + Sync + 'static,
+) -> impl IntoView {
+    // Signing in and saving both have to finish before the dialog can go away.
+    let is_signing_in = RwSignal::new(false);
+    let is_saving = RwSignal::new(false);
+    let on_close_button = on_close.clone();
+
+    let save_login = move |config: DestinationSessionConfig| {
+        is_saving.set(true);
+        let request = ReplaceGoogleDriveLoginRequest {
+            destination_id: destination_id.clone(),
+            rclone_config_blob: config.rclone_config_blob,
+        };
+        let on_close = on_close.clone();
+        leptos::task::spawn_local(async move {
+            let result = invoke_command::<_, ()>("replace_google_drive_login", &request).await;
+            let toast = crate::components::use_toast();
+            match result {
+                Ok(()) => toast.success("Google login changed.".to_string()),
+                Err(error) => toast.error(format!("Google login not changed: {error}")),
+            }
+            on_close();
+        });
+    };
+
+    view! {
+        <div class="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
+            <div class="bg-stone border border-steel rounded-lg w-full max-w-lg shadow-xl p-6 space-y-4">
+                <h3 class="text-lg font-semibold text-bone">"Change Google login"</h3>
+                <p class="text-sm text-text-secondary">
+                    "Sign in with the same Google account as before. Your files stay where they are."
+                </p>
+                <DestinationSelector
+                    on_change=save_login
+                    on_oauth_pending_change=Box::new(move |pending| is_signing_in.set(pending))
+                    sign_in_only=DestinationKind::GoogleDrive
+                />
+                <div class="flex justify-end">
+                    <button
+                        class="px-4 py-2 text-sm bg-steel text-bone rounded cursor-pointer hover:bg-steel/80 transition-colors disabled:opacity-50"
+                        on:click=move |_| on_close_button()
+                        disabled=move || is_signing_in.get() || is_saving.get()
+                    >
+                        {move || if is_saving.get() { "Checking…" } else { "Close" }}
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+/// Row in a Google Drive `DestinationItem` that opens [`GoogleLoginModal`].
+#[component]
+fn GoogleLoginRow(destination_id: String, uses_shared_login: bool) -> impl IntoView {
+    let show_modal = RwSignal::new(false);
+    view! {
+        {uses_shared_login.then(|| view! {
+            <p class="mt-2 text-xs text-warning">
+                "This storage uses a shared Google login that Google is shutting down. "
+                "Change to your own login to keep syncing."
+            </p>
+        })}
+        <button
+            class="mt-2 text-xs text-text-secondary hover:text-bone underline cursor-pointer"
+            data-testid="change-google-login"
+            on:click=move |_| show_modal.set(true)
+        >
+            "Change Google login"
+        </button>
+        {move || {
+            show_modal.get().then(|| view! {
+                <GoogleLoginModal
+                    destination_id=destination_id.clone()
+                    on_close=move || show_modal.set(false)
+                />
+            })
+        }}
+    }
+}
+
 // ─── DestinationItem ──────────────────────────────────────────────────────────
 
 /// Single destination row showing role badge, backup mode, and action buttons.
@@ -313,6 +402,8 @@ fn DestinationItem(
 ) -> impl IntoView {
     let is_primary = entry.is_primary;
     let is_gdrive = entry.rclone_type.as_deref() == Some("drive");
+    let destination_id_login = entry.destination_id.clone();
+    let uses_shared_login = entry.uses_shared_google_login;
     let sharing_supported = entry.sharing_supported;
     let backup_mode_label = match entry.backup_mode.as_deref() {
         Some("mirror") => "Mirror",
@@ -530,7 +621,10 @@ fn DestinationItem(
 
             // Sharing status row — shown only for Google Drive destinations.
             {if is_gdrive {
-                view! { <GdriveShareStatus /> }.into_any()
+                view! {
+                    <GdriveShareStatus />
+                    <GoogleLoginRow destination_id=destination_id_login uses_shared_login />
+                }.into_any()
             } else {
                 ().into_any()
             }}
