@@ -1,5 +1,7 @@
 # Arx Runa — File Sharing Architecture Design
 
+> **History:** this page shows the design as it was planned, and it isn't kept up to date. If it disagrees with the code, the code is right. The rules that still apply are in [Global Design Invariants](../../design-invariants.md).
+
 > Status: Implemented.
 > Last updated: 2026-04-20
 
@@ -558,7 +560,7 @@ These decisions are intentional MVP scope limitations that will persist through 
 
 | Decision | Status | Rationale | Notes |
 |----------|--------|-----------|-------|
-| **c-fingerprint-verification-ux** — Display-only, out-of-band verification | ✅ Implemented | Fingerprint verification is shown in UI (16-character lowercase hex from SHA-256(public_key)). Out-of-band verification (phone call, in person, QR code) is user responsibility. No UX forcing or automated trust tracking in Phase 6. | Implemented in Phase 6.8 UI; documented in [Deferred Items Inventory](../../deferred-items-inventory.md) Category C |
+| **c-fingerprint-verification-ux** — Display-only, out-of-band verification | ✅ Implemented | Fingerprint verification is shown in UI (16-character lowercase hex from SHA-256(public_key)). Out-of-band verification (phone call, in person, QR code) is user responsibility. No UX forcing or automated trust tracking in Phase 6. | Implemented in Phase 6.8 UI; documented in Deferred Items Inventory Category C |
 
-**Phase 7+ Enhancement**: Fingerprint history tracking ("verified since date X") and automatic unverified-contact warnings are Phase 7+ features, documented in [Deferred Items Inventory](../../deferred-items-inventory.md) Category H.
+**Phase 7+ Enhancement**: Fingerprint history tracking ("verified since date X") and automatic unverified-contact warnings are Phase 7+ features, documented in Deferred Items Inventory Category H.
 

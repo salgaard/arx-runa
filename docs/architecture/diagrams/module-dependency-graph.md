@@ -75,6 +75,4 @@ The dependency graph is acyclic. Lower layers never import from higher layers. T
 
 ## Related
 
-- Roadmap: [../../roadmap.md](../../roadmap.md)
-- SSOT Information Flow: [ssot-information-flow.md](ssot-information-flow.md)
 - End-to-End Encryption Flow: [end-to-end-encryption-flow.md](end-to-end-encryption-flow.md)

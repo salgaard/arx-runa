@@ -1,5 +1,7 @@
 # Arx Runa — Authentication and Session Management Design
 
+> **History:** this page shows the design as it was planned, and it isn't kept up to date. If it disagrees with the code, the code is right. The rules that still apply are in [Global Design Invariants](../../design-invariants.md).
+
 > Status: Design complete. Implementation in progress.
 > Last updated: 2026-05-15 (synced with implementation)
 
@@ -708,7 +710,7 @@ These decisions are intentional MVP scope limitations that will persist through 
 
 | Decision | Status | Rationale | Notes |
 |----------|--------|-----------|-------|
-| **c-compromised-os-threat** — Out of scope | ✅ Finalized | Arx Runa assumes the OS is trusted. Cryptography cannot be stronger than the OS itself. Threat of malicious OS/binaries is out of scope and documented as an accepted permanent limitation in the threat model. | Documented in [Deferred Items Inventory](../../deferred-items-inventory.md) Category F |
+| **c-compromised-os-threat** — Out of scope | ✅ Finalized | Arx Runa assumes the OS is trusted. Cryptography cannot be stronger than the OS itself. Threat of malicious OS/binaries is out of scope and documented as an accepted permanent limitation in the threat model. | Documented in Deferred Items Inventory Category F |
 
 **Threat Model Statement**: Arx Runa protects against:
 - Untrusted cloud providers (all blobs are encrypted, opaque ciphertext)

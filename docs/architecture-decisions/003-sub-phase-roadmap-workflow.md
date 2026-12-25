@@ -1,6 +1,6 @@
 # ADR 003: Sub-Phase Roadmap Workflow for Large Design Documents
 
-**Status**: Accepted  
+**Status**: No longer used. The sub-phase files and commands it describes were deleted in December 2026, but they are still in git.  
 **Date**: 2026-04-02  
 **Decision makers**: Project lead, AI implementation agents
 

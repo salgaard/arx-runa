@@ -1,5 +1,7 @@
 # Arx Runa — Tauri IPC Layer and Frontend Design
 
+> **History:** this page shows the design as it was planned, and it isn't kept up to date. If it disagrees with the code, the code is right. The rules that still apply are in [Global Design Invariants](../../design-invariants.md).
+
 > Status: Reviewed. Implementation target: Phase 6.
 > Last updated: 2026-05-15
 
@@ -726,10 +728,10 @@ These decisions are intentional MVP scope limitations that will persist through 
 
 | Decision | Status | Rationale | Notes |
 |----------|--------|-----------|-------|
-| **c-multi-vault-support** — Single vault per device | ✅ Finalized | Current `AppState` design holds one vault. Multi-vault support requires per-vault session coordination, UI vault switcher, and `AppState` refactor. Deferred to Phase 7+ as architectural extension. | Documented in [Deferred Items Inventory](../../deferred-items-inventory.md) Category C and Category H |
-| **c-inapp-file-viewer** — Backend ready, UI deferred | ✅ Finalized | `get_file_content` command is fully implemented with 50 MiB cap. Tauri sidecar infrastructure ready; in-app viewer UI (text, image, PDF rendering) is Phase 6.8+ feature. Backend can add viewers without command changes. | Documented in [Deferred Items Inventory](../../deferred-items-inventory.md) Category D |
+| **c-multi-vault-support** — Single vault per device | ✅ Finalized | Current `AppState` design holds one vault. Multi-vault support requires per-vault session coordination, UI vault switcher, and `AppState` refactor. Deferred to Phase 7+ as architectural extension. | Documented in Deferred Items Inventory Category C and Category H |
+| **c-inapp-file-viewer** — Backend ready, UI deferred | ✅ Finalized | `get_file_content` command is fully implemented with 50 MiB cap. Tauri sidecar infrastructure ready; in-app viewer UI (text, image, PDF rendering) is Phase 6.8+ feature. Backend can add viewers without command changes. | Documented in Deferred Items Inventory Category D |
 
-**Phase 7+ Planning**: See [Deferred Items Inventory](../../deferred-items-inventory.md) §Category H for multi-vault dependency graph and priority roadmap.
+**Phase 7+ Planning**: See Deferred Items Inventory §Category H for multi-vault dependency graph and priority roadmap.
 
 ---
 

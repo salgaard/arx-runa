@@ -1,8 +1,9 @@
 # Arx Runa — Project Skeleton
 
+> **History:** this page shows the design as it was planned, and it isn't kept up to date. If it disagrees with the code, the code is right. The rules that still apply are in [Global Design Invariants](../../design-invariants.md).
+
 > Status: Living reference for the current project structure.
 > Last updated: 2026-05-15
-> **Sub-phase roadmap**: [`sub-phases/roadmap.md`](sub-phases/roadmap.md)
 
 ---
 

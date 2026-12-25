@@ -83,5 +83,4 @@ Configured via `SessionConfig` (`dirs::config_dir()/arx-runa/config.json`):
 ## Related
 
 - Design document: [../design.md](../design.md)
-- Sub-phase: [../../authentication-and-session-management/sub-phases/2.3-session-lifecycle-and-timeout.md](../../authentication-and-session-management/sub-phases/2.3-session-lifecycle-and-timeout.md)
 - Source: `src-tauri/src/auth/session/manager.rs`
