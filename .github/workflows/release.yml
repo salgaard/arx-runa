@@ -60,7 +60,7 @@ jobs:
           echo $dir >> $env:GITHUB_PATH
 
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install Trunk (WASM bundler)
         uses: jetli/trunk-action@1346cc09eace4beb84e403e199a471346d4684c9 # v0.5.1
