@@ -169,18 +169,6 @@ Agent: "Recorded. Decision 2 - Storage format: ..."
 
 ---
 
-## vs `/design`
-
-| Aspect | `/design` | `/interactive-design` |
-|--------|-----------|----------------------|
-| Interaction | Autonomous | Multi-turn conversation |
-| Research | Silent | User sees findings |
-| Decisions | Agent decides | User chooses from options |
-| Pace | Fast (one turn) | Deliberate (many turns) |
-| Best for | Clear scope | Complex decisions, learning together |
-
----
-
 ## Rules
 
 1. **Stop after each phase** — never auto-continue

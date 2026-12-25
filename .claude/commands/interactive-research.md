@@ -19,7 +19,7 @@ Collaborative research session for: $ARGUMENTS
 
 > **Document type**: Exploration / feasibility research
 > **Status**: Draft
-> **Last updated**: <YYYY-MM DD>
+> **Last updated**: <YYYY-MM-DD>
 
 <One-sentence description of what this document investigates.>
 

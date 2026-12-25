@@ -1,7 +1,7 @@
 # Leptos Patterns Reference
 
 This document provides extended code examples for Leptos patterns in Arx Runa.
-For rules and requirements, see `.github/instructions/leptos.instructions.md`.
+For rules and requirements, see `.claude/rules/leptos.md`.
 
 ## Table of Contents
 

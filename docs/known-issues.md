@@ -250,7 +250,6 @@ None of these change how the app works.
 
 - `docs/roadmap.md` lists phases 7-10 as planned and links to a file that isn't in the repo.
 - `docs/notes/pre-release-checklist.md` has nothing ticked off.
-- `CLAUDE.md` has an old folder path and mentions a file outside the repo (`RTK.md`). `.github/hooks/hooks.json` has two hooks that need `uvx`.
 - `docs/research/file-sharing-cryptography.md` credits CMT-1 and CMT-4 to the wrong paper. See R10.
 
 **Leftover code:** 30 `allow(dead_code)`, unused parameters in `pull_vault`, and the command `recover_from_cloud`, which the window never calls.

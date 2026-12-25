@@ -10,14 +10,12 @@ on:
       - "docs/**"
       - "**/*.md"
       - ".claude/**"
-      - ".github/hooks/**"
   push:
     branches: [master]
     paths-ignore:
       - "docs/**"
       - "**/*.md"
       - ".claude/**"
-      - ".github/hooks/**"
   # Run by hand from the Actions tab to test a branch on all three systems.
   workflow_dispatch:
 
