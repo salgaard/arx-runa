@@ -45,8 +45,12 @@ Every point was checked against `master` with pull request #51 included. Line nu
 | 26-37 | Ideas for later | Idea | |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
 | 39 | A vault can be created without choosing a folder | Tested | Small |
+| 40 | Some steps can still overwrite another vault in the same folder | Read | Medium |
+| 41 | Starting the app twice removes the first one's cloud login | Read | Small |
+| 42 | A backup can fail partly without telling you | Read | Small |
+| 43 | An empty vault folder is left behind if the key file already exists | Read | Small |
 
-Suggested order: 1 and 2 together, because they share a fix, then 3 and 4.
+Suggested order: 1 and 2 together, because they share a fix, then 40, 3 and 4.
 
 ---
 
@@ -264,6 +268,45 @@ None of these change how the app works.
 **How to test:** a unit test for the form, and one that `create_vault` refuses an empty folder. The e2e tests create their vault without a folder today, so they need one too.
 
 ---
+
+### 40. Some steps can still overwrite another vault in the same folder
+
+**What happens:** two vaults that use the same storage folder can overwrite each other's `vault-header.json`, which is needed to recover a vault. Syncing, backing up, moving a vault and creating one in the cloud check for this and stop. These steps don't:
+
+- **Creating a vault in a local folder or on an external drive.** `validate_storage_destination` (`src-tauri/src/ui/auth_commands.rs`) only checks cloud storage.
+- **Setting up a recovery phrase, changing the password and changing the key file.** They call `upload_vault_header` without checking the folder. So does `retry_pending_vault_operation`.
+
+The app offers the recovery phrase right after a vault is created, so the two can follow each other. After that, the folder counts as the new vault's, and the next sync replaces the other vault's manifest too.
+
+**Until it is fixed:** give each vault its own folder.
+
+**Suggested fix:** look for `vault-header.json` in the chosen folder when a local or external vault is created. In the other steps, call `refuse_another_vaults_folder` (`src-tauri/src/storage/cloud/sync.rs`) before anything changes. Don't only put the check in `upload_vault_header`: a password or key file change uploads after the database has its new key, so stopping there would lock the user out, as in issue 1.
+
+**How to test:** put another vault's header in the mock cloud, run each step, and check that it is refused, that the header is still there, and that the vault still opens with the old password.
+
+### 41. Starting the app twice removes the first one's cloud login
+
+**What happens:** if Arx Runa is started while it is already open, the new one deletes the temporary folder with the first one's `rclone.conf`. The first one can then no longer reach the cloud until the vault is locked and opened again.
+
+**Why:** the clean-up at the start (`src-tauri/src/lib.rs`) removes every folder named `arx-runa-` plus 16 characters, without checking that it is left over from a crash. Nothing stops the app from being started twice.
+
+**Suggested fix:** let a second start show the window that is already open, for example with Tauri's single-instance plugin.
+
+**How to test:** start the app twice with a cloud vault open in the first, and sync.
+
+### 42. A backup can fail partly without telling you
+
+**What happens:** if the manifest or the vault header can't be uploaded to a backup, or the backup folder can't be checked, the backup still counts as successful. The files are there, but a recovery from that backup gives an older version of the vault, or none if it was the first backup.
+
+**Why:** `sync_to_destination` (`src-tauri/src/ui/sync_commands.rs`) only writes these errors to the log. Only failed blobs are counted.
+
+**Suggested fix:** count them as a failed backup, so they show up like failed blobs do. **How to test:** let the upload of the manifest fail in the mock cloud, and check the result.
+
+### 43. An empty vault folder is left behind if the key file already exists
+
+`create_vault` (`src-tauri/src/ui/auth_commands.rs`) makes the vault's folder before it checks whether there is already a key file at the chosen place. If there is, it stops and leaves the empty folder. It does no harm.
+
+**Fix:** check for the key file first. **Test:** no new folder after the error.
 
 ## Security and privacy improvements
 
