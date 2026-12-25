@@ -8,9 +8,10 @@ paths:
 
 # Tauri
 
-> Design: `docs/architecture/designs/tauri-ipc-and-frontend/design.md`
+> Design (history): `docs/architecture/designs/tauri-ipc-and-frontend/design.md`
 
 ## IPC / UI (`src/ui/`)
+- Commands stay thin: check input, call the backend, map the error. New logic and SQL go in `auth`, `storage` or `sharing`
 - Sanitise before IPC: no key material, no paths, no stack traces; return generic message; log details server-side (`RUST_LOG=debug`)
 - UI knows: `vault_id`, status, display metadata — never raw keys
 - All I/O commands `async`; long-running ops use `tauri::ipc::Channel<T>` for streaming
@@ -18,7 +19,7 @@ paths:
 - Validate vault-relative paths: allowlist + explicit traversal/absolute-path rejection (not denylist-only)
 - Password-bearing IPC: immediately convert `String` to `Zeroizing<Vec<u8>>`, scrub String backing bytes, drop original
 - `tauri::State<T>` for config — never for keys (mlocked memory)
-- `From<StorageError>` maps real variants (`Database`, `NotFound`, `ChecksumMismatch`, `Io`, `WrongKey`, `ConstraintViolation`); design §Error Sanitisation is illustrative and out of date
+- `From<StorageError>` maps real variants (`Database`, `NotFound`, `ChecksumMismatch`, `Io`, `WrongKey`, `ConstraintViolation`)
 - `storage::SyncError` and `storage::CloudTransportError` are the canonical cloud-error inputs for IPC sanitisation
 - `AppState.database` is `Arc<RwLock<Option<SqlCipherMetadataStore>>>`; no separate `DatabaseConnection` type
 - `AppState.cloud_transport` is `Arc<RwLock<Arc<dyn CloudTransport>>>`; `NoOpCloudTransport` default; `RcloneTransport` installed on `authenticate`/`create_vault`, reset on `lock`/`delete_vault`; write lock held only during swap — never across long ops

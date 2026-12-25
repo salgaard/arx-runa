@@ -2,17 +2,23 @@
 
 Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before upload; cloud receives opaque blobs only — no keys, names, or metadata.
 
-Design sources: `docs/architecture/designs/*/design.md` · `docs/architecture/design-invariants.md`. Canonical contract: each `## Contract Surface` section. If a change makes a doc, diagram or rule wrong, fix it in the same change.
-
-## Naming
-No abbreviations: `chunk_index` not `chunk_idx`. Rust keywords and acronyms (AEAD, KDF, HKDF) exempt.
-
 ## Hard rules
 - Never write unencrypted sensitive data to disk
-- User handles git — don't commit
+- `docs/architecture/design-invariants.md` has the rules the code must always follow
 - Finish what you start: no TODOs and no "deferred" parts. The project is in its final stage, so the work is fixing errors and hardening.
+- No abbreviations in names: `chunk_index` not `chunk_idx`. Rust keywords and acronyms (AEAD, KDF, HKDF) exempt.
+- Targets Win/macOS/Linux; preserve behavior across all three; platform-specific code requires equivalent or documented limitation
 
-## Known issues and report
+## Working on your own
+- Decide small things yourself. Ask first if something changes the security design, what users see, or can lose data.
+- Commit, push and open pull requests yourself, on a branch from `master`, when the tests pass. Merge to `master` only in `/release` or when the user says so.
+- Never push a version tag outside `/release`: it publishes the app to users.
+- A bug fix starts with a test that fails. All tests pass before you say you're done (about 1.5 minutes).
+- After a change to the window, look at it with `run-app`.
+
+## Docs
+- Always correct: `docs/how-it-works`, `docs/use-cases`, `docs/guides`, `docs/download.md`, `docs/known-issues.md`, `docs/architecture/design-invariants.md` and `.claude/rules`. If a change makes one of them wrong, fix it in the same change.
+- History, not updated: everything else in `docs/`. It explains why things are as they are. If it disagrees with the code, the code is right. A big new decision gets a new, short record in `docs/architecture-decisions`.
 - `docs/known-issues.md` lists every known bug and improvement. Check it before looking into a bug. Don't start anything under "Ideas for later" unless asked.
 - "The report" / "rapporten" is `docs/report/arx-runa-bachelorrapport.md`. It is handed in: read it, but don't change it.
 
@@ -23,13 +29,11 @@ Run from the repo root. Without `--workspace`, cargo skips the whole backend (`s
 - Format: `cargo fmt --all`
 - e2e (Windows and Linux): `npm test` in `src-tauri/tests/e2e`. It builds the app first; `E2E_SKIP_BUILD=1` reuses the last build. Setup: `docs/guides/development.md`.
 
-## Platform
-Targets Win/macOS/Linux; preserve behavior across all three; platform-specific code requires equivalent or documented limitation.
-
-## Output
-- Simple, precise and short: no filler, sycophantic openers, closing fluff, preamble before tool calls, or summaries nobody needs
-- Multi-step: `step → result → next`
-
 ## Lookup
 - Library APIs → context7
-- Rust definitions, callers and types → the LSP tool; text and docs → Grep
+- Rust definitions, callers and types → the LSP tool. The first lookup after a start can come back empty: try again, and check an empty answer with Grep.
+- Text and docs → Grep
+
+## Replies
+- Simple, precise and short: no filler, sycophantic openers, closing fluff, preamble before tool calls, or summaries nobody needs
+- Use plain words, and explain technical terms

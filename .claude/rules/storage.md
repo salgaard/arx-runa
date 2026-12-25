@@ -5,7 +5,7 @@ paths:
 
 # Storage
 
-> Design: `docs/architecture/designs/chunking-and-manifest/design.md`
+> Design (history): `docs/architecture/designs/chunking-and-manifest/design.md`
 
 ## Manifest (SQLCipher)
 - Keyed with `sqlcipher_key` — never `master_key`, never unencrypted

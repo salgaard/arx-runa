@@ -44,6 +44,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 | 25 | One error type sends its text straight to the window | Read | Small |
 | 26-37 | Ideas for later | Idea | |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
+| 39 | A vault can be created without choosing a folder | Tested | Small |
 
 Suggested order: 1 and 2 together, because they share a fix, then 3 and 4.
 
@@ -251,6 +252,16 @@ None of these change how the app works.
 - `docs/research/file-sharing-cryptography.md` credits CMT-1 and CMT-4 to the wrong paper. The names are from Bellare and Hoang (2022), not Chan and Rogaway.
 
 **Leftover code:** 30 `allow(dead_code)`, unused parameters in `pull_vault`, and the command `recover_from_cloud`, which the window never calls.
+
+### 39. A vault can be created without choosing a folder
+
+**What happens:** the form for a new vault starts with "Local Filesystem" and no folder, and it lets you continue like that. The vault opens, but nothing can be saved outside it. Sync only says "Manifest backup error", and setting up a recovery phrase in Settings only says "Vault configuration error".
+
+**Why:** `validate_vault_creation_form` (`src/auth.rs:268`) checks the name, password and key file, but not the storage. The backend saves the empty folder too, and only writes "path is empty" to the log when it tries to use it (`src-tauri/src/ui/auth_commands.rs:253`).
+
+**Suggested fix:** require a folder, or the matching fields for the other storage types, both in the form and in `create_vault`. The two messages should also say what is wrong.
+
+**How to test:** a unit test for the form, and one that `create_vault` refuses an empty folder. The e2e tests create their vault without a folder today, so they need one too.
 
 ---
 

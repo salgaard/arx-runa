@@ -1,3 +1,9 @@
+---
+description: Design a feature together with the user, one decision at a time, or review an existing design.
+argument-hint: "<topic> | review <design> | list"
+disable-model-invocation: true
+---
+
 # Interactive Design
 
 Collaborative design session for: $ARGUMENTS
@@ -10,9 +16,7 @@ This is a **conversation**, not an autonomous task. Present findings, ask questi
 
 $ARGUMENTS can be:
 
-1. **New design**: Topic or phase name
-   - `"Phase 6"`, `"phase-6"`, `"6"` → match to `docs/roadmap.md`
-   - `"error recovery strategy"` → standalone design
+1. **New design**: a topic, such as `"error recovery strategy"`, or the number of an idea in `docs/known-issues.md`
 
 2. **Review**: `review <filename>` or `review <topic>`
    - `review tauri-ipc` → exact match in `docs/architecture/designs/`
@@ -24,10 +28,11 @@ $ARGUMENTS can be:
 
 ## Phase 1 — Understand
 
-1. Parse $ARGUMENTS, check if it maps to a roadmap phase
+1. Parse $ARGUMENTS, and check `docs/known-issues.md` for the same idea
 2. Read context:
-   - `CLAUDE.md` — project constraints
-   - Existing designs in `docs/architecture/designs/`
+   - `CLAUDE.md` and `docs/architecture/design-invariants.md` — what must not change
+   - The code it touches, which is right if a design document disagrees
+   - Existing designs in `docs/architecture/designs/` — the reasons behind the code
    - Relevant ADRs in `docs/architecture-decisions/`
 3. Present summary of understanding
 4. Ask clarifying questions (scope, constraints, concerns)
@@ -69,7 +74,7 @@ For **each** major decision:
    **Recommendation**: Option X because <reason>
    ```
 
-2. Ask which option they prefer (use `ask_user` with choices)
+2. Ask which option they prefer (use the AskUserQuestion tool)
 3. **Stop and wait.**
 4. Record choice, move to next decision. Repeat until all decisions made.
 
@@ -88,15 +93,16 @@ For **each** major decision:
 
 1. Create `docs/architecture/designs/<design-name>/design.md`
 2. Include: decisions with rationale, options considered, security analysis
-3. Summarise key sections
-4. Ask if changes needed before artifacts
-5. **Stop and wait.**
+3. Put the rules the code must always follow in `docs/architecture/design-invariants.md`
+4. Summarise key sections
+5. Ask if changes needed before artifacts
+6. **Stop and wait.**
 
 ---
 
 ## Phase 6 — Artifacts
 
-1. Offer: diagrams, ADR, report-log entry
+1. Offer: diagrams, and a short decision record in `docs/architecture-decisions/`
 2. **Stop and wait.**
 3. Create only what requested.
 
@@ -125,7 +131,7 @@ For each section:
 1. Present summary table of proposed changes
 2. Ask: apply updates?
 3. **Stop and wait.**
-4. If confirmed: update document, update date, note reconsidered decisions
+4. If confirmed: write a short decision record in `docs/architecture-decisions/`, because old design documents are history, and correct `docs/architecture/design-invariants.md` if a rule has changed
 
 ---
 
@@ -145,14 +151,14 @@ When $ARGUMENTS is `list`:
 ```
 Agent: "I'll design X. Here's what I understand: [summary].
        Questions: 1) What's the scope? 2) Any constraints?"
-       [ask_user with choices + freeform]
+       [AskUserQuestion with choices + freeform]
 
 User:  "Scope is A and B, not C."
 
 Agent: "Researched prior art. Found: [summaries with links].
        Key decisions: auth method, storage format, sync strategy.
        Ready to explore options?"
-       [ask_user: "Yes, proceed", "Research more on...", freeform]
+       [AskUserQuestion: "Yes, proceed", "Research more on...", freeform]
 
 User:  "Yes, proceed"
 
@@ -160,7 +166,7 @@ Agent: "Decision 1 - Auth method:
        Option A: Password + TOTP ...
        Option B: Password + USB key file ...
        Recommendation: B because [reason]. Which do you prefer?"
-       [ask_user: "Option A", "Option B", "Discuss further", freeform]
+       [AskUserQuestion: "Option A", "Option B", "Discuss further", freeform]
 
 User:  "Option B"
 
@@ -174,5 +180,5 @@ Agent: "Recorded. Decision 2 - Storage format: ..."
 1. **Stop after each phase** — never auto-continue
 2. **One decision at a time** — don't overwhelm
 3. **Always present options** — even if one seems obviously better
-4. **Use the Ask tool** — with choices when options are clear
+4. **Use the AskUserQuestion tool** — with choices when options are clear
 5. **Cite sources** — link to RFCs, docs, prior art
