@@ -189,7 +189,6 @@ set_secret.update(|s| s.zeroize());
 - Tauri + Leptos template: https://github.com/tauri-apps/create-tauri-app
 - Thaw UI (Leptos components): https://github.com/thaw-ui/thaw
 - Fine-grained reactivity explanation: https://leptos-rs.github.io/leptos/
-- Frontend stack research: `docs/report-log/2026-03-30-frontend-stack-research.md`
 - Design system: `docs/architecture/design-system.md`
 
 ## Styling Decision (Addendum)

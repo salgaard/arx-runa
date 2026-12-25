@@ -43,7 +43,8 @@ Every point was checked against `master` with pull request #51 included. Line nu
 | 24 | Videos, HEIC and TIFF files keep their metadata | Read | Medium |
 | 25 | One error type sends its text straight to the window | Read | Small |
 | 26-37 | Ideas for later | Idea | |
-| R1-R29 | Errors in the report | Checked in the sources | |
+| 38 | Weak password settings from the cloud give no warning | Read | Small |
+| 39 | A vault can be created without choosing a folder | Tested | Small |
 
 Suggested order: 1 and 2 together, because they share a fix, then 3 and 4.
 
@@ -248,12 +249,19 @@ None of these change how the app works.
 
 **Docs:**
 
-- `docs/roadmap.md` lists phases 7-10 as planned and links to a file that isn't in the repo.
-- `docs/notes/pre-release-checklist.md` has nothing ticked off.
-- `CLAUDE.md` has an old folder path and mentions a file outside the repo (`RTK.md`). `.github/hooks/hooks.json` has two hooks that need `uvx`.
-- `docs/research/file-sharing-cryptography.md` credits CMT-1 and CMT-4 to the wrong paper. See R10.
+- `docs/research/file-sharing-cryptography.md` credits CMT-1 and CMT-4 to the wrong paper. The names are from Bellare and Hoang (2022), not Chan and Rogaway.
 
 **Leftover code:** 30 `allow(dead_code)`, unused parameters in `pull_vault`, and the command `recover_from_cloud`, which the window never calls.
+
+### 39. A vault can be created without choosing a folder
+
+**What happens:** the form for a new vault starts with "Local Filesystem" and no folder, and it lets you continue like that. The vault opens, but nothing can be saved outside it. Sync only says "Manifest backup error", and setting up a recovery phrase in Settings only says "Vault configuration error".
+
+**Why:** `validate_vault_creation_form` (`src/auth.rs:268`) checks the name, password and key file, but not the storage. The backend saves the empty folder too, and only writes "path is empty" to the log when it tries to use it (`src-tauri/src/ui/auth_commands.rs:253`).
+
+**Suggested fix:** require a folder, or the matching fields for the other storage types, both in the form and in `create_vault`. The two messages should also say what is wrong.
+
+**How to test:** a unit test for the form, and one that `create_vault` refuses an empty folder. The e2e tests create their vault without a folder today, so they need one too.
 
 ---
 
@@ -327,13 +335,19 @@ Location and camera data is only removed from JPEG and PNG. iPhone photos are of
 
 **Fix:** use fixed reasons instead of free text. **Test:** each reason gives the expected message.
 
+### 38. Weak password settings from the cloud give no warning
+
+On a new device, the Argon2id settings come from `vault-header.json` in the cloud, because there is no local copy to compare with. Settings below OWASP's minimum are rejected (`src-tauri/src/storage/cloud/vault_header.rs:224`), but settings between the minimum and the app's own defaults are accepted without a word. The app only creates vaults with its defaults, so weaker settings mean that someone changed the file.
+
+**Fix:** tell the user before they type the password. **Test:** a header with weaker settings gives the warning, and one with the defaults doesn't.
+
 ---
 
 ## Ideas for later
 
 | No. | Idea | Note |
 |-----|------|------|
-| 26 | Hardware keys such as YubiKey | FIDO2 with `hmac-secret` can give the same secret every time, so it could replace the key file. The report says it can't, see R1. |
+| 26 | Hardware keys such as YubiKey | FIDO2 with `hmac-secret` can give the same secret every time, so it could replace the key file. The report says it can't, but that is only true for the signature. |
 | 27 | Sharing with a group | One encrypted file and one key package per person. See `docs/notes/future-multi-user-manifest-design.md`. |
 | 28 | Padmé padding | Less wasted space than today. Should be a choice, because it shows more about file sizes. |
 | 29 | New key for a single file | The design allows it, but nothing in the app does it. |
@@ -351,56 +365,6 @@ Location and camera data is only removed from JPEG and PNG. iPhone photos are of
 - If you lose both the key file and the recovery phrase, nobody can open the vault.
 - Revoking a share can't remove a file that has already been downloaded.
 - If a contact's private key is stolen, old share packages to that contact can be opened (no forward secrecy).
-
----
-
-## Errors in the report
-
-These are errors in the text of `docs/report/arx-runa-bachelorrapport.md`, and most of them say nothing about the code. The report stays exactly as it was delivered. The list is here so the errors aren't copied into other docs. "Line" is the line in the `.md` file.
-
-### Wrong facts or sources
-
-| No. | Where | The report says | What is right |
-|-----|-------|-----------------|---------------|
-| R1 | §7.1, §7.4, §12.2, glossary (lines 401, 623, 1443, 1590) | FIDO2 can't give the same secret twice | Only true for the signature. The `hmac-secret` extension gives the same secret every time. |
-| R2 | §6.1 (line 185) | 2⁻³³ risk of a collision after 2⁸⁰ messages, from §3.1 | 2⁻³², from section 2.1 of `draft-irtf-cfrg-xchacha-03`. |
-| R3 | Table 6.1 (line 191) | RFC 8452 §6.2.1 | That section doesn't exist. The 2³⁶ limit is in sections 4, 5 and 6. |
-| R4 | Table 6.1 (line 191) | McLean (2016) as a source about AES-GCM-SIV | McLean reviewed AES-SIV in a Java library, which is another algorithm. |
-| R5 | Appendix D (lines 1603, 1728) | The settings are RFC 9106's "recommended minimum values" | They are its "second recommended option" (`t=3`, `p=4`, 64 MiB). |
-| R6 | Appendix D (line 1728) | OWASP recommends the same settings | OWASP's minimum is lower: 19 MiB, `t=2`, `p=1`. |
-| R7 | Appendix D (line 1728) | About 16 guesses per second | That is per core, not per computer. |
-| R8 | §9.2 (line 1038) | `ssh-agent` refuses to start if memory can't be locked, with NIST SP 800-57 as the source | NIST doesn't mention OpenSSH, and `ssh-agent.c` doesn't lock memory. It encrypts keys in memory and turns off core dumps. |
-| R9 | Introduction (line 7) | The e-Evidence regulation lets authorities demand data across the EU | It only applied from 18 August 2026, after the report was handed in, and Denmark isn't covered. Only checked in secondary sources. |
-| R10 | §10.2 (line 1231) | "CMT-4 (full key commitment)" from Chan and Rogaway | The name is from Bellare and Hoang (2022). CMT-4 commits to all inputs, and CMT-1 to only the key. Chan and Rogaway made CTX, see issue 20. |
-| R11 | §11.4 (line 1418) | The quadrants Q1-Q4 are Marick's | Marick made the matrix. The numbers were added by Crispin and Gregory. |
-| R12 | Table 8.2 (line 654) | 88%, from Nikitin et al. | The number is the report's own calculation. |
-| R13 | Table 6.2 (line 212) | NIST SP 800-63B from 2017 | Correct when used, but it has been replaced by a newer version. |
-
-### Doesn't match the code
-
-| No. | Where | The report says | What the code does |
-|-----|-------|-----------------|--------------------|
-| R14 | §8.5, figure 8.3 (lines 829, 845) | Three outcomes for equal, higher and lower counters, and `!=` in the figure | Only stops when the cloud's counter is higher. See issue 23. |
-| R15 | Figure 8.4 (line 906) | Recovery downloads all blobs | Only the header and manifest. Files are downloaded when they are needed. |
-| R16 | §6.3, figure 10.1 (lines 281, 1236-1265) | Sharing copies the existing blobs and sends the file's own key | Files are encrypted again with a new key for the share. |
-| R17 | §6.3 (line 281) | The design makes it possible to change the key of a single file | True, but the app can't do it yet. See idea 29. |
-| R18 | §9.2 (line 1060) | `KeyEncryptionKey` isn't locked in memory | The session's own copy is locked, like the two other session keys. Only the working copies aren't. |
-| R19 | §9.4 (line 1145) | At most one video answer in memory | Two for a short moment. |
-| R20 | §9.4 (lines 1151, 1164) | The window is cleared in `session_context.rs` on `SessionEvent::Locked` | It happens in `src/app.rs` and `layout.rs`. |
-| R21 | §7.2 (line 407) | The key file's fingerprint is in the vault header | Only in the local one. It is removed before upload, which is better than the report says. |
-| R22 | §7.3 (line 568) | An attacker can't tell the recovery slot from the normal one | They can, because the method name is readable. See issue 22. |
-| R23 | Figure 7.2, listing 7.3 (lines 501, 533) | The AAD without its prefix | It is a prefix and the vault ID. |
-| R24 | Figure 7.1 (line 426) | Unlocking takes about 1 second | The report's own measurement is 61 ms (line 1728). |
-| R25 | Figure 8.2a (line 754) | Database schema version 9 | Version 10. |
-| R26 | Appendix B, S-1 and I-7 (lines 1628, 1640) | A BLAKE3 fingerprint, and a `blob:` address | SHA-256, and a `data:` address. |
-| R27 | §11.2, §11.3 (lines 1395, 1414) | Tests against a real cloud only use Backblaze B2 | They can also use Google Drive and OneDrive. |
-
-### References and wording
-
-| No. | Where | Error |
-|-----|-------|-------|
-| R28 | Lines 80, 1628, 1641, 1642, 1643, 1713 | Points to §12.2.2, §12.2.3 and §13.2, which don't exist. |
-| R29 | Lines 635, 829, 1006 and listing 10.1 | `REQ-VAULT-007` should be `REQ-VAULT-001`. "Lige" should be "ens" on line 829. Listing 10.1 has a comment that isn't in the code. |
 
 ---
 

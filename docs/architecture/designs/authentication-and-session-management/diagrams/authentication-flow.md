@@ -110,4 +110,3 @@ The authentication flow covers four scenarios:
 ## Related
 
 - Design document: [../design.md](../design.md)
-- Report log: [../../../../report-log/2026-03-29-204153-authentication-session-design.md](../../../../report-log/2026-03-29-204153-authentication-session-design.md)

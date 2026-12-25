@@ -1,5 +1,7 @@
 # Arx Runa — Cryptographic Primitives Design
 
+> **History:** this page shows the design as it was planned, and it isn't kept up to date. If it disagrees with the code, the code is right. The rules that still apply are in [Global Design Invariants](../../design-invariants.md).
+
 > Status: Design complete. Implementation target: Phase 1.
 > Last updated: 2026-04-13 (reviewed)
 

@@ -10,6 +10,7 @@ const {
   createAndUnlockVault,
   unlockExistingVault,
   lockVault,
+  hasVaultCard,
 } = require("../helpers/vault");
 
 describe("Zero-Trace: no sensitive browser-side state after lock", function () {
@@ -31,11 +32,10 @@ describe("Zero-Trace: no sensitive browser-side state after lock", function () {
     await browser.waitUntil(
       async () => {
         const lockBtn = await browser.$('[data-testid="lock-button"]');
-        const vaultCard = await browser.$('[data-testid="vault-card"]');
         const passwordInput = await browser.$('[data-testid="password-input"]');
         return (
           (await lockBtn.isExisting()) ||
-          (await vaultCard.isExisting()) ||
+          (await hasVaultCard(browser)) ||
           (await passwordInput.isExisting())
         );
       },
@@ -53,8 +53,7 @@ describe("Zero-Trace: no sensitive browser-side state after lock", function () {
       const backBtn = await browser.$('//button[normalize-space()="← Back"]');
       await backBtn.waitForExist({ timeout: 10000 });
       await backBtn.click();
-      const vaultCard = await browser.$('[data-testid="vault-card"]');
-      await vaultCard.waitForExist({
+      await browser.waitUntil(() => hasVaultCard(browser), {
         timeout: 20000,
         timeoutMsg: "vault picker did not appear after returning from unlock form",
       });
