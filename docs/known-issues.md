@@ -4,7 +4,7 @@ This is a list of everything known to be wrong or worth improving in Arx Runa. I
 
 Every point was checked against `master` with pull request #51 included. Line numbers are from that version, so search for the function name if they have moved.
 
-**How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are.
+**How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
 **How sure is it?**
 
@@ -31,7 +31,6 @@ Every point was checked against `master` with pull request #51 included. Line nu
 | 11 | Two devices that sync at the same moment can overwrite each other | Read | Large |
 | 12 | The database allows more than one primary destination | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
-| 14 | The fix from pull request #51 isn't released | Read | Small |
 | 15 | Two points that aren't described here | Read | Small |
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
 | 17 | Some copies of keys aren't wiped from memory | Read | Small |
@@ -46,7 +45,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 | 26-37 | Ideas for later | Idea | |
 | R1-R29 | Errors in the report | Checked in the sources | |
 
-Suggested order: 14 first, because the fix is already written. Then 1 and 2 together, because they share a fix, then 3 and 4.
+Suggested order: 1 and 2 together, because they share a fix, then 3 and 4.
 
 ---
 
@@ -54,7 +53,7 @@ Suggested order: 14 first, because the fix is already written. Then 1 and 2 toge
 
 ### 1. Changing the password without internet locks you out of the vault
 
-**What happens:** if a cloud is set up and the upload fails while the password is changed, the vault can't be opened again after it is locked. The old password, the new password and the recovery phrase are all rejected. Versions 0.1.7, 0.1.8 and 0.1.9 all have the same code.
+**What happens:** if a cloud is set up and the upload fails while the password is changed, the vault can't be opened again after it is locked. The old password, the new password and the recovery phrase are all rejected. Versions 0.1.7 to 0.1.10 all have the same code.
 
 **Why:** the vault header holds the salt that turns the password into a key. The change happens in this order:
 
@@ -261,10 +260,6 @@ None of these change how the app works.
 ## Security and privacy improvements
 
 None of these is known to have exposed anyone's files. Some are limits of the design that can be made smaller.
-
-### 14. The fix from pull request #51 isn't released
-
-Versions up to 0.1.9 don't have it. Everyone who uses sharing needs a new version. **Fix:** release 0.1.10.
 
 ### 15. Two points that aren't described here
 
