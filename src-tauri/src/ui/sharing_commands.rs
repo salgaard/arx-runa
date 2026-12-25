@@ -14,6 +14,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::crypto::{FileId, WrappedFileKey, unwrap_file_key};
+use crate::sharing::received_remote::{DriveScope, b2_remote, drive_remote};
 use crate::sharing::{
     Contact, ContactId, DisplayName, SharingStore, X25519PublicKey, export_public_key_bytes,
     import_share_package, public_key_qr_string,
@@ -1243,28 +1244,20 @@ async fn write_receipt_blob(
 
 /// Builds the B2 rclone conf, remote root, and remote path for a receipt upload.
 ///
-/// Returns `None` (after logging) if the cloud endpoint lacks B2 credentials.
+/// Returns `None` (after logging) if the cloud endpoint lacks valid B2 credentials.
 fn receipt_conf_b2(
     cloud_endpoint: &serde_json::Value,
     receipt_prefix: &str,
     receipt_uuid: Uuid,
 ) -> Option<(String, String, String)> {
-    let (Some(key_id), Some(app_key), Some(bucket), Some(path_prefix)) = (
-        cloud_endpoint.get("key_id").and_then(|v| v.as_str()),
-        cloud_endpoint
-            .get("application_key")
-            .and_then(|v| v.as_str()),
-        cloud_endpoint.get("bucket").and_then(|v| v.as_str()),
-        cloud_endpoint.get("path_prefix").and_then(|v| v.as_str()),
-    ) else {
-        tracing::warn!("receipt: missing B2 credentials in cloud_endpoint");
+    let Ok(remote) = b2_remote("arxshare-rcpt", cloud_endpoint) else {
+        tracing::warn!("receipt: missing or invalid B2 credentials in cloud_endpoint");
         return None;
     };
 
-    let conf_content = format!("[arxshare-rcpt]\ntype = b2\naccount = {key_id}\nkey = {app_key}\n");
-    let remote_root = format!("arxshare-rcpt:{bucket}/{path_prefix}{receipt_prefix}");
+    let remote_root = format!("{}/{receipt_prefix}", remote.root);
     let remote_path = format!("{receipt_uuid}.blob");
-    Some((conf_content, remote_root, remote_path))
+    Some((remote.config, remote_root, remote_path))
 }
 
 /// Builds the Google Drive rclone conf, remote root, and remote path for a receipt upload.
@@ -1272,39 +1265,20 @@ fn receipt_conf_b2(
 /// Uses `scope = drive` (writable, unlike the read-only share-download config) so the
 /// recipient Service Account can create the `{receipt_prefix}/` subfolder and upload the
 /// blob. `folder_id` is the share folder, so the receipt path is relative to it.
-/// Returns `None` (after logging) if the cloud endpoint lacks Drive credentials.
+/// Returns `None` (after logging) if the cloud endpoint lacks valid Drive credentials.
 fn receipt_conf_gdrive(
     cloud_endpoint: &serde_json::Value,
     receipt_prefix: &str,
 ) -> Option<(String, String, String)> {
-    let (Some(folder_id), Some(sa_json_raw)) = (
-        cloud_endpoint.get("folder_id").and_then(|v| v.as_str()),
-        cloud_endpoint
-            .get("sa_credentials_json")
-            .and_then(|v| v.as_str()),
-    ) else {
-        tracing::warn!("receipt: missing Drive credentials in cloud_endpoint");
+    let Ok(remote) = drive_remote("arxshare-rcpt", DriveScope::ReadWrite, cloud_endpoint) else {
+        tracing::warn!("receipt: missing or invalid Drive credentials in cloud_endpoint");
         return None;
     };
 
-    let Some(sa_json_compact) = serde_json::from_str::<serde_json::Value>(sa_json_raw)
-        .ok()
-        .and_then(|v| serde_json::to_string(&v).ok())
-    else {
-        tracing::warn!("receipt: invalid Drive SA credentials in cloud_endpoint");
-        return None;
-    };
-
-    let conf_content = format!(
-        "[arxshare-rcpt]\ntype = drive\nscope = drive\n\
-         service_account_credentials = {sa_json_compact}\n\
-         root_folder_id = {folder_id}\n"
-    );
-    let remote_root = "arxshare-rcpt:".to_owned();
     // Fixed name: overwrite the owner-pre-created placeholder in place. The SA has
     // no Drive quota to create a new file, but can update this existing one.
     let remote_path = format!("{receipt_prefix}/{}", crate::sharing::RECEIPT_BLOB_NAME);
-    Some((conf_content, remote_root, remote_path))
+    Some((remote.config, remote.root, remote_path))
 }
 
 /// Decrypts chunk blobs for a received share, writing plaintext to `destination`.

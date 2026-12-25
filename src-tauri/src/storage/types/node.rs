@@ -1,4 +1,4 @@
-use std::convert::TryFrom;
+use std::str::FromStr;
 
 use uuid::Uuid;
 
@@ -23,11 +23,11 @@ impl AsRef<str> for NodeType {
     }
 }
 
-impl TryFrom<&str> for NodeType {
-    type Error = String;
+impl FromStr for NodeType {
+    type Err = String;
 
     /// Parses a SQL node-type string into a strongly typed value.
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "file" => Ok(Self::File),
             "directory" => Ok(Self::Directory),
