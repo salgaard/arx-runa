@@ -1,9 +1,25 @@
 name: CI
 
-# PRs only: master only changes through PRs, so a run after merge would repeat the same tests.
+# Pull requests are tested on Linux only, so they finish quickly. After a merge, master is
+# tested on Linux, Windows and macOS. Check that this run has passed before a release.
+# The run on master also fills the build cache that pull requests start from.
 on:
   pull_request:
     branches: [master]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - ".claude/**"
+      - ".github/hooks/**"
+  push:
+    branches: [master]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - ".claude/**"
+      - ".github/hooks/**"
+  # Run by hand from the Actions tab to test a branch on all three systems.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [ubuntu-24.04, windows-latest, macos-latest]
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "windows-latest", "macos-latest"]') }}
 
     steps:
       - name: Checkout repository
@@ -59,7 +75,9 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-targets --all-features
 
+      # On Linux, the e2e job already makes a release build.
       - name: Release build
+        if: runner.os != 'Linux'
         run: cargo build -p arx-runa-tauri --release
 
   e2e:
@@ -112,11 +130,28 @@ jobs:
           echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           echo "PERL=C:\Strawberry\perl\bin\perl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Install Trunk (WASM bundler)
-        run: cargo install trunk --locked
+      # Ready-made programs instead of compiling them, which took 10 minutes.
+      # To update one, change the version and the checksum from its GitHub release.
+      - name: Install Trunk and tauri-cli (Linux)
+        if: runner.os == 'Linux'
+        env:
+          TRUNK_VERSION: v0.22.3
+          TRUNK_SHA256: 755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797
+          TAURI_CLI_VERSION: v2.13.1
+          TAURI_CLI_SHA256: a7ce5f42f83c7c6d943b64497969a36d496ca7a10f5be1c4e231e4c29684a245
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o trunk.tgz "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o tauri-cli.tgz "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-${TAURI_CLI_VERSION}/cargo-tauri-x86_64-unknown-linux-gnu.tgz"
+          printf '%s  %s\n' "$TRUNK_SHA256" trunk.tgz "$TAURI_CLI_SHA256" tauri-cli.tgz | sha256sum --check --strict
+          tar -xzf trunk.tgz -C "$HOME/.cargo/bin" trunk
+          tar -xzf tauri-cli.tgz -C "$HOME/.cargo/bin" cargo-tauri
 
-      - name: Install tauri-cli
-        run: cargo install tauri-cli --locked
+      - name: Install Trunk and tauri-cli (other systems)
+        if: runner.os != 'Linux'
+        run: |
+          cargo install trunk --locked
+          cargo install tauri-cli --locked
 
       - name: Install tauri-driver
         run: cargo install tauri-driver --locked

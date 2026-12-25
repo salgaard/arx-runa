@@ -19,11 +19,17 @@ runs:
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-03-27
       with:
+        # A fixed version, so a new Rust release can't make the checks fail by itself.
+        toolchain: 1.101.0
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
 
     - name: Cache cargo registry and build artifacts
       uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+      with:
+        # A cache saved by a pull request can only be used by that pull request.
+        # Only master saves, and all pull requests start from its cache.
+        save-if: ${{ github.ref == 'refs/heads/master' }}
 
     - name: Prepare CI rclone sidecar stub
       shell: bash
