@@ -6,7 +6,7 @@
 // exercising the WebView2 layer directly.
 
 const assert = require("assert");
-const { LOADING_STATE_VAULT_NAME, createAndUnlockVault, lockVault, dismissDemoWarning } = require("../helpers/vault");
+const { LOADING_STATE_VAULT_NAME, createAndUnlockVault, lockVault, dismissDemoWarning, clearMessages } = require("../helpers/vault");
 
 describe("Loading states: vault creation", function () {
   // Each test in this suite operates on a fresh vault creation flow, so we
@@ -104,8 +104,8 @@ describe("Loading states: vault creation", function () {
     // Vault is unlocked from the previous test. Trigger a sync and check the
     // button state transitions correctly.
     const syncBtn = await browser.$('[data-testid="sync-button"]');
-    // The message about the new vault covers the button for a few seconds.
-    await syncBtn.waitForClickable({ timeout: 10000 });
+    await syncBtn.waitForExist({ timeout: 10000 });
+    await clearMessages(browser);
 
     // Only check if there is something to sync or if sync is available.
     const isDisabledBefore = await syncBtn.getAttribute("disabled");
