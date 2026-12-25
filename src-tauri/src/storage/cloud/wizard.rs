@@ -1134,10 +1134,9 @@ mod tests {
     async fn test_bundled_rclone_goes_straight_to_the_browser_step() {
         let rclone = crate::tests::scenarios_real_cloud::bundled_rclone();
         let timeout = std::time::Duration::from_secs(30);
-        if run_rclone(&rclone, vec!["version".into()], timeout)
-            .await
-            .is_err()
-        {
+        // The CI has an empty file in its place, which Linux may run without an error.
+        let version = run_rclone(&rclone, vec!["version".into()], timeout).await;
+        if !version.is_ok_and(|output| output.starts_with("rclone v")) {
             return;
         }
 
