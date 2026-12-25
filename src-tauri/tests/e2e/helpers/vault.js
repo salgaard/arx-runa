@@ -6,6 +6,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { testDataDirectory } = require("./app");
 
 const TEST_VAULT_PASSWORD = "e2e-test-password-arx-runa-2026";
 const TEST_VAULT_NAME = "e2e-test-vault";
@@ -208,9 +209,14 @@ async function lockVault(browser) {
   );
 }
 
-// Removes vault directories created by the e2e tests and run-app.js.
-// Matches by name in vault-header.json so no UUID needs to be tracked.
+// Removes everything the e2e tests and run-app.js have created.
 function cleanupTestVaults() {
+  if (testDataDirectory) {
+    fs.rmSync(testDataDirectory, { recursive: true, force: true });
+    return;
+  }
+
+  // A release build uses the app's real folder, so only remove the vaults with the tests' names.
   const platform = os.platform();
   let dataDir;
   if (platform === "win32") {

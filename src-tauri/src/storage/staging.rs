@@ -12,9 +12,9 @@ use crate::storage::sqlcipher::SqlCipherMetadataStore;
 
 /// Resolves the default staging-directory path for the current platform.
 pub fn default_staging_directory() -> Result<PathBuf, StorageError> {
-    let base = dirs::data_dir()
+    let base = crate::platform::application_directories::data_directory()
         .ok_or_else(|| StorageError::Io("data directory unavailable".to_owned()))?;
-    Ok(base.join("arx-runa").join("staging"))
+    Ok(base.join("staging"))
 }
 
 /// Creates the staging directory and its `pending/` and `cache/` subdirectories

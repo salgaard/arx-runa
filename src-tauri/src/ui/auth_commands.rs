@@ -1056,9 +1056,8 @@ pub async fn get_session_status(state: State<'_, AppState>) -> Result<SessionSta
 /// with the pending operation details.
 #[tauri::command]
 pub async fn check_pending_vault_operations(state: State<'_, AppState>) -> Result<bool, IpcError> {
-    let config_dir = dirs::config_dir()
-        .ok_or_else(|| IpcError::InternalError("Could not determine config directory".into()))?
-        .join("arx-runa");
+    let config_dir = crate::platform::application_directories::config_directory()
+        .ok_or_else(|| IpcError::InternalError("Could not determine config directory".into()))?;
 
     let pending_path = config_dir.join("pending-vault-header.json");
 
@@ -1114,9 +1113,8 @@ pub async fn retry_pending_vault_operation(
     let _ = key_file_path; // accepted at IPC boundary; not consumed in upload-retry path
     require_active_session(&state).await?;
 
-    let pending_dir = dirs::config_dir()
-        .ok_or_else(|| IpcError::InternalError("Could not determine config directory".into()))?
-        .join("arx-runa");
+    let pending_dir = crate::platform::application_directories::config_directory()
+        .ok_or_else(|| IpcError::InternalError("Could not determine config directory".into()))?;
 
     let pending_path = pending_dir.join("pending-vault-header.json");
 

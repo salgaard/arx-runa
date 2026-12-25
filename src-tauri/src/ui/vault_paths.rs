@@ -1,7 +1,7 @@
 //! Vault path helpers for local vault-root discovery.
 //!
-//! Phase 6 supports a single vault per device. The vault root is
-//! `dirs::data_dir()/arx-runa/vaults/`. Each vault occupies one sub-directory
+//! The vault root is `vaults/` in the app's data directory (see
+//! `platform::application_directories`). Each vault occupies one sub-directory
 //! named by its UUID v4 vault identifier.
 
 use std::path::PathBuf;
@@ -14,9 +14,8 @@ use crate::ui::error::IpcError;
 /// On macOS: `~/Library/Application Support/arx-runa/vaults`
 /// On Linux: `~/.local/share/arx-runa/vaults`
 pub(crate) fn default_vault_root() -> PathBuf {
-    dirs::data_dir()
-        .expect("data_dir must be available")
-        .join("arx-runa")
+    crate::platform::application_directories::data_directory()
+        .expect("data directory must be available")
         .join("vaults")
 }
 
