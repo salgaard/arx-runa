@@ -449,7 +449,18 @@ Other profiles in `.vscode/launch.json`:
 
 ## Claude Code setup (optional)
 
-`CLAUDE.md` and `.claude/` hold the project's rules, commands and permissions, and one hook: when Claude finishes and Rust files have changed, it runs `cargo fmt` and clippy.
+`CLAUDE.md` and `.claude/` hold the project's rules, skills and permissions, and one hook: when Claude finishes and Rust files have changed, it runs `cargo fmt` and clippy.
+
+You start these yourself:
+
+- `/release` publishes a new version, from the checks to the installers. `/release check` only runs the checks.
+- `/fix-issue <number>` fixes an issue from [Known Issues](../known-issues.md), from a failing test to a pull request.
+- `/interactive-design` and `/interactive-research` work through a design or a topic together with you.
+
+Claude can also use these on its own:
+
+- `/run-app` opens the app with a test vault and takes screenshots.
+- `/add-scenario-test` writes a test for a whole flow in the backend.
 
 ### rust-analyzer (LSP)
 
@@ -528,11 +539,11 @@ The application version lives in **one place**: `[workspace.package].version` in
 version and the auto-updater both come from this build version, **not** from the git tag (the tag
 only triggers the workflow and names the release).
 
-Per release:
+In Claude Code, `/release` does all of this and checks the result. By hand:
 
-1. Bump the version in the root `Cargo.toml` (`[workspace.package]` → `version`), e.g. `0.1.0` → `0.1.1`.
-2. Commit.
-3. Tag with the **matching** version and push:
+1. Bump the version in the root `Cargo.toml` (`[workspace.package]` → `version`), e.g. `0.1.0` → `0.1.1`, and run `cargo update --workspace`.
+2. Merge it to `master` with a pull request, and wait until the CI run on `master` has passed on all three systems.
+3. Tag the merge commit with the **matching** version and push the tag:
    ```bash
    git tag v0.1.1
    git push origin v0.1.1
@@ -542,14 +553,8 @@ Rules:
 - Tag and workspace version must match (`vX.Y.Z` ↔ `version = "X.Y.Z"`).
 - The version must strictly increase (semver) or the updater won't offer the update — a tag bump
   alone, with the version unchanged, ships a "release" that no installed app recognizes as newer.
-
-Re-tagging (delete then re-push):
-```bash
-git tag -d v0.1.0
-git push origin --delete v0.1.0
-git tag v0.1.0
-git push origin v0.1.0
-```
+- Never move or reuse a tag that has been pushed, because someone may already have that version. If a release
+  fails because of the code, fix it and release the next patch version.
 
 ### Auto-updater
 

@@ -6,7 +6,7 @@ paths:
 
 # Sharing
 
-> Design: `docs/architecture/designs/file-sharing/design.md`
+> Design (history): `docs/architecture/designs/file-sharing/design.md`
 
 - `SharingStore` is the sharing storage boundary in `sharing::store`; never extend `MetadataStore` with sharing-specific methods
 - `sharing::` treats `vault_identity` as read-only; identity generation stays in `auth::ceremonies::create::create_vault`

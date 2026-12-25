@@ -1,3 +1,8 @@
+---
+description: Write a scenario test in src-tauri/src/tests that runs a whole flow (auth, backup, sync, sharing or destinations) against a mock cloud. Use it when a change or bug spans several backend modules.
+argument-hint: "<scenario>"
+---
+
 # Add Scenario Test
 
 Add a scenario-level integration test for: $ARGUMENTS
@@ -117,13 +122,11 @@ async fn test_<unit>_<scenario>_<expected_outcome>() {
 
 ## Step 3 — Design the test
 
-Present:
-1. Proposed test name following `test_<unit>_<scenario>_<expected_outcome>`
+Decide, and say in a sentence or two what the test will prove:
+1. Test name following `test_<unit>_<scenario>_<expected_outcome>`
 2. Arrange / Act / Assert outline
 3. Which helpers from Step 2 will be used
 4. Expected assertion
-
-**Stop here and wait for approval before writing any code.**
 
 ---
 
@@ -140,4 +143,4 @@ Run:
 cargo test --package arx-runa-tauri -- tests::scenarios_<category>::<test_name> --nocapture
 ```
 
-Report the test output. If it fails, diagnose and fix before reporting success.
+If the test is for a bug that isn't fixed yet, it must fail, and for the right reason. Otherwise find out why it fails, and don't change what the test expects just to make it pass.

@@ -5,7 +5,7 @@ paths:
 
 # Auth
 
-> Design: `docs/architecture/designs/authentication-and-session-management/design.md`
+> Design (history): `docs/architecture/designs/authentication-and-session-management/design.md`
 
 - Tier 1: `master_key = Argon2id(password, salt)`; Tier 2: `master_key = Argon2id(password || key_file_bytes, salt)` — selected at vault creation, applies to entire vault
 - USB key file (Tier 2): 32 bytes random entropy, not device serial; mandatory factor — no password-only fallback; no TOTP (must be deterministic for KDF)
