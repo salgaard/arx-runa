@@ -49,7 +49,7 @@ Cloud credentials are never written to disk in plaintext. They are stored as enc
 
 You can configure one primary destination and any number of backup destinations. Every push goes to the primary; backups are mirrored from the primary on demand or on schedule using `rclone sync`. Because the blobs are already encrypted before they leave your device, copying them to a second cloud provider requires no re-encryption — the same XChaCha20-Poly1305 ciphertext lands verbatim on the backup. Losing your primary provider does not mean losing your data.
 
-Each vault needs its own folder, because two vaults in the same folder would overwrite each other. Syncing, backing up or moving a vault stops if the folder already holds another vault, and so does creating a vault in the cloud. A few other steps don't check this yet: see issue 40 in [Known Issues](../known-issues.md).
+Each vault needs its own folder, because two vaults in the same folder would overwrite each other. Arx Runa checks this before it creates, syncs, backs up or moves a vault, and before it changes the password, key file or recovery phrase. If the folder already holds another vault, it stops and changes nothing.
 
 ## The vault header in the cloud
 
