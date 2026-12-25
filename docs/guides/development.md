@@ -26,26 +26,23 @@ This guide walks through a complete first-time setup. Follow all steps in order 
    ```
    Restart your terminal after install so `perl` is on `PATH`. Verify: `perl -v`.
 
-4. **Node.js** v18 or later — the Trunk pre-build hook invokes `node` to compile Tailwind CSS v4:
+4. **Node.js** 22.23.4 or later (24.22.1 or later on version 24) — the Trunk pre-build hook invokes `node` to compile Tailwind CSS v4:
    ```powershell
    winget install OpenJS.NodeJS.LTS
    ```
 
-5. **Trunk** (Leptos/WASM bundler):
+5. **Trunk** (Leptos/WASM bundler) and the **Tauri CLI**:
    ```powershell
    cargo install trunk --locked
+   cargo install tauri-cli --locked
    ```
 
-6. **jq** — required by Claude Code hooks:
-   ```powershell
-   winget install jqlang.jq
-   ```
-
-7. **VS Code** with recommended extensions.
+6. **VS Code** with recommended extensions.
    Open the project — VS Code will prompt you to install from `.vscode/extensions.json`:
    - `rust-lang.rust-analyzer` — language server, inline hints, completions
-   - `ms-vscode.cpptools` — Windows backend debugger (`cppvsdbg`)
    - `tauri-apps.tauri-vscode` — Tauri project support
+
+   To debug the backend, also install `ms-vscode.cpptools` (the `cppvsdbg` debugger).
 
 ---
 
@@ -63,24 +60,20 @@ This guide walks through a complete first-time setup. Follow all steps in order 
    rustup target add wasm32-unknown-unknown
    ```
 
-3. **Node.js** v18 or later — via [Homebrew](https://brew.sh/) or [nvm](https://github.com/nvm-sh/nvm):
+3. **Node.js** 22.23.4 or later (24.22.1 or later on version 24) — via [Homebrew](https://brew.sh/) or [nvm](https://github.com/nvm-sh/nvm):
    ```bash
    brew install node
    ```
 
-4. **Trunk**:
+4. **Trunk** and the **Tauri CLI**:
    ```bash
    cargo install trunk --locked
+   cargo install tauri-cli --locked
    ```
 
-5. **jq**:
-   ```bash
-   brew install jq
-   ```
-
-6. **VS Code** with recommended extensions.
+5. **VS Code** with recommended extensions.
    Open the project — VS Code will prompt you to install from `.vscode/extensions.json`.
-   Use `vadimcn.vscode-lldb` for backend debugging instead of `ms-vscode.cpptools`.
+   Use `vadimcn.vscode-lldb` for backend debugging. `.vscode/launch.json` only has a debug profile for Windows.
 
 ---
 
@@ -95,7 +88,7 @@ sudo apt install -y \
   libssl-dev pkg-config \
   libgtk-3-dev libwebkit2gtk-4.1-dev \
   libayatana-appindicator3-dev librsvg2-dev \
-  jq
+  libudev-dev
 ```
 
 Then:
@@ -107,15 +100,16 @@ Then:
    rustup target add wasm32-unknown-unknown
    ```
 
-2. **Node.js** v18 or later:
+2. **Node.js** 22.23.4 or later (24.22.1 or later on version 24):
    ```bash
    curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
    sudo apt install -y nodejs
    ```
 
-3. **Trunk**:
+3. **Trunk** and the **Tauri CLI**:
    ```bash
    cargo install trunk --locked
+   cargo install tauri-cli --locked
    ```
 
 4. **VS Code** with recommended extensions.
@@ -130,7 +124,7 @@ npm install
 ```
 
 Populates `node_modules/` with `tailwindcss` and `@tailwindcss/cli`. Required before the first
-`cargo tauri dev` or `cargo build --release`. `node_modules/` is gitignored.
+`cargo tauri dev` or `cargo tauri build`. `node_modules/` is gitignored.
 
 ---
 
@@ -142,8 +136,7 @@ in git** (too large). You must download and place them in `src-tauri/bin/` befor
 ### Download and rename
 
 Go to [rclone.org/downloads](https://rclone.org/downloads/) and download the archive for your
-platform. For local development you only need your host platform's binary; building release
-bundles for all platforms requires all five.
+platform. You only need the one for your own computer.
 
 | Platform | Archive to download | Required filename in `src-tauri/bin/` |
 |---|---|---|
@@ -155,12 +148,17 @@ bundles for all platforms requires all five.
 
 The filename **must match exactly** — Tauri's sidecar loader resolves binaries by target triple.
 
-### Windows example
+### Windows
 
-1. Download `rclone-*-windows-amd64.zip` and extract it.
-2. Inside the extracted folder, find `rclone.exe`.
-3. Rename it to `rclone-x86_64-pc-windows-msvc.exe`.
-4. Move it into `src-tauri/bin/`.
+This downloads the same version as the releases use (`RCLONE_VERSION` in `release.yml`) and puts it in place:
+
+```powershell
+$ver = "v1.73.5"
+Invoke-WebRequest "https://github.com/rclone/rclone/releases/download/$ver/rclone-$ver-windows-amd64.zip" -OutFile rclone.zip
+Expand-Archive rclone.zip -DestinationPath rclone-tmp
+Copy-Item (Get-ChildItem rclone-tmp -Recurse -Filter rclone.exe | Select-Object -First 1).FullName src-tauri\bin\rclone-x86_64-pc-windows-msvc.exe
+Remove-Item rclone.zip, rclone-tmp -Recurse
+```
 
 ### macOS / Linux
 
@@ -171,13 +169,10 @@ chmod +x src-tauri/bin/rclone-*
 
 ### How the binary is located at runtime
 
-`rclone_binary_path` (`src-tauri/src/ui/commands_common.rs`) resolves the sidecar in this
-order: **next to the running executable** (where Tauri installs an `externalBin` sidecar in
-production, with the target-triple suffix stripped), then the app resource directory, then the
-system `PATH`. In development the binary isn't bundled next to the debug executable, so the app
-falls back to `PATH` — cloud features under `cargo tauri dev` therefore need rclone on `PATH`
-(or run a built bundle). A local vault never spawns rclone at creation time, which is why local
-vaults can be created even when rclone is missing while cloud vaults cannot.
+`rclone_binary_path` (`src-tauri/src/ui/commands_common.rs`) looks next to the running
+executable first, then in the app resource directory, then on the system `PATH`. The build copies
+the sidecar next to the executable, also for `cargo tauri dev`, so rclone doesn't have to be on
+`PATH`. Local vaults work even when rclone is missing; cloud vaults don't.
 
 ---
 
@@ -207,13 +202,13 @@ Then run:
 Get-Content .env.test | ForEach-Object {
     if ($_ -match '^([^#=]+)=(.*)$') { [System.Environment]::SetEnvironmentVariable($Matches[1].Trim(), $Matches[2].Trim()) }
 }
-cargo test -p arx-runa-tauri-lib real_cloud
+cargo test -p arx-runa-tauri real_cloud
 ```
 
 ```bash
 # macOS / Linux
 export $(grep -v '^#' .env.test | xargs)
-cargo test -p arx-runa-tauri-lib real_cloud
+cargo test -p arx-runa-tauri real_cloud
 ```
 
 ### Backblaze B2
@@ -226,27 +221,11 @@ cargo test -p arx-runa-tauri-lib real_cloud
 
 ### Google Drive
 
-The refresh token is obtained by running an OAuth flow through rclone. Use the **sidecar binary
-directly** — it is not in `PATH`:
+The refresh token comes from an OAuth flow in rclone. Run the sidecar for your platform (see the
+table above) with `config`, for example on Windows:
 
-**Windows:**
 ```powershell
 .\src-tauri\bin\rclone-x86_64-pc-windows-msvc.exe config
-```
-
-**macOS (Apple Silicon):**
-```bash
-./src-tauri/bin/rclone-aarch64-apple-darwin config
-```
-
-**macOS (Intel):**
-```bash
-./src-tauri/bin/rclone-x86_64-apple-darwin config
-```
-
-**Linux x64:**
-```bash
-./src-tauri/bin/rclone-x86_64-unknown-linux-gnu config
 ```
 
 In the interactive config wizard:
@@ -271,32 +250,32 @@ After the OAuth flow, in `rclone.conf` find the `[onedrive-test]` section and co
 
 ---
 
-## 1. Cargo workflow
+## Cargo workflow
 
 ```bash
-# Build
-cargo build
+# Build (without --workspace, only the frontend is built)
+cargo build --workspace
 
 # Run full app (frontend + backend)
 cargo tauri dev
 
-# Production bundle
+# Production bundle (needs the updater key, see "Building release installers locally")
 cargo tauri build
 
 # Frontend only (Leptos/WASM via Trunk)
 trunk serve
 
-# Run tests
-cargo test
+# Run tests (without --workspace, only the frontend is tested)
+cargo test --workspace
 
 # Backend tests only
 cargo test -p arx-runa-tauri
 
-# Lint (enforced on all .rs edits via PostToolUse hook)
-cargo clippy -- -D warnings
+# Lint
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Format
-cargo fmt
+cargo fmt --all
 
 # Security audit
 cargo audit
@@ -310,9 +289,9 @@ cargo install cargo-audit
 
 ---
 
-### e2e tests (Zero-Trace frontend verification)
+### e2e tests
 
-The e2e tests in `src-tauri/tests/e2e/` run the real built app under WebdriverIO + tauri-driver and verify that the frontend leaves no sensitive traces in `localStorage`, `sessionStorage`, the DOM, or the URL after the vault locks.
+The e2e tests in `src-tauri/tests/e2e/` run the real built app under WebdriverIO + tauri-driver on Windows and Linux. They cover file operations, loading states and video, and check that nothing sensitive is left in `localStorage`, `sessionStorage`, the DOM or the URL after the vault locks.
 
 **One-time setup:**
 
@@ -325,11 +304,13 @@ The e2e tests in `src-tauri/tests/e2e/` run the real built app under WebdriverIO
    ```powershell
    cargo install --git https://github.com/chippers/msedgedriver-tool
    & "$HOME\.cargo\bin\msedgedriver-tool.exe"
-   Move-Item msedgedriver.exe "$HOME\.cargo\bin\msedgedriver.exe"
+   Move-Item -Force msedgedriver.exe "$HOME\.cargo\bin\msedgedriver.exe"
    ```
-   On macOS/Linux, `tauri-driver` uses the system WebKit WebDriver automatically (installed alongside `webkit2gtk`).
+   If the tests fail to start after an Edge update, run the last two commands again to get the matching driver.
 
-3. Install npm test dependencies:
+   On Linux, install the WebKit driver instead: `sudo apt install webkit2gtk-driver`. macOS has no driver for the app's window, so the tests can't run there.
+
+3. Install the npm test dependencies:
    ```bash
    cd src-tauri/tests/e2e && npm install
    ```
@@ -342,15 +323,23 @@ The e2e tests in `src-tauri/tests/e2e/` run the real built app under WebdriverIO
 cd src-tauri/tests/e2e && npm test
 
 # Skip the build if you already ran `cargo tauri build --debug --no-bundle`:
-E2E_SKIP_BUILD=1 npm test             # bash / macOS / Linux
+E2E_SKIP_BUILD=1 npm test             # bash
 $env:E2E_SKIP_BUILD=1; npm test       # PowerShell
 ```
 
-> **Important:** Do **not** set `E2E_SKIP_BUILD=1` after a plain `cargo build` (the VS Code debug workflow via F5). That binary uses `devUrl: http://localhost:1420` at runtime and shows a blank page when Trunk is not serving. Only `cargo tauri build` embeds the frontend WASM bundle into the binary.
+> **Important:** Only `cargo tauri build` puts the frontend inside the app. After a plain `cargo build` or the VS Code debug build (F5), the window stays blank, so don't use `E2E_SKIP_BUILD=1` with those.
 
 The tests take ~30–60 seconds once the app is built; the app window will open and close automatically.
 
-> **Note:** `cargo build --manifest-path src-tauri/Cargo.toml` alone is not sufficient — it produces a backend-only binary without the frontend WASM bundle embedded, causing the app to crash on startup. `cargo tauri build` (run automatically by `npm test`) compiles the Leptos frontend via Trunk first.
+---
+
+### Building the report
+
+`docs/report/build.ps1` needs version 11 of mermaid-cli, because version 12 removed the `-w` option the script uses:
+
+```powershell
+npm install -g --prefix "$env:APPDATA\npm" @mermaid-js/mermaid-cli@11
+```
 
 ---
 
@@ -366,28 +355,27 @@ steel, rune, bone) is declared in `input.css` inside an `@theme` block. Source:
 Benchmarks live in `src-tauri/benches/crypto_benchmarks.rs` and are driven by [Criterion.rs](https://bheisler.github.io/criterion.rs/book/).
 
 ```bash
-cd src-tauri
-cargo bench
+cargo bench -p arx-runa-tauri --bench crypto_benchmarks
 ```
 
-Two benchmark groups are defined:
+It has two parts:
 
 | Benchmark | What it measures |
 |---|---|
-| `argon2id_kdf` | Vault-unlock latency at production parameters (`m=65536 KiB, t=3, p=4`) |
-| `xchacha20_poly1305` | Chunk encrypt/decrypt throughput at 512 KiB and 4 MiB |
+| `argon2id_derive_master_key` | Vault-unlock latency at production parameters (`m=65536 KiB, t=3, p=4`) |
+| `chunk_crypto` | Chunk encrypt/decrypt throughput at 512 KiB and 4 MiB |
 
-Criterion writes HTML reports to `src-tauri/target/criterion/`. Open `target/criterion/report/index.html` to browse them. To compare two runs (e.g. before/after a change), install `critcmp`:
+Criterion writes HTML reports. Open `target/criterion/report/index.html` to browse them. To compare two runs (e.g. before/after a change), install `critcmp`:
 
 ```bash
 cargo install critcmp
-cargo bench -- --save-baseline before
+cargo bench -p arx-runa-tauri --bench crypto_benchmarks -- --save-baseline before
 # make your change
-cargo bench -- --save-baseline after
+cargo bench -p arx-runa-tauri --bench crypto_benchmarks -- --save-baseline after
 critcmp before after
 ```
 
-The measured results are documented in Bilag C of the bachelor report. The key finding: XChaCha20-Poly1305 throughput is ~989 MiB/s for encryption and ~825 MiB/s for decryption on a modern desktop; the CPU is not the bottleneck for cloud backup workloads.
+The measured results are in Bilag D of the bachelor report.
 
 ---
 
@@ -401,7 +389,7 @@ Fuzz targets live in `src-tauri/fuzz/fuzz_targets/`. They exercise the three par
 | `fuzz_manifest_backup` | Wire-format parsing of manifest backup blob (`[nonce\|ct\|tag]`) |
 | `fuzz_parse_chunk_size` | String-to-u64 validation of `chunk_size_bytes` |
 
-**Prerequisites:** cargo-fuzz uses libFuzzer, which is only available on **Linux and macOS**. On Windows, use WSL or run via CI.
+**Prerequisites:** cargo-fuzz uses libFuzzer, which is only available on **Linux and macOS**. On Windows, use WSL. CI doesn't run the fuzz targets.
 
 ```bash
 # Install cargo-fuzz (requires nightly — one-time)
@@ -418,7 +406,7 @@ cargo +nightly fuzz run fuzz_vault_header -- -max_total_time=60
 cargo +nightly fuzz list
 ```
 
-Corpus inputs accumulate in `src-tauri/fuzz/corpus/<target>/` and are checked into git so future runs start from known-interesting inputs. Crash artefacts land in `src-tauri/fuzz/artifacts/<target>/` (git-ignored).
+Inputs it finds are saved in `src-tauri/fuzz/corpus/<target>/` and crashes in `src-tauri/fuzz/artifacts/<target>/`. Both are git-ignored, so turn a crash into a normal test before you delete it.
 
 The `fuzzing` Cargo feature exposes `pub(crate)` functions to the external fuzz crate. It must never be enabled in production builds.
 
@@ -439,14 +427,14 @@ cargo geiger
 
 Expected output for Arx Runa:
 
-- `arx-runa-tauri` is marked `!` (unsafe used) — all unsafe is concentrated in `src-tauri/src/memory/` where `mlock` (Unix) and `VirtualLock` (Windows) lock key material in RAM. Every `unsafe` block carries a `// SAFETY:` comment.
-- **No unsafe** in `crypto/`, `auth/kdf.rs`, or `sharing/` — the cryptographic core is safe Rust throughout.
+- `arx-runa-tauri` is marked `!` (unsafe used). The unsafe code calls the operating system (locking keys in RAM, file permissions, finding USB drives), calls SQLCipher, or wipes typed passwords. Every `unsafe` block carries a `// SAFETY:` comment.
+- **No unsafe** in `crypto/`, `auth/kdf.rs` or `sharing/`, except in tests.
 
 Run `cargo geiger` after adding any dependency to verify no new unsafe surfaces have been introduced without review.
 
 ---
 
-## 2. Debugging
+## Debugging
 
 Set breakpoints in `src-tauri/src/**`, then press `F5` or open **Run and Debug** and select
 **`[Debug] Backend core (Windows)`**. This builds the binary via `build:tauri-debug`, then
@@ -459,61 +447,28 @@ Other profiles in `.vscode/launch.json`:
 
 ---
 
-## 3. AI Assistant Setup (Optional)
+## Claude Code setup (optional)
 
-The following MCP servers and LSP integrations are used with Claude Code in this project.
+`CLAUDE.md` and `.claude/` hold the project's rules, commands and permissions, and one hook: when Claude finishes and Rust files have changed, it runs `cargo fmt` and clippy.
 
 ### rust-analyzer (LSP)
 
-Provides Rust language intelligence. Install the component once:
+Shows Claude type errors right after an edit, and finds real definitions and callers. The plugin is turned on in `.claude/settings.json`. Set it up once:
 
 ```bash
 rustup component add rust-analyzer
+claude plugin install rust-analyzer-lsp@claude-plugins-official --scope project
 ```
 
-Used by:
-- **VS Code** — via the `rust-lang.rust-analyzer` extension (prompted on project open)
-- **GitHub Copilot** — LSP config in `.github/lsp.json` wires it to `.rs` files
-- **Claude Code** — picked up automatically via the VS Code extension
+VS Code uses the same component through the `rust-lang.rust-analyzer` extension.
 
-### jCodemunch / jDocmunch MCP
+### context7 (MCP)
 
-[github.com/jgravelle/jcodemunch-mcp](https://github.com/jgravelle/jcodemunch-mcp)
+Gives Claude current library documentation (Tauri, Leptos, tokio and others):
 
-Two MCP servers bundled together:
-- **jcodemunch** — code symbol search, call hierarchy, blast radius, dead code, dependency graphs
-- **jdocmunch** — markdown doc search and section retrieval
-
-Both are configured in `CLAUDE.md` as the preferred navigation tools. They significantly reduce
-token usage by returning targeted excerpts rather than full file reads.
-
-#### Indexing
-
-Both servers maintain a local index that must be kept in sync with the repository. Use the
-following phrases when talking to Claude to trigger re-indexing:
-
-| What you say | What Claude calls | When to use |
-|---|---|---|
-| `index jcodemunch` | `resolve_repo` → `index_folder` on the repo root | After adding/removing source files or pulling large changes |
-| `index jdocmunch` | `index_local` on `docs/` (incremental by default) | After adding or editing markdown docs |
-| `force re-index jcodemunch` | `index_folder` with `incremental: false` | When incremental misses changes (e.g. stale mtime cache) |
-| `force re-index jdocmunch` | `index_local` with `incremental: false` | Same — forces all files to be re-parsed |
-
-**Incremental vs full:**
-- **Incremental** (default) — only re-indexes files whose mtime changed. Fast, but can miss files if the cache is stale.
-- **Full** — re-parses every file. Use after `git pull` with many changes or if search results feel wrong.
-
-The jdocmunch index covers `docs/` only (162 `.md` files, ~3 800 sections). jcodemunch covers the full
-repository source tree.
-
-### context7 MCP
-
-Fetches up-to-date library documentation on demand (Tauri, Leptos, tokio, etc.) so Claude
-doesn't rely on potentially stale training data for API signatures.
-
-### RTK
-
-[github.com/rtk-ai/rtk](https://github.com/rtk-ai/rtk) — reasoning toolkit for AI agents.
+```bash
+claude mcp add --scope user --transport http context7 https://mcp.context7.com/mcp
+```
 
 ---
 
@@ -524,24 +479,6 @@ Use this when you need to test the packaged installer without going through GitH
 ### Prerequisites
 
 Ensure you have completed the [First-time setup](#first-time-setup-after-cloning) and have the rclone sidecar in place (see [Rclone sidecar binaries](#rclone-sidecar-binaries)).
-
-If you haven't installed the Tauri CLI yet:
-
-```powershell
-cargo install tauri-cli --locked
-```
-
-### Windows — one-liner rclone sidecar download
-
-If you haven't downloaded the sidecar yet, this fetches and places it automatically:
-
-```powershell
-$ver = "v1.68.2"
-Invoke-WebRequest "https://github.com/rclone/rclone/releases/download/$ver/rclone-$ver-windows-amd64.zip" -OutFile rclone.zip
-Expand-Archive rclone.zip -DestinationPath rclone-tmp
-Copy-Item (Get-ChildItem rclone-tmp -Recurse -Filter rclone.exe | Select-Object -First 1).FullName src-tauri\bin\rclone-x86_64-pc-windows-msvc.exe
-Remove-Item rclone.zip, rclone-tmp -Recurse
-```
 
 ### Build
 
@@ -556,7 +493,7 @@ cargo tauri build
 ```
 
 This compiles the Leptos frontend via Trunk, embeds the WASM bundle, and produces the installers
-plus the updater artifacts (`latest.json` + `.sig`).
+plus a `.sig` file for the updater. `latest.json` is only made by the release workflow.
 
 Notes:
 - This is the **updater** signature (proves an update came from us), **not** OS code signing.
@@ -569,11 +506,11 @@ Notes:
 
 | Format | Path |
 |---|---|
-| NSIS installer (`.exe`) | `src-tauri\target\release\bundle\nsis\` |
-| MSI installer (`.msi`) | `src-tauri\target\release\bundle\msi\` |
-| macOS disk image (`.dmg`) | `target/universal-apple-darwin/release/bundle/dmg/` |
-| Linux AppImage | `src-tauri/target/release/bundle/appimage/` |
-| Linux `.deb` | `src-tauri/target/release/bundle/deb/` |
+| NSIS installer (`.exe`) | `target\release\bundle\nsis\` |
+| MSI installer (`.msi`) | `target\release\bundle\msi\` |
+| macOS disk image (`.dmg`) | `target/release/bundle/dmg/` |
+| Linux AppImage | `target/release/bundle/appimage/` |
+| Linux `.deb` | `target/release/bundle/deb/` |
 
 ---
 
@@ -620,7 +557,8 @@ On startup the app checks for an update and offers to install it via a native di
 (`spawn_update_check` in `src-tauri/src/lib.rs`). The check is best-effort — any failure is logged
 at `warn!` and never blocks launch.
 
-**One-time setup (maintainer):**
+**One-time setup (already done).** Don't make a new key: installed apps only accept updates signed
+with the current one.
 
 1. Generate the updater keypair (free — this is an *update* signature, not OS code signing):
    ```
@@ -633,10 +571,10 @@ at `warn!` and never blocks launch.
 4. Back up the private key (e.g. password manager). **Losing it means existing installs can never
    be updated again.** `*.key` is gitignored — never commit it.
 
-**How updates reach users:** the build emits `latest.json` + `.sig` files. The updater endpoint is
+**How updates reach users:** the release workflow makes `latest.json` and the `.sig` files. The updater endpoint is
 `…/arx-runa-releases/releases/latest/download/latest.json`. Because `tauri-action` writes
 `latest.json` with URLs pointing at the *build* repo, `release.yml` rewrites them to the public
-releases repo before uploading (the `sed` step in "Publish artifacts to public releases repo").
+releases repo before uploading (the `sed` line in "Download and rewrite latest.json").
 After the first release, verify the URLs resolve to public, downloadable assets:
 ```bash
 curl -sL https://github.com/salgaard/arx-runa-releases/releases/latest/download/latest.json
@@ -658,15 +596,3 @@ new version deliberately. To pin a new action or re-pin by hand, resolve the SHA
 ```bash
 gh api repos/<owner>/<repo>/commits/<tag> --jq .sha
 ```
-
-## 4. Encryption stack (for context)
-
-| Component | Technology |
-|---|---|
-| Encryption | XChaCha20-Poly1305 via `chacha20poly1305` crate |
-| KDF | Argon2id → HKDF-SHA256 (three derived keys) |
-| MFA | USB key file (32 bytes random entropy) |
-| Local DB | SQLite + SQLCipher |
-| Cloud transport | Rclone |
-
-See [System Architecture](../architecture/) for full design rationale.

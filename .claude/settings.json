@@ -2,99 +2,53 @@
   "permissions": {
     "allow": [
       "Bash(cargo:*)",
-      "Bash(cargo clippy:*)",
-      "Bash(cargo test:*)",
-      "Bash(cargo fmt:*)",
-      "Bash(cargo audit:*)",
       "Bash(git status:*)",
       "Bash(git log:*)",
       "Bash(git diff:*)",
-      "Bash(git add:*)",
-      "Bash(git commit:*)",
-      "Bash(rclone:*)",
       "Bash(tree:*)",
       "Bash(ls:*)",
       "Bash(cat:*)"
     ],
     "deny": [
-      "Read(.env)",
-      "Read(.env.*)",
-      "Read(secrets/**)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(**/secrets/**)",
       "Bash(git reset*)",
       "Bash(git clean*)",
-      "Bash(git stash*)"
+      "Bash(git stash*)",
+      "PowerShell(git reset*)",
+      "PowerShell(git clean*)",
+      "PowerShell(git stash*)"
     ],
     "ask": [
       "Bash(git push:*)",
-      "Bash(rm:*)"
+      "Bash(git restore:*)",
+      "Bash(git checkout *-- *)",
+      "Bash(rm:*)",
+      "PowerShell(git push:*)",
+      "PowerShell(git restore:*)",
+      "PowerShell(git checkout *-- *)",
+      "PowerShell(Remove-Item:*)"
     ]
   },
   "env": {
-    "RUST_BACKTRACE": "1",
-    "RUST_LOG": "debug"
+    "RUST_BACKTRACE": "1"
   },
   "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Edit|MultiEdit|Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "file=$(jq -r '.tool_input.file_path // .tool_input.path // empty'); if echo \"$file\" | grep -q '\\.rs$'; then cargo clippy --quiet 2>&1 | head -30; fi"
-          },
-          {
-            "type": "command",
-            "command": "file=$(jq -r '.tool_input.file_path // .tool_input.path // empty'); if echo \"$file\" | grep -q '\\.rs$'; then cargo fmt --quiet; fi"
-          },
-          {
-            "type": "command",
-            "command": "file=$(jq -r '.tool_input.file_path // .tool_input.path // empty'); if echo \"$file\" | grep -qE '/\\.claude/rules/'; then echo '{\"hookSpecificOutput\": {\"additionalContext\": \"Reminder: .github/instructions/ counterpart may need updating — run /copilot-sync\"}}'; fi"
-          }
-        ]
-      }
-    ],
-    "PreCompact": [
+    "Stop": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "echo '{\"hookSpecificOutput\": {\"additionalContext\": \"Hard rules: never write unencrypted sensitive data to disk. Never commit secrets. cargo fmt --all after Rust changes. Do not git add/commit — user handles it. master_key must not escape ceremony function body.\"}}'"
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cmd=$(jq -r '.tool_input.command // empty'); if echo \"$cmd\" | grep -qE 'curl[[:space:]]+.+\\|[[:space:]]*(ba)?sh|wget[[:space:]]+.+\\|[[:space:]]*(ba)?sh'; then echo 'Blocked: pipe-to-shell pattern rejected'; exit 2; fi"
-          },
-          {
-            "type": "command",
-            "command": "cmd=$(jq -r '.tool_input.command // empty'); if echo \"$cmd\" | grep -qE 'git[[:space:]]+(reset[[:space:]]+--hard|clean[[:space:]]+-[fdxFDX]+|checkout[[:space:]]+--|restore[[:space:]]+(\\.|--source)|push[[:space:]]+--force|stash[[:space:]]+(drop|clear|pop))|rm[[:space:]]+-[a-z]*r[a-z]*f|rm[[:space:]]+-[a-z]*f[a-z]*r'; then echo 'Blocked: destructive operation requires explicit user approval'; exit 2; fi"
-          }
-        ]
-      },
-      {
-        "matcher": "PowerShell",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cmd=$(jq -r '.tool_input.command // empty'); if echo \"$cmd\" | grep -qE 'git[[:space:]]+(reset[[:space:]]+--hard|clean[[:space:]]+-[fdxFDX]+|checkout[[:space:]]+--|restore[[:space:]]+(\\.|--source)|push[[:space:]]+--force|stash[[:space:]]+(drop|clear|pop))|Remove-Item[[:space:]].*-Recurse.*-Force|Remove-Item[[:space:]].*-Force.*-Recurse'; then echo 'Blocked: destructive operation requires explicit user approval'; exit 2; fi"
-          }
-        ]
-      },
-      {
-        "matcher": "Read|Write|Edit|MultiEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "path=$(jq -r '.tool_input.file_path // .tool_input.path // empty'); if echo \"$path\" | grep -qE '(\\.env$|\\.env\\.|/secrets/)'; then echo 'Blocked: sensitive file access rejected by hook'; exit 2; fi"
+            "command": "if grep -q '\"stop_hook_active\": *true'; then retry=1; else retry=2; fi; cd \"$CLAUDE_PROJECT_DIR\" || exit 0; changed=$({ git diff --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard; } | grep -E '(\\.rs|Cargo\\.(toml|lock))$' | while read -r file; do if [ \"$file\" -nt target/.clippy-passed ]; then echo \"$file\"; fi; done); [ -n \"$changed\" ] || exit 0; cargo fmt --all --quiet 2>/dev/null; mkdir -p target && touch target/.clippy-started; if output=$(cargo clippy --workspace --all-targets --all-features --quiet -- -D warnings 2>&1); then mv target/.clippy-started target/.clippy-passed; exit 0; fi; { echo 'Clippy failed. Fix what your changes caused; tell the user about the rest.'; printf '%s\\n' \"$output\" | head -80; } >&2; exit \"$retry\"",
+            "timeout": 600,
+            "statusMessage": "Formatting and checking Rust"
           }
         ]
       }
     ]
+  },
+  "enabledPlugins": {
+    "rust-analyzer-lsp@claude-plugins-official": true
   }
 }
