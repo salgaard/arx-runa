@@ -25,7 +25,6 @@ path = "src/main.rs"
 
 [dependencies]
 leptos = { version = "0.8", features = ["csr"] }
-leptos_meta = "0.8"
 leptos_router = "0.8"
 console_error_panic_hook = "0.1"
 console_log = "1"
