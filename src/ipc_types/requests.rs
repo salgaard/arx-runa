@@ -319,6 +319,26 @@ pub struct RevealInExplorerRequest {
     pub path: String,
 }
 
+/// Argument payload for the `begin_google_drive_setup` Tauri command.
+#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct BeginGoogleDriveSetupRequest {
+    /// The user's own Google client ID.
+    pub client_id: String,
+    /// The secret that belongs to the client ID.
+    pub client_secret: String,
+}
+
+/// Argument payload for the `replace_google_drive_login` Tauri command.
+#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceGoogleDriveLoginRequest {
+    /// The Google Drive destination that gets the new login.
+    pub destination_id: String,
+    /// The login from a finished Google Drive setup.
+    pub rclone_config_blob: String,
+}
+
 /// Argument payload for the `poll_oauth_setup` Tauri command.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

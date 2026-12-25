@@ -209,6 +209,18 @@ pub async fn set_primary_destination(
         .await
 }
 
+/// Saves the session's `rclone_config_blob` as the new login of an existing destination.
+pub async fn update_destination_login(
+    store: &SqlCipherMetadataStore,
+    session: &DestinationSession,
+) -> Result<(), StorageError> {
+    let rclone_config_blob =
+        validate_single_remote_stanza(&session.rclone_config_blob, &session.rclone_remote_name)?;
+    store
+        .update_destination_rclone_config(session.destination_id.clone(), rclone_config_blob)
+        .await
+}
+
 /// Builds a session-lived `rclone.conf` from all stored destination sessions.
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn build_session_rclone_conf(
@@ -396,7 +408,7 @@ mod tests {
     use super::{
         BackupSyncMode, DestinationSession, DestinationType, build_session_rclone_conf,
         delete_destination_session, destroy_session_rclone_conf, get_primary_destination,
-        insert_destination_session, list_destination_sessions,
+        insert_destination_session, list_destination_sessions, update_destination_login,
     };
     use crate::storage::error::StorageError;
     use crate::storage::sqlcipher::SqlCipherMetadataStore;
@@ -443,6 +455,29 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].destination_id, "one");
         assert_eq!(sessions[0].backup_mode, Some(BackupSyncMode::Mirror));
+    }
+
+    #[tokio::test]
+    async fn test_update_destination_login_changes_only_that_login() {
+        let (_directory, _db_path, store) = create_store().await;
+        for session in [sample_session("one", true), sample_session("two", false)] {
+            insert_destination_session(&store, &session).await.unwrap();
+        }
+
+        let mut session = sample_session("one", true);
+        session.rclone_config_blob = "[from-setup]\ntype = drive\ntoken = new\n".to_owned();
+        update_destination_login(&store, &session).await.unwrap();
+
+        let sessions = list_destination_sessions(&store).await.unwrap();
+        let blob = |id: &str| {
+            let session = sessions.iter().find(|s| s.destination_id == id).unwrap();
+            session.rclone_config_blob.clone()
+        };
+        assert_eq!(blob("one"), "[remote-one]\ntype = drive\ntoken = new\n");
+        assert_eq!(blob("two"), "[remote-two]\ntype = s3\n");
+
+        let missing = update_destination_login(&store, &sample_session("three", false)).await;
+        assert!(matches!(missing, Err(StorageError::NotFound)));
     }
 
     #[tokio::test]

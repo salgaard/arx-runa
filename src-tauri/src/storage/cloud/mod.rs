@@ -36,13 +36,14 @@ pub use sync::{
 pub use sync_config::SyncConfig;
 pub use vault_header_io::{
     VAULT_HEADER_BLOB_NAME, VAULT_HEADER_UPLOAD_STAGING_FILE_NAME, VaultHeaderSyncError,
-    download_vault_header, upload_vault_header,
+    download_vault_header, read_cloud_vault_id, upload_vault_header,
 };
 pub use wizard::{
-    DriveChoice, GoogleDriveRuntimePaths, GoogleDriveSetupRequest, GoogleDriveSetupResult,
-    OAuthConfigOutcome, OAuthProvider, OAuthSetupBegun, OpenerLike, S3SetupRequest,
-    begin_oauth_setup, cancel_oauth_setup, complete_oauth_setup, drive_config_after_browser,
-    resume_oauth_with_selected_drive, setup_google_drive, setup_s3_provider,
+    DriveChoice, GoogleClient, GoogleClientError, GoogleDriveRuntimePaths, GoogleDriveSetupRequest,
+    GoogleDriveSetupResult, OAuthConfigOutcome, OAuthProvider, OAuthSetupBegun, OpenerLike,
+    S3SetupRequest, begin_oauth_setup, cancel_oauth_setup, complete_oauth_setup,
+    drive_config_after_browser, resume_oauth_with_selected_drive, setup_google_drive,
+    setup_s3_provider,
 };
 
 /// Errors produced by [`CloudTransport`] implementations.

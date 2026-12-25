@@ -30,4 +30,7 @@ pub struct DestinationEntry {
     /// Only Backblaze B2 (`rclone_type = "b2"`) and Google Drive
     /// (`rclone_type = "drive"`) support sharing.
     pub sharing_supported: bool,
+    /// `true` for a Google Drive login made through rclone's shared client ID, which Google
+    /// is shutting down.
+    pub uses_shared_google_login: bool,
 }

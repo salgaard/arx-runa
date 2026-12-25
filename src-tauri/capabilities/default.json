@@ -51,6 +51,7 @@
     "allow-compose-email-with-attachment",
     "allow-reveal-in-explorer",
     "allow-begin-google-drive-setup",
+    "allow-replace-google-drive-login",
     "allow-begin-onedrive-setup",
     "allow-open-url",
     "allow-poll-oauth-setup",
