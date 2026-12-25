@@ -41,7 +41,7 @@ Before any chunk reaches the cloud, it passes through a local staging directory 
 
 Arx Runa does not implement its own cloud protocol. Instead it uses [rclone](https://rclone.org) — a mature, open-source tool that speaks to over 70 storage backends — as a sidecar process that handles the actual bytes-over-the-wire work. Arx Runa manages what gets uploaded and in what order; rclone handles authentication and transfer.
 
-Out of the box, the setup wizard covers the most common providers: AWS S3, Backblaze B2, Wasabi, Cloudflare R2, Google Drive, OneDrive, and local or external drives. If your provider isn't on that list, you can supply a raw rclone configuration directly, which gives access to all backends rclone supports.
+Out of the box, the setup wizard covers the most common providers: AWS S3, Backblaze B2, Wasabi, Cloudflare R2, Google Drive, OneDrive, and local or external drives. Google Drive also needs a [client ID of your own](../guides/google-drive.md), so your access never depends on anyone else's Google account. If your provider isn't on that list, you can supply a raw rclone configuration directly, which gives access to all backends rclone supports.
 
 Cloud credentials are never written to disk in plaintext. They are stored as encrypted rows inside your vault's SQLCipher database — the same Argon2id-hardened key chain that protects everything else — and are passed to rclone via a temporary file when a session opens. That file is overwritten and deleted when the session closes.
 

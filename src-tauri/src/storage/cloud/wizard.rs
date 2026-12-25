@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::cloud_config::save_primary_cloud_endpoint;
 use super::destination_session::{
@@ -23,6 +23,7 @@ use super::rclone_subprocess::run_rclone;
 use super::remote_path::compose_remote_root;
 use super::{CloudEndpoint, CloudTransportError};
 use crate::storage::sqlcipher::SqlCipherMetadataStore;
+use crate::storage::staging::write_owner_only;
 
 type SaveEndpointFuture = Pin<Box<dyn Future<Output = Result<(), CloudTransportError>> + Send>>;
 type SaveEndpointCallback = dyn Fn(&CloudEndpoint) -> SaveEndpointFuture + Send + Sync;
@@ -374,11 +375,79 @@ fn extract_remote_blob_from_dump(
     Ok(format!("{}\n", lines.join("\n")))
 }
 
+/// The user's own Google client ID and secret, which tell Google which app asks for access.
+///
+/// Arx Runa has no client ID of its own, and doesn't use the one rclone shares between all
+/// its users, so a user's access never depends on someone else's Google account.
+pub struct GoogleClient {
+    client_id: String,
+    client_secret: Zeroizing<String>,
+}
+
+/// Why a Google client ID or secret was refused. The texts are shown to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GoogleClientError {
+    /// The client ID doesn't have the form Google uses.
+    #[error("The client ID must end with .apps.googleusercontent.com")]
+    InvalidClientId,
+    /// The client secret is empty or has characters Google doesn't use.
+    #[error("The client secret is missing or has characters that don't belong in it")]
+    InvalidClientSecret,
+}
+
+impl GoogleClient {
+    /// Checks and stores the values. Spaces around them, common after copying, are removed.
+    ///
+    /// Both end up in an rclone config file, so only the characters Google uses are allowed.
+    /// That also keeps out line breaks, which could add other settings to the file.
+    pub fn new(client_id: &str, client_secret: &str) -> Result<Self, GoogleClientError> {
+        let client_id = client_id.trim();
+        let client_secret = client_secret.trim();
+        let has_only = |value: &str, extra: &[char]| {
+            value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+        };
+
+        let is_valid_id = client_id
+            .strip_suffix(".apps.googleusercontent.com")
+            .is_some_and(|start| !start.is_empty() && has_only(start, &['-', '_', '.']));
+        if !is_valid_id {
+            return Err(GoogleClientError::InvalidClientId);
+        }
+        if client_secret.is_empty() || !has_only(client_secret, &['-', '_']) {
+            return Err(GoogleClientError::InvalidClientSecret);
+        }
+        Ok(Self {
+            client_id: client_id.to_owned(),
+            client_secret: Zeroizing::new(client_secret.to_owned()),
+        })
+    }
+
+    /// The rclone config section to sign in with.
+    fn rclone_stanza(&self, remote_name: &str) -> Zeroizing<String> {
+        Zeroizing::new(format!(
+            "[{remote_name}]\ntype = drive\nscope = drive\nclient_id = {}\nclient_secret = {}\n",
+            self.client_id,
+            self.client_secret.as_str(),
+        ))
+    }
+}
+
+impl std::fmt::Debug for GoogleClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GoogleClient")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Which cloud provider to use for an OAuth setup flow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum OAuthProvider {
-    /// Google Drive (rclone type `drive`).
-    GoogleDrive,
+    /// Google Drive (rclone type `drive`), signed in through the user's own client ID.
+    GoogleDrive(GoogleClient),
     /// Microsoft OneDrive personal (rclone type `onedrive`).
     OneDrive,
 }
@@ -457,9 +526,6 @@ pub(crate) struct RcloneConfigExample {
 /// rclone's name for the OneDrive drive-selection question.
 const ONEDRIVE_DRIVE_CHOOSER: &str = "config_driveid";
 
-/// rclone's name for the question whether to keep using its shared Google client ID.
-const SHARED_GOOGLE_CLIENT_ID_QUESTION: &str = "config_shared_client_id";
-
 /// A drive offered by rclone's OneDrive chooser, surfaced to the UI so the user
 /// can choose which drive to use.
 #[derive(Debug, Clone)]
@@ -519,14 +585,7 @@ fn drives_needing_selection(option: &RcloneConfigOption) -> Option<Vec<DriveChoi
 /// here; the config loop pauses for an explicit user choice (see
 /// [`drives_needing_selection`]). A single-drive chooser still resolves here via
 /// its sole example.
-///
-/// The exception is rclone's question about its shared Google client ID (rclone
-/// 1.75 and newer). Its default is "no", which makes rclone ask for a client ID of
-/// our own. Arx Runa has none, so the answer is always "yes".
 pub(crate) fn decide_answer(option: &RcloneConfigOption) -> Result<String, CloudTransportError> {
-    if option.name == SHARED_GOOGLE_CLIENT_ID_QUESTION {
-        return Ok("true".to_owned());
-    }
     if !option.default_str.is_empty() {
         return Ok(option.default_str.clone());
     }
@@ -635,7 +694,7 @@ fn extract_rclone_auth_url(line: &str) -> Option<String> {
 /// Spawns rclone for an OAuth provider setup flow using rclone's documented
 /// `--non-interactive` config state machine.
 ///
-/// Runs `config create` to seed the remote, advances the (fast) pre-OAuth
+/// Writes the remote to a temporary config, advances the (fast) pre-OAuth
 /// states until the `config_is_local` browser step, then spawns the long-lived
 /// child that runs the local OAuth web server. It reads that child's stderr for
 /// the auth URL (`http://127.0.0.1:…`) and returns once found, leaving the child
@@ -645,13 +704,76 @@ fn extract_rclone_auth_url(line: &str) -> Option<String> {
 /// redacted diagnostics). The caller must insert the returned handle into
 /// `AppState.oauth_setups`.
 ///
-/// Because every config question is answered programmatically
-/// (`decide_answer`), no terminal input is ever required — this is what
+/// Because every config question is answered programmatically with rclone's own
+/// default (`decide_answer`), no terminal input is ever required — this is what
 /// fixes setup stalling on accounts whose drive layout shows an interactive
 /// chooser.
 pub async fn begin_oauth_setup(
-    provider: OAuthProvider,
+    provider: &OAuthProvider,
     binary_path: &std::path::Path,
+) -> Result<OAuthSetupBegun, CloudTransportError> {
+    let temp_config_dir = create_session_rclone_dir().await?;
+    begin_oauth_setup_in(provider, binary_path, &temp_config_dir).await
+}
+
+/// Does the work of [`begin_oauth_setup`] with its config file in `temp_config_dir`.
+///
+/// The config can hold the user's client secret, so a failed start removes the file and
+/// its folder again.
+async fn begin_oauth_setup_in(
+    provider: &OAuthProvider,
+    binary_path: &std::path::Path,
+    temp_config_dir: &std::path::Path,
+) -> Result<OAuthSetupBegun, CloudTransportError> {
+    let temp_config_path = temp_config_dir.join("rclone.conf");
+    let result = start_oauth_child(provider, binary_path, &temp_config_path).await;
+    if result.is_err() {
+        if let Err(error) = destroy_session_rclone_conf(&temp_config_path).await {
+            tracing::warn!(error = %error, "failed to remove oauth temp config");
+        }
+        if let Err(error) = tokio::fs::remove_dir(temp_config_dir).await {
+            tracing::warn!(error = %error, "failed to remove oauth temp config dir");
+        }
+    }
+    result
+}
+
+/// Writes the remote to `temp_config_path` and returns rclone's first config question.
+async fn create_oauth_remote(
+    provider: &OAuthProvider,
+    binary_path: &std::path::Path,
+    temp_config_path: &std::path::Path,
+    remote_name: &str,
+) -> Result<RcloneConfigQuestion, CloudTransportError> {
+    let mut arguments = vec![OsString::from("config")];
+    match provider {
+        // The file is written here instead of by `config create`, because other programs
+        // can read a command line, and the client secret would be in it.
+        OAuthProvider::GoogleDrive(client) => {
+            write_owner_only(
+                temp_config_path,
+                client.rclone_stanza(remote_name).as_bytes(),
+            )
+            .await
+            .map_err(|error| CloudTransportError::Other(error.to_string()))?;
+            arguments.extend(["update", remote_name].map(OsString::from));
+        }
+        OAuthProvider::OneDrive => arguments
+            .extend(["create", remote_name, "onedrive", "drive_type=personal"].map(OsString::from)),
+    }
+    arguments.push(OsString::from("--config"));
+    arguments.push(temp_config_path.as_os_str().to_os_string());
+    arguments.push(OsString::from("--non-interactive"));
+
+    let stdout = run_rclone(binary_path, arguments, Duration::from_secs(30)).await?;
+    parse_config_question(&stdout)
+}
+
+/// Advances rclone to the browser step and starts the child that waits for the sign-in.
+async fn start_oauth_child(
+    provider: &OAuthProvider,
+    binary_path: &std::path::Path,
+    temp_config_path: &std::path::Path,
 ) -> Result<OAuthSetupBegun, CloudTransportError> {
     use std::ffi::OsStr;
     use tokio::io::AsyncBufReadExt as _;
@@ -660,32 +782,8 @@ pub async fn begin_oauth_setup(
 
     let setup_id = Uuid::new_v4().hyphenated().to_string();
     let remote_name = format!("arx-runa-{}", Uuid::new_v4());
-    let temp_config_dir = create_session_rclone_dir().await?;
-    let temp_config_path = temp_config_dir.join("rclone.conf");
-
-    let rclone_type = match provider {
-        OAuthProvider::GoogleDrive => "drive",
-        OAuthProvider::OneDrive => "onedrive",
-    };
-
-    // `config create <remote> <type> [opts] --config <path> --non-interactive`
-    // writes the remote stanza and returns the first config question.
-    let mut create_args = vec![
-        OsString::from("config"),
-        OsString::from("create"),
-        OsString::from(&remote_name),
-        OsString::from(rclone_type),
-    ];
-    match provider {
-        OAuthProvider::GoogleDrive => create_args.push(OsString::from("scope=drive")),
-        OAuthProvider::OneDrive => create_args.push(OsString::from("drive_type=personal")),
-    }
-    create_args.push(OsString::from("--config"));
-    create_args.push(temp_config_path.as_os_str().to_os_string());
-    create_args.push(OsString::from("--non-interactive"));
-
-    let create_stdout = run_rclone(binary_path, create_args, Duration::from_secs(30)).await?;
-    let mut question = parse_config_question(&create_stdout)?;
+    let mut question =
+        create_oauth_remote(provider, binary_path, temp_config_path, &remote_name).await?;
 
     // Advance the fast pre-OAuth states until rclone asks to use the local
     // browser, capturing the state + answer for that step. In practice it is the
@@ -707,14 +805,9 @@ pub async fn begin_oauth_setup(
             break (question.state.clone(), answer);
         }
         let state = question.state.clone();
-        question = run_config_continue(
-            binary_path,
-            &temp_config_path,
-            &remote_name,
-            &state,
-            &answer,
-        )
-        .await?;
+        question =
+            run_config_continue(binary_path, temp_config_path, &remote_name, &state, &answer)
+                .await?;
     };
 
     // The continue that answers `config_is_local` runs rclone's local OAuth web
@@ -802,7 +895,7 @@ pub async fn begin_oauth_setup(
         child,
         stdout_capture,
         stderr_capture,
-        temp_config_path,
+        temp_config_path: temp_config_path.to_path_buf(),
         remote_name,
     })
 }
@@ -853,7 +946,8 @@ pub async fn complete_oauth_setup(
 /// Drives non-interactive config states from `question` until the remote is
 /// fully written, pausing if a multi-drive OneDrive chooser is encountered.
 ///
-/// Each automatic question is answered via `decide_answer`. If rclone offers more than one drive, the loop stops and
+/// Each automatic question is answered with rclone's own default via
+/// `decide_answer`. If rclone offers more than one drive, the loop stops and
 /// returns [`OAuthConfigOutcome::NeedsDriveSelection`] so the caller can ask the
 /// user; once `State` is empty the remote is dumped via `complete_oauth_setup`.
 /// The bounded guard prevents a pathological provider from looping forever.
@@ -968,14 +1062,16 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        CloudEndpoint, DestinationType, GoogleDriveRuntimePaths, GoogleDriveSetupRequest,
-        GoogleDriveSetupResult, OpenerLike, S3SetupRequest, decide_answer,
-        drives_needing_selection, extract_remote_blob_from_dump, parse_config_question,
-        setup_google_drive, setup_google_drive_with_remote_name, setup_s3_provider,
+        CloudEndpoint, DestinationType, GoogleClient, GoogleClientError, GoogleDriveRuntimePaths,
+        GoogleDriveSetupRequest, GoogleDriveSetupResult, OAuthProvider, OpenerLike, S3SetupRequest,
+        begin_oauth_setup_in, decide_answer, drives_needing_selection,
+        extract_remote_blob_from_dump, parse_config_question, setup_google_drive,
+        setup_google_drive_with_remote_name, setup_s3_provider,
         setup_s3_provider_with_endpoint_saver,
     };
     use crate::storage::CloudTransportError;
     use crate::storage::cloud::destination_session::list_destination_sessions;
+    use crate::storage::cloud::rclone_subprocess::run_rclone;
     use crate::storage::sqlcipher::SqlCipherMetadataStore;
 
     #[test]
@@ -989,16 +1085,90 @@ mod tests {
         assert_eq!(answer, "true");
     }
 
+    const CLIENT_ID: &str = "123-abc_d.apps.googleusercontent.com";
+
     #[test]
-    fn test_decide_answer_accepts_shared_google_client_id() {
-        // rclone 1.75 and newer ask this before the browser step. The default "false"
-        // leads to a `client_id` question that has no default answer.
-        let question = parse_config_question(
-            r#"{"State":"client_id_warning","Option":{"Name":"config_shared_client_id","Default":false,"Examples":[{"Value":"true","Help":"Yes"},{"Value":"false","Help":"No"}],"DefaultStr":"false","Type":"bool"},"Error":""}"#,
-        )
-        .unwrap();
-        let answer = decide_answer(question.option.as_ref().unwrap()).unwrap();
-        assert_eq!(answer, "true");
+    fn test_google_client_puts_both_values_in_the_rclone_config() {
+        let client = GoogleClient::new(&format!("  {CLIENT_ID}\n"), " GOCSPX-a_B1 ").unwrap();
+        assert_eq!(
+            client.rclone_stanza("remote").as_str(),
+            format!(
+                "[remote]\ntype = drive\nscope = drive\nclient_id = {CLIENT_ID}\nclient_secret = GOCSPX-a_B1\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_google_client_refuses_values_google_does_not_make() {
+        for client_id in [
+            "",
+            "123-abc",
+            ".apps.googleusercontent.com",
+            "1\ntoken = x.apps.googleusercontent.com",
+        ] {
+            assert_eq!(
+                GoogleClient::new(client_id, "GOCSPX-a").unwrap_err(),
+                GoogleClientError::InvalidClientId,
+                "{client_id:?}"
+            );
+        }
+        for client_secret in ["", "  ", "a b", "a\ntype = local"] {
+            assert_eq!(
+                GoogleClient::new(CLIENT_ID, client_secret).unwrap_err(),
+                GoogleClientError::InvalidClientSecret,
+                "{client_secret:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_google_client_debug_hides_the_secret() {
+        let provider =
+            OAuthProvider::GoogleDrive(GoogleClient::new(CLIENT_ID, "GOCSPX-hidden").unwrap());
+        assert!(!format!("{provider:?}").contains("GOCSPX-hidden"));
+    }
+
+    /// Runs the bundled rclone, because a new version can start with another question.
+    /// Does nothing where rclone isn't in `src-tauri/bin`.
+    #[tokio::test]
+    async fn test_bundled_rclone_goes_straight_to_the_browser_step() {
+        let rclone = crate::tests::scenarios_real_cloud::bundled_rclone();
+        let timeout = std::time::Duration::from_secs(30);
+        if run_rclone(&rclone, vec!["version".into()], timeout)
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let google = OAuthProvider::GoogleDrive(GoogleClient::new(CLIENT_ID, "GOCSPX-a").unwrap());
+        for provider in [google, OAuthProvider::OneDrive] {
+            let folder = tempdir().unwrap();
+            let config_path = folder.path().join("rclone.conf");
+            let question = super::create_oauth_remote(&provider, &rclone, &config_path, "remote")
+                .await
+                .unwrap();
+            assert_eq!(
+                question.option.unwrap().name,
+                "config_is_local",
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_begin_oauth_setup_removes_the_client_secret_when_rclone_fails() {
+        let parent = tempdir().unwrap();
+        let config_dir = parent.path().join("setup");
+        std::fs::create_dir(&config_dir).unwrap();
+        let provider =
+            OAuthProvider::GoogleDrive(GoogleClient::new(CLIENT_ID, "GOCSPX-a").unwrap());
+
+        let missing_rclone = parent.path().join("no-rclone-here");
+        let result = begin_oauth_setup_in(&provider, &missing_rclone, &config_dir).await;
+
+        assert!(result.is_err());
+        assert!(!config_dir.exists(), "the config folder must be removed");
     }
 
     #[test]

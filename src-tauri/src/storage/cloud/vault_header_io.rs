@@ -120,6 +120,26 @@ pub async fn download_vault_header(
     Ok(header)
 }
 
+/// Returns the ID of the vault stored in the cloud, or `None` when there is no vault.
+///
+/// Used to check that a new login leads to the same vault as the old one.
+pub async fn read_cloud_vault_id(
+    cloud_transport: &dyn CloudTransport,
+    staging_dir: &Path,
+) -> Result<Option<String>, VaultHeaderSyncError> {
+    match download_vault_header(
+        cloud_transport,
+        staging_dir,
+        VaultHeaderTrustPolicy::Bootstrap,
+    )
+    .await
+    {
+        Ok(header) => Ok(Some(header.vault_id)),
+        Err(VaultHeaderSyncError::Transport(CloudTransportError::NotFound)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Serialises a value to pretty JSON bytes.
 fn serialise_pretty_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, VaultHeaderSyncError> {
     serde_json::to_vec_pretty(value).map_err(|_| VaultHeaderSyncError::SerialiseFailed)
@@ -635,6 +655,35 @@ mod tests {
             download_vault_header(&cloud, directory.path(), VaultHeaderTrustPolicy::Bootstrap)
                 .await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_read_cloud_vault_id_returns_the_id_or_none() {
+        let staging = tempdir().unwrap();
+        let cloud = MockCloudTransport::new();
+        assert_eq!(
+            read_cloud_vault_id(&cloud, staging.path()).await.unwrap(),
+            None
+        );
+
+        let header = sample_tier_one_header();
+        upload_vault_header(&header, &cloud, staging.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_cloud_vault_id(&cloud, staging.path()).await.unwrap(),
+            Some(header.vault_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_cloud_vault_id_does_not_mistake_an_error_for_an_empty_cloud() {
+        let staging = tempdir().unwrap();
+        let cloud = MockCloudTransport::new();
+        cloud
+            .inject_failure(VAULT_HEADER_BLOB_NAME, CloudTransportErrorKind::Timeout)
+            .await;
+        assert!(read_cloud_vault_id(&cloud, staging.path()).await.is_err());
     }
 
     #[tokio::test]

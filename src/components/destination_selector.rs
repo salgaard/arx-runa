@@ -14,9 +14,13 @@ use leptos::prelude::*;
 use crate::dialog::open_directory_dialog;
 use crate::invoke::invoke_command;
 use crate::ipc_types::{
-    BeginOauthSetupResponse, CancelOauthSetupRequest, DestinationSessionConfig, DriveChoice,
-    OauthPollResponse, PollOauthSetupRequest, SelectOauthDriveRequest,
+    BeginGoogleDriveSetupRequest, BeginOauthSetupResponse, CancelOauthSetupRequest,
+    DestinationSessionConfig, DriveChoice, OauthPollResponse, OpenUrlRequest,
+    PollOauthSetupRequest, SelectOauthDriveRequest,
 };
+
+/// Explains how to make the client ID that Google Drive needs.
+const GOOGLE_DRIVE_GUIDE_URL: &str = "https://salgaard.github.io/arx-runa/guides/google-drive.html";
 
 // ─── Destination kind ────────────────────────────────────────────────────────
 
@@ -201,8 +205,13 @@ pub fn DestinationSelector(
     /// Called with `true` when an OAuth flow is in progress, `false` when it ends.
     #[prop(optional)]
     on_oauth_pending_change: Option<Box<dyn Fn(bool) + Send + Sync>>,
+    /// Signs in to this kind only: hides the list of kinds and the folder name.
+    #[prop(optional)]
+    sign_in_only: Option<DestinationKind>,
 ) -> impl IntoView {
-    let (kind, set_kind) = signal(DestinationKind::Local);
+    let (kind, set_kind) = signal(sign_in_only.unwrap_or(DestinationKind::Local));
+    let (google_client_id, set_google_client_id) = signal(String::new());
+    let (google_client_secret, set_google_client_secret) = signal(String::new());
     let (local_path, set_local_path) = signal(String::new());
     let (external_path, set_external_path) = signal(String::new());
     let (b2_account_id, set_b2_account_id) = signal(String::new());
@@ -314,6 +323,7 @@ pub fn DestinationSelector(
                     oauth_path: &oauth_path_value,
                 },
             );
+            set_google_client_secret.set(String::new());
             set_oauth_state.set(OAuthFlowState::Completed);
             on_change_clone(config);
         }
@@ -322,13 +332,22 @@ pub fn DestinationSelector(
     let begin_oauth = StoredValue::new(move |provider_kind: DestinationKind| {
         set_oauth_state.set(OAuthFlowState::Starting);
         leptos::task::spawn_local(async move {
-            let command = match provider_kind {
-                DestinationKind::GoogleDrive => "begin_google_drive_setup",
-                DestinationKind::OneDrive => "begin_onedrive_setup",
+            let begin_result = match provider_kind {
+                DestinationKind::GoogleDrive => {
+                    invoke_command::<_, BeginOauthSetupResponse>(
+                        "begin_google_drive_setup",
+                        &BeginGoogleDriveSetupRequest {
+                            client_id: google_client_id.get_untracked(),
+                            client_secret: google_client_secret.get_untracked(),
+                        },
+                    )
+                    .await
+                }
+                DestinationKind::OneDrive => {
+                    invoke_command::<_, BeginOauthSetupResponse>("begin_onedrive_setup", &()).await
+                }
                 _ => return,
             };
-
-            let begin_result = invoke_command::<_, BeginOauthSetupResponse>(command, &()).await;
 
             let response = match begin_result {
                 Ok(response) => response,
@@ -495,6 +514,7 @@ pub fn DestinationSelector(
 
     view! {
         <div class="space-y-3">
+            {sign_in_only.is_none().then(|| view! {
             {render_option(DestinationKind::Local, "Local Filesystem",
                 "Store vault data on this machine only — cannot be opened from other devices", false)}
             {render_option(DestinationKind::ExternalDrive, "External Drive",
@@ -504,9 +524,10 @@ pub fn DestinationSelector(
             {render_option(DestinationKind::OneDrive, "OneDrive",
                 "Personal Microsoft OneDrive — sign in with your Microsoft account", false)}
             {render_option(DestinationKind::GoogleDrive, "Google Drive",
-                "Google Drive — sign in with your Google account", true)}
+                "Google Drive — sign in with your Google account and your own client ID", true)}
             {render_option(DestinationKind::CustomRclone, "Custom (Rclone)",
                 "Any rclone-compatible remote — paste your rclone config stanza", false)}
+            })}
 
             // ── Local path ────────────────────────────────────────────────────
             <Show when=move || kind.get() == DestinationKind::Local>
@@ -657,6 +678,50 @@ pub fn DestinationSelector(
                                     <div class="p-3 bg-surface-overlay border border-border-default rounded-lg">
                                         <p class="text-xs text-text-secondary">{scope_note}</p>
                                     </div>
+                                    {(current_kind == DestinationKind::GoogleDrive).then(|| view! {
+                                        <p class="text-xs text-text-secondary">
+                                            "Google Drive needs a client ID and client secret of your own. "
+                                            "They are free, and only you control them. "
+                                            <button
+                                                type="button"
+                                                on:click=move |_| {
+                                                    leptos::task::spawn_local(async {
+                                                        let _ = invoke_command::<_, ()>(
+                                                            "open_url",
+                                                            &OpenUrlRequest { url: GOOGLE_DRIVE_GUIDE_URL.into() },
+                                                        )
+                                                        .await;
+                                                    });
+                                                }
+                                                class="text-rune hover:underline cursor-pointer"
+                                            >
+                                                "How to get them ↗"
+                                            </button>
+                                        </p>
+                                        <div class="space-y-1">
+                                            <label class="text-xs text-text-secondary">"Client ID"</label>
+                                            <input
+                                                type="text"
+                                                data-testid="google-client-id"
+                                                placeholder="….apps.googleusercontent.com"
+                                                prop:value=move || google_client_id.get()
+                                                on:input=move |ev| set_google_client_id.set(event_target_value(&ev))
+                                                class=field_class
+                                            />
+                                        </div>
+                                        <div class="space-y-1">
+                                            <label class="text-xs text-text-secondary">"Client secret"</label>
+                                            <input
+                                                type="password"
+                                                data-testid="google-client-secret"
+                                                placeholder="GOCSPX-…"
+                                                prop:value=move || google_client_secret.get()
+                                                on:input=move |ev| set_google_client_secret.set(event_target_value(&ev))
+                                                class=field_class
+                                            />
+                                        </div>
+                                    })}
+                                    {sign_in_only.is_none().then(|| view! {
                                     <div class="space-y-1">
                                         <label class="text-xs text-text-secondary">"Folder name"</label>
                                         <input
@@ -673,6 +738,7 @@ pub fn DestinationSelector(
                                             "Subfolder to create inside your cloud drive. Leave blank to use the drive root."
                                         </p>
                                     </div>
+                                    })}
                                     {error_msg.map(|msg| view! {
                                         <div class="p-3 bg-surface-overlay border border-red-500 rounded-lg">
                                             <p class="text-xs text-red-400">{msg}</p>
@@ -681,7 +747,12 @@ pub fn DestinationSelector(
                                     <button
                                         type="button"
                                         on:click=move |_| begin_oauth.with_value(|f| f(current_kind))
-                                        class="w-full px-4 py-2 bg-rune text-white text-sm font-medium rounded-lg hover:bg-rune/90 transition-colors cursor-pointer"
+                                        disabled=move || {
+                                            current_kind == DestinationKind::GoogleDrive
+                                                && (google_client_id.read().trim().is_empty()
+                                                    || google_client_secret.read().trim().is_empty())
+                                        }
+                                        class="w-full px-4 py-2 bg-rune text-white text-sm font-medium rounded-lg hover:bg-rune/90 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                     >
                                         {format!("Connect {provider_name}")}
                                     </button>

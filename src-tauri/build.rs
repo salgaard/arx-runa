@@ -44,6 +44,7 @@ fn main() {
             "sync_to_cloud",
             "upload_file",
             "begin_google_drive_setup",
+            "replace_google_drive_login",
             "begin_onedrive_setup",
             "open_url",
             "poll_oauth_setup",

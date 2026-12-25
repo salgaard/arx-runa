@@ -190,6 +190,8 @@ To actually exercise them, source a `.env.test` file before running tests. This 
 ARX_TEST_B2_KEY_ID=
 ARX_TEST_B2_APP_KEY=
 ARX_TEST_B2_BUCKET=arx-runa-test
+ARX_TEST_GDRIVE_CLIENT_ID=
+ARX_TEST_GDRIVE_CLIENT_SECRET=
 ARX_TEST_GDRIVE_REFRESH_TOKEN=
 ARX_TEST_ONEDRIVE_REFRESH_TOKEN=
 ARX_TEST_ONEDRIVE_DRIVE_ID=
@@ -221,6 +223,9 @@ cargo test -p arx-runa-tauri real_cloud
 
 ### Google Drive
 
+First make a client ID and client secret as described in [Connect Google Drive](google-drive.md)
+→ `ARX_TEST_GDRIVE_CLIENT_ID` and `ARX_TEST_GDRIVE_CLIENT_SECRET`.
+
 The refresh token comes from an OAuth flow in rclone. Run the sidecar for your platform (see the
 table above) with `config`, for example on Windows:
 
@@ -232,8 +237,7 @@ In the interactive config wizard:
 
 1. Choose **n** → new remote. Name it anything (e.g. `gdrive-test`).
 2. Choose **Google Drive** from the storage type list.
-3. Leave Client ID and Secret blank (uses rclone's built-in credentials). rclone 1.75 and newer then asks
-   whether to keep using the shared client ID: answer **y**.
+3. Enter the same client ID and client secret.
 4. Follow the browser OAuth flow.
 5. When done, open the rclone config file and find the `[gdrive-test]` section:
    - Windows: `%APPDATA%\rclone\rclone.conf`
