@@ -33,6 +33,7 @@ use crate::storage::cloud::{
         build_session_rclone_conf, create_session_rclone_dir, destroy_session_rclone_conf,
         get_primary_destination, insert_destination_session,
     },
+    sync::refuse_another_vaults_folder,
     upload_vault_header, validate_single_remote_stanza,
     vault_header::VaultHeader,
 };
@@ -145,27 +146,34 @@ fn format_cloud_error(
 
 /// Validates storage destination configuration before vault creation.
 ///
-/// For local destinations, this is a no-op. For cloud destinations, attempts
-/// to list blobs first. A folder that already has a vault is refused, because the
-/// new vault would overwrite it. If the path is not found, tries to create the container
+/// A folder that already has a vault is refused, because the new vault would overwrite it.
+/// For local destinations, that is the only check. For cloud destinations, attempts
+/// to list blobs first. If the path is not found, tries to create the container
 /// via `ensure_container`. Returns a specific error when the bucket name is
 /// already taken by another account, or a generic creation error otherwise.
 async fn validate_storage_destination(
     config: &DestinationSessionConfig,
     cloud_transport: &Arc<dyn crate::storage::cloud::CloudTransport>,
 ) -> Result<(), IpcError> {
+    let already_has_a_vault = || {
+        IpcError::AlreadyExists(
+            "There is already a vault in this folder. Choose another folder name, or \
+             recover the vault that is there."
+                .into(),
+        )
+    };
     if config.destination_type != "cloud" {
+        let folder = std::path::Path::new(&config.path_prefix);
+        if !config.path_prefix.is_empty() && folder.join(VAULT_HEADER_BLOB_NAME).exists() {
+            return Err(already_has_a_vault());
+        }
         return Ok(());
     }
 
     // The transport already points at the chosen folder, so list that folder itself.
     match cloud_transport.list_blobs("").await {
         Ok(blobs) if blobs.iter().any(|blob| blob == VAULT_HEADER_BLOB_NAME) => {
-            return Err(IpcError::AlreadyExists(
-                "There is already a vault in this folder. Choose another folder name, or \
-                 recover the vault that is there."
-                    .into(),
-            ));
+            return Err(already_has_a_vault());
         }
         Ok(_) => return Ok(()),
         Err(crate::storage::cloud::CloudTransportError::NotFound) => {}
@@ -1172,6 +1180,13 @@ pub async fn retry_pending_vault_operation(
         "Retrying vault header upload for interrupted operation"
     );
 
+    refuse_another_vaults_folder(
+        cloud_transport_arc.as_ref(),
+        &staging_dir,
+        &vault_header.vault_id,
+    )
+    .await
+    .map_err(IpcError::from)?;
     upload_vault_header(&vault_header, cloud_transport_arc.as_ref(), &staging_dir)
         .await
         .map_err(|_| IpcError::InternalError("Failed to upload vault header".into()))?;
@@ -1728,6 +1743,29 @@ mod tests {
             .unwrap();
         let result = validate_storage_destination(&google_drive_config(), &transport).await;
         assert!(matches!(result, Err(IpcError::AlreadyExists(_))));
+    }
+
+    #[tokio::test]
+    async fn test_new_vault_is_refused_in_a_local_folder_that_already_has_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let transport: Arc<dyn crate::storage::cloud::CloudTransport> =
+            Arc::new(crate::storage::cloud::mock::MockCloudTransport::new());
+        for destination_type in ["local_path", "external_drive"] {
+            let header = folder.path().join(VAULT_HEADER_BLOB_NAME);
+            let _ = std::fs::remove_file(&header);
+            let config = DestinationSessionConfig {
+                destination_type: destination_type.into(),
+                path_prefix: folder.path().to_string_lossy().into_owned(),
+                ..google_drive_config()
+            };
+            validate_storage_destination(&config, &transport)
+                .await
+                .expect("an empty folder is fine");
+
+            std::fs::write(&header, b"{}").unwrap();
+            let result = validate_storage_destination(&config, &transport).await;
+            assert!(matches!(result, Err(IpcError::AlreadyExists(_))));
+        }
     }
 
     #[test]

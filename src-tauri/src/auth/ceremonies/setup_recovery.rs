@@ -34,6 +34,7 @@ pub async fn setup_recovery(
     if session_manager.state().await != crate::auth::LifecycleState::Active {
         return Err(AuthenticationError::SessionNotActive);
     }
+    check_storage_folder(cloud_transport, vault_header).await?;
 
     let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
     let current_params = argon2_parameters_from_json(&vault_header.argon2_params);
@@ -162,6 +163,33 @@ mod tests {
         let parsed = Mnemonic::parse_in(Language::English, phrase.as_str())
             .expect("phrase must be valid BIP-39");
         assert_eq!(parsed.words().count(), 24);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_setup_recovery_leaves_another_vaults_folder_alone() {
+        let _lock = ceremony_lock().await;
+        let mut vault = create_tier_one_vault().await;
+        let other_vault_id = put_another_vault_in(&vault.cloud, &vault.header).await;
+
+        let request = SetupRecoveryRequest {
+            current_password_bytes: TEST_PASSWORD,
+            current_key_source: None,
+            argon2_params: test_parameters(),
+            argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
+            vault_db_path: vault.vault_db_path.clone(),
+        };
+        let result = setup_recovery(
+            request,
+            &vault.session,
+            &vault.cloud,
+            &mut vault.header,
+            &vault.vault_id,
+        )
+        .await;
+
+        assert!(result.is_err(), "the recovery phrase must be refused");
+        assert!(vault.header.recovery_slots.is_empty());
+        assert_eq!(vault_id_in(&vault.cloud).await, Some(other_vault_id));
     }
 
     #[tokio::test(flavor = "multi_thread")]
