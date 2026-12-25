@@ -24,6 +24,15 @@ async function dismissDemoWarning(browser) {
 }
 
 /**
+ * Returns whether the picker shows at least one vault card. Earlier suites leave
+ * their own cards behind, and WebdriverIO 10 rejects `$` when it matches several.
+ */
+async function hasVaultCard(browser) {
+  const cards = await browser.$$('[data-testid="vault-card"]');
+  return cards.length > 0;
+}
+
+/**
  * Creates a new vault via the UI (Tier 1, password only) and leaves the
  * session unlocked. Expects the VaultPicker to be visible on entry.
  */
@@ -111,16 +120,14 @@ async function createAndUnlockVault(browser) {
 }
 
 /**
- * Unlocks an existing vault. Expects a vault card to be visible in the picker.
+ * Clicks the test vault's card in the picker, which opens the password form.
  */
-async function unlockExistingVault(browser) {
-  // CI runners may have multiple vault cards from previous suites. Select by
-  // known test vault name so we don't submit this password to the wrong vault.
+async function openTestVault(browser) {
+  // The picker may show several vault cards, from previous suites or the
+  // developer's own vaults. Select by known test vault name so we don't submit
+  // a password to the wrong vault.
   await browser.waitUntil(
-    async () => {
-      const cards = await browser.$$('[data-testid="vault-card"]');
-      return cards.length > 0;
-    },
+    () => hasVaultCard(browser),
     { timeout: 20000, timeoutMsg: "No vault cards found in picker" },
   );
   const vaultCards = await browser.$$('[data-testid="vault-card"]');
@@ -136,6 +143,13 @@ async function unlockExistingVault(browser) {
     throw new Error(`Test vault card not found: ${TEST_VAULT_NAME}`);
   }
   await targetCard.click();
+}
+
+/**
+ * Unlocks the test vault. Expects the vault picker to be visible on entry.
+ */
+async function unlockExistingVault(browser) {
+  await openTestVault(browser);
 
   const passwordInput = await browser.$('[data-testid="password-input"]');
   await passwordInput.waitForExist({ timeout: 10000 });
@@ -164,12 +178,11 @@ async function lockVault(browser) {
 
   await browser.waitUntil(
     async () => {
-      const card = await browser.$('[data-testid="vault-card"]');
       const createBtn = await browser.$('[data-testid="create-vault-button"]');
-      return (await card.isExisting()) || (await createBtn.isExisting());
+      return (await hasVaultCard(browser)) || (await createBtn.isExisting());
     },
     { timeout: 20000, timeoutMsg: "Vault did not lock within 20s" },
   );
 }
 
-module.exports = { TEST_VAULT_NAME, LOADING_STATE_VAULT_NAME, createAndUnlockVault, unlockExistingVault, lockVault, dismissDemoWarning };
+module.exports = { TEST_VAULT_NAME, LOADING_STATE_VAULT_NAME, createAndUnlockVault, unlockExistingVault, lockVault, dismissDemoWarning, hasVaultCard, openTestVault };

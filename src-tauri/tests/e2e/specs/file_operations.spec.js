@@ -10,6 +10,8 @@ const {
   createAndUnlockVault,
   unlockExistingVault,
   lockVault,
+  hasVaultCard,
+  openTestVault,
   TEST_VAULT_NAME,
 } = require("../helpers/vault");
 
@@ -23,14 +25,12 @@ describe("File operations: vault file browser state", function () {
     await browser.waitUntil(
       async () => {
         const lockBtn = await browser.$('[data-testid="lock-button"]');
-        const vaultCard = await browser.$('[data-testid="vault-card"]');
-        return (await lockBtn.isExisting()) || (await vaultCard.isExisting());
+        return (await lockBtn.isExisting()) || (await hasVaultCard(browser));
       },
       { timeout: 45000, timeoutMsg: "app stuck in unknown state before test" },
     );
 
-    const vaultCard = await browser.$('[data-testid="vault-card"]');
-    if (await vaultCard.isExisting()) {
+    if (await hasVaultCard(browser)) {
       await unlockExistingVault(browser);
     }
   });
@@ -79,9 +79,8 @@ describe("File operations: adversarial authentication", function () {
     // Ensure we are at the vault picker (locked state).
     await browser.waitUntil(
       async () => {
-        const vaultCard = await browser.$('[data-testid="vault-card"]');
         const lockBtn = await browser.$('[data-testid="lock-button"]');
-        return (await vaultCard.isExisting()) || (await lockBtn.isExisting());
+        return (await hasVaultCard(browser)) || (await lockBtn.isExisting());
       },
       { timeout: 45000, timeoutMsg: "app not in a known state before adversarial suite" },
     );
@@ -93,9 +92,7 @@ describe("File operations: adversarial authentication", function () {
   });
 
   it("wrong password does not unlock the vault", async function () {
-    const vaultCard = await browser.$('[data-testid="vault-card"]');
-    await vaultCard.waitForExist({ timeout: 15000 });
-    await vaultCard.click();
+    await openTestVault(browser);
 
     const passwordInput = await browser.$('[data-testid="password-input"]');
     await passwordInput.waitForExist({ timeout: 10000 });
