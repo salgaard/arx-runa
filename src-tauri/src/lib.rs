@@ -105,7 +105,8 @@ fn tracing_env_filter() -> tracing_subscriber::EnvFilter {
 fn init_tracing() {
     use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 
-    let log_directory = dirs::data_dir().map(|dir| dir.join("arx-runa").join("logs"));
+    let log_directory =
+        platform::application_directories::data_directory().map(|directory| directory.join("logs"));
     if let Some(directory) = log_directory
         && std::fs::create_dir_all(&directory).is_ok()
     {

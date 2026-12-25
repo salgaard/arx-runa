@@ -13,9 +13,8 @@ use crate::storage::error::StorageError;
 /// The ID is stored at `<data_dir>/arx-runa/device_id` as a plain UTF-8
 /// UUID v4 string.  It is never uploaded to cloud storage.
 pub async fn get_or_create_device_id() -> Result<String, StorageError> {
-    let path = dirs::data_dir()
+    let path = crate::platform::application_directories::data_directory()
         .ok_or_else(|| StorageError::Io("data_dir not available".to_owned()))?
-        .join("arx-runa")
         .join("device_id");
 
     if let Ok(existing) = tokio::fs::read_to_string(&path).await {

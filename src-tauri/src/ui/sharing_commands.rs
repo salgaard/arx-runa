@@ -430,9 +430,8 @@ pub async fn share_file(
         (output, email)
     };
 
-    let shares_dir = dirs::data_dir()
+    let shares_dir = crate::platform::application_directories::data_directory()
         .ok_or_else(|| IpcError::InternalError("Cannot determine data directory".into()))?
-        .join("arx-runa")
         .join("shares");
     tokio::fs::create_dir_all(&shares_dir)
         .await
@@ -445,7 +444,7 @@ pub async fn share_file(
         .map_err(|_| IpcError::InternalError("Cannot write share package".into()))?;
 
     // Register the package path so reveal_in_explorer and compose_email_with_attachment
-    // can access it this session. The shares directory uses `dirs::data_dir()` which
+    // can access it this session. The shares directory is in the app's own data directory, which
     // differs from Tauri's `app_data_dir()` (productName vs "arx-runa"), so the path
     // won't pass the `starts_with(app_data)` check and must be explicitly allowed.
     match package_path.canonicalize() {

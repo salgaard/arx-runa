@@ -1,11 +1,11 @@
 //! Staging-file writer for `pending-vault-header.json`.
 //!
 //! Phase 2.4 needs to write the next vault-header value to a staging file
-//! under `dirs::config_dir() / "arx-runa/"` before uploading it to the cloud,
+//! under the app's config directory before uploading it to the cloud,
 //! so that a crash between the write and the upload leaves a record the
 //! Phase 4.5 push flow will consume (header upload is idempotent per push).
-//! This helper centralises the
-//! owner-only permission logic so every ceremony writes consistently.
+//! This helper centralises the owner-only permission logic so every ceremony
+//! writes consistently.
 //!
 //! Platform handling:
 //! - Unix (Linux/macOS): file is created with mode `0o600`.
@@ -23,12 +23,11 @@ use crate::auth::error::AuthenticationError;
 
 /// Returns the directory used for vault-header staging files.
 ///
-/// The directory is `dirs::config_dir() / "arx-runa/"`. The directory is
-/// created if missing. Returns `VaultHeaderInvalid` if `config_dir()` is
-/// unavailable or the directory cannot be created.
+/// This is the app's config directory, which is created if missing. Returns
+/// `VaultHeaderInvalid` if it is unavailable or cannot be created.
 pub(crate) async fn staging_directory() -> Result<PathBuf, AuthenticationError> {
-    let base = dirs::config_dir().ok_or(AuthenticationError::VaultHeaderInvalid)?;
-    let staging_dir = base.join("arx-runa");
+    let staging_dir = crate::platform::application_directories::config_directory()
+        .ok_or(AuthenticationError::VaultHeaderInvalid)?;
 
     // The staging directory holds plaintext vault-header JSON — not secret material.
     // Owner-only ACL is applied to individual files that contain sensitive data;

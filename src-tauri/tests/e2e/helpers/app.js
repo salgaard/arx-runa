@@ -10,6 +10,13 @@ const profile = process.env.E2E_RELEASE ? "release" : "debug";
 // Root of the workspace (four levels up from src-tauri/tests/e2e/helpers).
 const workspaceRoot = path.resolve(__dirname, "../../../..");
 
+// A debug build keeps its files here instead of in the folder with the developer's own vaults.
+// The driver and the app inherit the variable. Release builds ignore it.
+const testDataDirectory = process.env.E2E_RELEASE
+  ? null
+  : path.join(workspaceRoot, "target", "e2e-data");
+if (testDataDirectory) process.env.ARX_RUNA_DATA_DIR = testDataDirectory;
+
 const application = path.join(
   workspaceRoot,
   "target",
@@ -51,4 +58,4 @@ function buildApp() {
   }
 }
 
-module.exports = { application, tauriDriverBin, buildApp };
+module.exports = { application, tauriDriverBin, testDataDirectory, buildApp };

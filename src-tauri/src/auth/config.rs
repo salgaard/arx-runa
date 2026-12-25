@@ -1,6 +1,6 @@
 //! Session timeout configuration loaded from the platform local config file.
 //!
-//! Path: `dirs::config_dir()` joined with `arx-runa/config.json`.
+//! Path: `config.json` in the app's config directory.
 //! Default if file is missing, unreadable, or malformed: 900 seconds.
 
 use std::fs;
@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-const CONFIG_SUBDIRECTORY: &str = "arx-runa";
 const CONFIG_FILE_NAME: &str = "config.json";
 const DEFAULT_SESSION_TIMEOUT_SECONDS: u64 = 900;
 const MINIMUM_SESSION_TIMEOUT_SECONDS: u64 = 60;
@@ -25,7 +24,7 @@ struct SessionConfigFile {
 
 /// Returns the session timeout duration clamped to
 /// `[MINIMUM_SESSION_TIMEOUT_SECONDS, MAXIMUM_SESSION_TIMEOUT_SECONDS]`.
-/// Reads `dirs::config_dir() / "arx-runa/config.json"`. On any failure
+/// Reads `config.json` in the app's config directory. On any failure
 /// (missing file, I/O error, invalid JSON, unknown schema version) logs a
 /// warning and returns the default of 900 seconds.
 pub fn load_session_timeout() -> Duration {
@@ -91,8 +90,7 @@ fn parse_config_bytes(raw: &str) -> Duration {
 
 /// Resolves the platform config file path for `config.json`.
 fn config_file_path() -> Option<PathBuf> {
-    let mut path = dirs::config_dir()?;
-    path.push(CONFIG_SUBDIRECTORY);
+    let mut path = crate::platform::application_directories::config_directory()?;
     path.push(CONFIG_FILE_NAME);
     Some(path)
 }

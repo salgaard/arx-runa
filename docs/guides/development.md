@@ -327,6 +327,12 @@ E2E_SKIP_BUILD=1 npm test             # bash
 $env:E2E_SKIP_BUILD=1; npm test       # PowerShell
 ```
 
+Tests stay away from your own vaults:
+
+- `cargo test` uses the folder `arx_runa_unit_tests` in the system's temporary folder.
+- The e2e tests and `run-app.js` set `ARX_RUNA_DATA_DIR` to `target/e2e-data`, and delete that folder before and after each run. You can set the variable yourself to try something in a debug build without touching your vaults.
+- Release builds ignore the variable. With `E2E_RELEASE=1`, the tests therefore use the app's real folder, and only remove the vaults with the tests' own names.
+
 > **Important:** Only `cargo tauri build` puts the frontend inside the app. After a plain `cargo build` or the VS Code debug build (F5), the window stays blank, so don't use `E2E_SKIP_BUILD=1` with those.
 
 The tests take ~30–60 seconds once the app is built; the app window will open and close automatically.
