@@ -185,10 +185,8 @@ pub async fn rotate_key_file(
     drop(new_key_file);
 
     // Clean up pending vault artifact if it exists (M2)
-    if let Some(config_dir) = dirs::config_dir() {
-        let pending_path = config_dir
-            .join("arx-runa")
-            .join("pending-vault-header.json");
+    if let Some(config_directory) = crate::platform::application_directories::config_directory() {
+        let pending_path = config_directory.join("pending-vault-header.json");
         if tokio::fs::try_exists(&pending_path).await.unwrap_or(false) {
             let _ = tokio::fs::remove_file(&pending_path).await;
         }

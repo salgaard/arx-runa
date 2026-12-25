@@ -9,9 +9,9 @@ use crate::storage::staging;
 use uuid::Uuid;
 
 fn default_cloud_config_path() -> Result<PathBuf, CloudTransportError> {
-    let data_dir = dirs::data_dir()
+    let data_directory = crate::platform::application_directories::data_directory()
         .ok_or_else(|| CloudTransportError::Other("data directory unavailable".to_owned()))?;
-    Ok(data_dir.join("arx-runa").join("cloud-config.json"))
+    Ok(data_directory.join("cloud-config.json"))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -102,7 +102,8 @@ fn unique_sibling_path(target_path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn legacy_cloud_config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|path| path.join("arx-runa").join("cloud-config.json"))
+    crate::platform::application_directories::config_directory()
+        .map(|directory| directory.join("cloud-config.json"))
 }
 
 /// Loads the primary cloud endpoint from `cloud-config.json`, migrating from

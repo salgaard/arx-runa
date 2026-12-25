@@ -36,9 +36,9 @@ pub struct KeyHintStore {
 impl KeyHintStore {
     /// Builds a store at the platform default location.
     pub fn default_location() -> Option<Self> {
-        let base_directory = dirs::data_local_dir()?;
+        let base_directory = crate::platform::application_directories::local_data_directory()?;
         Some(Self {
-            file_path: base_directory.join("arx-runa").join("key-hint.json"),
+            file_path: base_directory.join("key-hint.json"),
         })
     }
 
