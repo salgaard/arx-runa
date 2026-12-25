@@ -125,6 +125,24 @@ async function createAndUnlockVault(browser) {
 }
 
 /**
+ * Waits until no messages are left in the top right corner, and closes the ones that stay.
+ *
+ * Every unlock shows one for a few seconds. They stack up and cover the vault cards and the
+ * sync button, and a covered element can't be clicked.
+ */
+async function clearMessages(browser) {
+  await browser.waitUntil(
+    () =>
+      browser.execute(() => {
+        const messages = document.querySelectorAll(".toast-item");
+        messages.forEach((message) => message.querySelector("button")?.click());
+        return messages.length === 0;
+      }),
+    { timeout: 15000, timeoutMsg: "Messages still cover the window after 15s" },
+  );
+}
+
+/**
  * Clicks the test vault's card in the picker, which opens the password form.
  */
 async function openTestVault(browser) {
@@ -147,6 +165,7 @@ async function openTestVault(browser) {
   if (!targetCard) {
     throw new Error(`Test vault card not found: ${TEST_VAULT_NAME}`);
   }
+  await clearMessages(browser);
   await targetCard.click();
 }
 
@@ -252,4 +271,5 @@ module.exports = {
   dismissDemoWarning,
   hasVaultCard,
   openTestVault,
+  clearMessages,
 };
