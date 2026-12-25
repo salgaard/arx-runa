@@ -20,7 +20,7 @@ They belong to you and no one else. Nothing that happens to Arx Runa, or to anot
 
 ## 3. Connect Arx Runa
 
-1. Choose **Google Drive** as the storage, and paste the client ID and client secret.
+1. Choose **Google Drive** as the storage, and paste the client ID and client secret. Give each vault its own **folder name**.
 2. Click **Connect Google Drive**, and sign in with the same Google account in the browser.
 
 Arx Runa saves them encrypted in your vault. You only need them again to recover the vault on a new device, or to sign in again.
@@ -36,7 +36,7 @@ Do the same if you lose the secret, or if the login stops working. Your files do
 | Problem | What to do |
 |---|---|
 | Google says `client_user_mismatch` | You signed in with another Google account than the one that made the client ID. |
-| You are signed in, but syncing fails | Check that the Google Drive API is turned on in the right project (step 2). |
+| "Google Drive is not turned on for your client ID yet" | Do step 2. The message has a link to the right project. It can take a few minutes before it works. |
 | "This vault isn't in that Google account" | Sign in with the Google account that holds the vault. |
 | Google wrote that your client will be deleted | Google deletes client IDs that haven't been used for six months. Open your vault and sync to keep it. |
 

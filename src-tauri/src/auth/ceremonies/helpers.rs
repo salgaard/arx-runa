@@ -11,16 +11,42 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::types::Argon2MigrationIntent;
+use crate::auth::TransportProvider;
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::{Argon2Params, derive_master_key_into};
 use crate::auth::session::SessionKeys;
+use crate::auth::staging;
 use crate::crypto::{
     FileId, FileKey, KeyEncryptionKey, MasterKey, RecoveryKey, SqlcipherKey, VaultId,
     WrappedFileKey, WrappedMasterKey, unwrap_file_key, unwrap_master_key_from_recovery,
     wrap_file_key,
 };
-use crate::storage::cloud::VaultHeaderSyncError;
+use crate::storage::cloud::sync::refuse_another_vaults_folder;
 use crate::storage::cloud::vault_header::{Argon2ParametersJson, VaultHeader};
+use crate::storage::cloud::{SyncError, VaultHeaderSyncError};
+
+/// Fails if the storage folder holds another vault, or if that can't be checked.
+///
+/// Call it before anything changes. Once the database has its new key, stopping would leave
+/// it with another key than the saved vault header, and the vault could not be opened again.
+pub(super) async fn check_storage_folder(
+    cloud_transport: &dyn TransportProvider,
+    vault_header: &VaultHeader,
+) -> Result<(), AuthenticationError> {
+    if !cloud_transport.is_configured() {
+        return Ok(());
+    }
+    let staging_dir = staging::staging_directory().await?;
+    match refuse_another_vaults_folder(cloud_transport, &staging_dir, &vault_header.vault_id).await
+    {
+        Ok(()) => Ok(()),
+        Err(SyncError::FolderHasAnotherVault) => Err(AuthenticationError::FolderHasAnotherVault),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not check the storage folder; nothing was changed");
+            Err(AuthenticationError::StorageUnreachable)
+        }
+    }
+}
 
 /// Converts runtime Argon2 parameters into vault-header JSON shape.
 pub(super) fn argon2_parameters_to_json(parameters: &Argon2Params) -> Argon2ParametersJson {

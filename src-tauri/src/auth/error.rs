@@ -47,6 +47,14 @@ pub enum AuthenticationError {
     #[error("no recovery slot is configured for this vault")]
     NoRecoverySlot,
 
+    /// The storage folder holds another vault, so writing to it would overwrite that vault.
+    #[error("the storage folder holds another vault")]
+    FolderHasAnotherVault,
+
+    /// The storage couldn't be reached. Returned before anything has changed.
+    #[error("the storage could not be reached")]
+    StorageUnreachable,
+
     /// A key-source operation failed.
     #[error(transparent)]
     KeySource(#[from] KeySourceError),
@@ -72,6 +80,8 @@ impl AuthenticationError {
             Self::SessionNotActive => "SessionNotActive",
             Self::InvalidRecoveryPhrase => "InvalidRecoveryPhrase",
             Self::NoRecoverySlot => "NoRecoverySlot",
+            Self::FolderHasAnotherVault => "FolderHasAnotherVault",
+            Self::StorageUnreachable => "StorageUnreachable",
             Self::KeySource(_) => "KeySource",
             _ => "Unknown",
         }

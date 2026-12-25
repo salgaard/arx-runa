@@ -35,6 +35,7 @@ pub async fn rotate_key_file(
     if session_manager.state().await != crate::auth::LifecycleState::Active {
         return Err(AuthenticationError::SessionNotActive);
     }
+    check_storage_folder(cloud_transport, vault_header).await?;
 
     let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
     let current_params = argon2_parameters_from_json(&vault_header.argon2_params);
@@ -451,6 +452,42 @@ mod tests {
         let recovery_key = RecoveryKey::from_bytes(*recovery_key_bytes);
         let _recovered = unwrap_master_key_from_recovery(&wrapped, &recovery_key, &vault.vault_id)
             .expect("phrase must unlock new master key after rotate");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rotate_key_file_leaves_another_vaults_folder_alone() {
+        let _lock = ceremony_lock().await;
+        let mut vault = create_tier_two_vault().await;
+        let other_vault_id = put_another_vault_in(&vault.cloud, &vault.header).await;
+        let old_salt = vault.header.argon2_salt.clone();
+        let old_key_file: [u8; 32] = std::fs::read(&vault.key_file_path)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let new_path = vault._temp.path().join("rotated-in-a-taken-folder.bin");
+
+        let request = RotateKeyFileRequest {
+            password_bytes: TEST_PASSWORD,
+            current_key_source: &MockKeySource::new(old_key_file),
+            target_new_key_file_path: new_path.clone(),
+            recovery_phrase: None,
+            argon2_params: test_parameters(),
+            argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
+            vault_db_path: vault.vault_db_path.clone(),
+        };
+        let result = rotate_key_file(
+            request,
+            &vault.session,
+            &vault.cloud,
+            &mut vault.header,
+            &vault.vault_id,
+        )
+        .await;
+
+        assert!(result.is_err(), "the new key file must be refused");
+        assert_eq!(vault.header.argon2_salt, old_salt);
+        assert!(!new_path.exists());
+        assert_eq!(vault_id_in(&vault.cloud).await, Some(other_vault_id));
     }
 
     #[tokio::test(flavor = "multi_thread")]

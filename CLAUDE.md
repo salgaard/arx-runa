@@ -13,6 +13,7 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 - Decide small things yourself. Ask first if something changes the security design, what users see, or can lose data.
 - Commit, push and open pull requests yourself, on a branch from `master`, when the tests pass. Merge to `master` only in `/release` or when the user says so.
 - Never push a version tag outside `/release`: it publishes the app to users.
+- Stay on the task. Write other problems and doubts you find in `docs/known-issues.md` instead of fixing them, and tell the user directly if one can lose data. Problems in your own change get fixed, not listed.
 - A bug fix starts with a test that fails. All tests pass before you say you're done (about 1.5 minutes).
 - After a change to the window, look at it with `run-app`.
 

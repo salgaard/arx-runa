@@ -40,6 +40,28 @@ pub(crate) fn test_session_manager() -> SessionManager {
     SessionManager::with_timeout(Duration::from_secs(3600))
 }
 
+/// Puts another vault's header in the storage folder and returns that vault's ID.
+pub(crate) async fn put_another_vault_in(
+    cloud: &MockCloudTransport,
+    header: &VaultHeader,
+) -> String {
+    let mut other_header = header.clone();
+    other_header.vault_id = uuid::Uuid::new_v4().to_string();
+    let directory = temp_dir();
+    crate::storage::cloud::upload_vault_header(&other_header, cloud, directory.path())
+        .await
+        .expect("the other vault's header must be stored");
+    other_header.vault_id
+}
+
+/// Returns the ID of the vault that the storage folder holds.
+pub(crate) async fn vault_id_in(cloud: &MockCloudTransport) -> Option<String> {
+    let directory = temp_dir();
+    crate::storage::cloud::read_cloud_vault_id(cloud, directory.path())
+        .await
+        .expect("the header must be readable")
+}
+
 pub(crate) fn temp_dir() -> tempfile::TempDir {
     tempfile::tempdir().expect("tempdir must be created")
 }
