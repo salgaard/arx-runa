@@ -159,6 +159,14 @@ impl From<crate::storage::SyncError> for IpcError {
                 );
             }
             Sy::Storage { source } => return IpcError::from(source),
+            Sy::FolderHasAnotherVault => IpcError::InvalidInput(
+                "Another vault already uses this storage folder, so nothing was changed there. \
+                 Give each vault its own folder."
+                    .into(),
+            ),
+            Sy::Transport {
+                source: source @ crate::storage::CloudTransportError::GoogleDriveApiDisabled { .. },
+            } => return IpcError::from(source),
             Sy::CloudManifestUnreadable { .. } => {
                 IpcError::CloudError("Cloud manifest unreadable — vault may need recovery".into())
             }
@@ -196,6 +204,7 @@ impl From<crate::storage::CloudTransportError> for IpcError {
         let ipc_error = match error {
             C::NotFound => IpcError::NotFound("Cloud blob not found".into()),
             C::AuthenticationFailed => IpcError::CloudError("Cloud authentication failed".into()),
+            C::GoogleDriveApiDisabled { .. } => IpcError::CloudError(error.to_string()),
             C::BucketNameTaken => {
                 IpcError::AlreadyExists("Cloud bucket name is already in use".into())
             }

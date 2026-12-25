@@ -26,12 +26,12 @@ use crate::auth::key_source::FileKeySource;
 use crate::crypto::VaultId;
 use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::{
-    CloudEndpoint, CloudTransport as _, DestinationSessionPublic,
-    PENDING_POST_RECOVERY_PUSH_META_KEY, RcloneTransport, SyncConfig,
+    CloudEndpoint, CloudTransport as _, CloudTransportError, DestinationSessionPublic,
+    PENDING_POST_RECOVERY_PUSH_META_KEY, RcloneTransport, SyncConfig, VAULT_HEADER_BLOB_NAME,
     destination_session::{
-        BackupSyncMode, DestinationSession, DestinationType, build_session_rclone_conf,
-        create_session_rclone_dir, destroy_session_rclone_conf, get_primary_destination,
-        insert_destination_session,
+        BackupSyncMode, DestinationSession, DestinationType, TemporaryRcloneConfig,
+        build_session_rclone_conf, create_session_rclone_dir, destroy_session_rclone_conf,
+        get_primary_destination, insert_destination_session,
     },
     upload_vault_header, validate_single_remote_stanza,
     vault_header::VaultHeader,
@@ -91,6 +91,23 @@ fn destination_from_config(config: &DestinationSessionConfig) -> DestinationSess
     }
 }
 
+/// Shortens rclone's output to something that fits in a message. The log has all of it.
+///
+/// rclone can add pages of technical details after the actual error.
+fn short_rclone_error(stderr: &str) -> String {
+    const MAX_CHARACTERS: usize = 200;
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("no details");
+    let line = line.split(" Details:").next().unwrap_or(line);
+    match line.char_indices().nth(MAX_CHARACTERS) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
+}
+
 /// Formats a [`CloudTransportError`] into a human-readable message for the given destination.
 fn format_cloud_error(
     err: &crate::storage::cloud::CloudTransportError,
@@ -114,8 +131,11 @@ fn format_cloud_error(
             stderr_sanitised,
         } => format!(
             "Failed to connect to {} (rclone exit code {}): {}",
-            config.label, exit_code, stderr_sanitised
+            config.label,
+            exit_code,
+            short_rclone_error(stderr_sanitised)
         ),
+        CloudTransportError::GoogleDriveApiDisabled { .. } => err.to_string(),
         _ => {
             tracing::warn!(label = %config.label, error = %err, "unrecognised cloud error");
             format!("Failed to validate cloud storage '{}'", config.label)
@@ -126,7 +146,8 @@ fn format_cloud_error(
 /// Validates storage destination configuration before vault creation.
 ///
 /// For local destinations, this is a no-op. For cloud destinations, attempts
-/// to list blobs first. If the path is not found, tries to create the container
+/// to list blobs first. A folder that already has a vault is refused, because the
+/// new vault would overwrite it. If the path is not found, tries to create the container
 /// via `ensure_container`. Returns a specific error when the bucket name is
 /// already taken by another account, or a generic creation error otherwise.
 async fn validate_storage_destination(
@@ -137,8 +158,15 @@ async fn validate_storage_destination(
         return Ok(());
     }
 
-    let test_path = config.path_prefix.as_str();
-    match cloud_transport.list_blobs(test_path).await {
+    // The transport already points at the chosen folder, so list that folder itself.
+    match cloud_transport.list_blobs("").await {
+        Ok(blobs) if blobs.iter().any(|blob| blob == VAULT_HEADER_BLOB_NAME) => {
+            return Err(IpcError::AlreadyExists(
+                "There is already a vault in this folder. Choose another folder name, or \
+                 recover the vault that is there."
+                    .into(),
+            ));
+        }
         Ok(_) => return Ok(()),
         Err(crate::storage::cloud::CloudTransportError::NotFound) => {}
         Err(err) => return Err(IpcError::InvalidInput(format_cloud_error(&err, config))),
@@ -163,7 +191,7 @@ async fn validate_storage_destination(
     }
 
     // NotFound is acceptable: Drive creates the path-prefix folder lazily on first upload.
-    match cloud_transport.list_blobs(test_path).await {
+    match cloud_transport.list_blobs("").await {
         Ok(_) | Err(crate::storage::cloud::CloudTransportError::NotFound) => Ok(()),
         Err(err) => Err(IpcError::InvalidInput(format_cloud_error(&err, config))),
     }
@@ -354,16 +382,16 @@ pub async fn create_vault(
         ));
     }
 
-    // Track the ceremony-scoped temp dir so it can be removed after the ceremony.
-    let mut ceremony_rclone_dir: Option<PathBuf> = None;
+    // Removed when this function ends, also when it ends with an error.
+    let mut ceremony_rclone_config: Option<TemporaryRcloneConfig> = None;
     let cloud_transport_arc: Arc<dyn crate::storage::cloud::CloudTransport> =
         if primary_destination.destination_type == "cloud" {
             let dest_session = destination_from_config(&primary_destination);
-            let rclone_dir = create_session_rclone_dir().await.map_err(|_| {
+            let rclone_config = TemporaryRcloneConfig::create().await.map_err(|_| {
                 IpcError::InternalError("Failed to create temporary directory for rclone".into())
             })?;
-            let conf_path = rclone_dir.join("rclone.conf");
-            ceremony_rclone_dir = Some(rclone_dir);
+            let conf_path = rclone_config.path();
+            ceremony_rclone_config = Some(rclone_config);
             let binary_path = rclone_binary_path(state.app_handle.get());
             // Normalise the blob section header to match rclone_remote_name so rclone can
             // find the remote, regardless of what section name the OAuth flow used.
@@ -472,10 +500,7 @@ pub async fn create_vault(
     // Ceremony complete. Drop the ceremony transport and clean up the ceremony
     // temp dir. try_build_and_swap_rclone_transport will create a fresh session dir.
     drop(cloud_transport_arc);
-    if let Some(dir) = ceremony_rclone_dir {
-        let _ = destroy_session_rclone_conf(&dir.join("rclone.conf")).await;
-        let _ = tokio::fs::remove_dir(&dir).await;
-    }
+    drop(ceremony_rclone_config);
 
     if let Some(db) = state.session_manager.get_metadata_store().await {
         try_build_and_swap_rclone_transport(&state, &db).await;
@@ -1216,6 +1241,9 @@ async fn probe_and_read_vault_header(transport: &RcloneTransport) -> Result<Vaul
         .await
         .map_err(|e| {
             tracing::warn!(?e, "failed to download vault header during cloud recovery");
+            if let CloudTransportError::GoogleDriveApiDisabled { .. } = e {
+                return IpcError::from(e);
+            }
             IpcError::CloudError(
                 "Could not reach the vault at the provided destination. \
                  Check your credentials and path prefix."
@@ -1294,11 +1322,12 @@ pub async fn recover_vault_from_cloud(
     )?;
 
     let dest_session = destination_from_config(&primary_destination);
-    let rclone_dir = create_session_rclone_dir().await.map_err(|e| {
+    // Removed when this function ends, also when it ends with an error.
+    let rclone_config = TemporaryRcloneConfig::create().await.map_err(|e| {
         tracing::warn!(error = %e, "temp dir creation failed");
         IpcError::InternalError("Internal error".into())
     })?;
-    let conf_path = rclone_dir.join("rclone.conf");
+    let conf_path = rclone_config.path();
     let binary_path = rclone_binary_path(state.app_handle.get());
 
     let normalised_blob = validate_single_remote_stanza(
@@ -1411,8 +1440,7 @@ pub async fn recover_vault_from_cloud(
     // Ceremony done: drop the transport and clean up the ceremony-scoped temp dir
     // before post_recovery_setup rebuilds the session transport in a fresh dir.
     drop(transport);
-    let _ = destroy_session_rclone_conf(&conf_path).await;
-    let _ = tokio::fs::remove_dir(&rclone_dir).await;
+    drop(rclone_config);
 
     post_recovery_setup(&state, &dest_session, &vault_id_str).await;
 
@@ -1466,11 +1494,12 @@ pub async fn recover_vault_from_cloud_with_phrase(
     )?;
 
     let dest_session = destination_from_config(&primary_destination);
-    let rclone_dir = create_session_rclone_dir().await.map_err(|e| {
+    // Removed when this function ends, also when it ends with an error.
+    let rclone_config = TemporaryRcloneConfig::create().await.map_err(|e| {
         tracing::warn!(error = %e, "temp dir creation failed");
         IpcError::InternalError("Internal error".into())
     })?;
-    let conf_path = rclone_dir.join("rclone.conf");
+    let conf_path = rclone_config.path();
     let binary_path = rclone_binary_path(state.app_handle.get());
 
     let config_blob = match dest_session.destination_type {
@@ -1595,8 +1624,7 @@ pub async fn recover_vault_from_cloud_with_phrase(
     // Ceremony done: drop the transport and clean up the ceremony-scoped temp dir
     // before post_recovery_setup rebuilds the session transport in a fresh dir.
     drop(transport);
-    let _ = destroy_session_rclone_conf(&conf_path).await;
-    let _ = tokio::fs::remove_dir(&rclone_dir).await;
+    drop(rclone_config);
 
     post_recovery_setup(&state, &dest_session, &vault_id_str).await;
 
@@ -1664,6 +1692,54 @@ pub async fn is_path_on_removable_drive(path: String) -> Result<bool, IpcError> 
 mod tests {
     use super::*;
     use crate::ui::types::SessionStatus;
+
+    fn google_drive_config() -> DestinationSessionConfig {
+        DestinationSessionConfig {
+            label: "Google Drive".into(),
+            destination_type: "cloud".into(),
+            provider: "rclone".into(),
+            bucket: String::new(),
+            region: String::new(),
+            endpoint: String::new(),
+            path_prefix: "arx-runa".into(),
+            rclone_config_blob: String::new(),
+            is_primary: true,
+            backup_mode: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_new_vault_is_refused_in_a_folder_that_already_has_one() {
+        use crate::storage::cloud::{VAULT_HEADER_BLOB_NAME, mock::MockCloudTransport};
+
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("header.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let cloud = MockCloudTransport::new();
+        let transport: Arc<dyn crate::storage::cloud::CloudTransport> = Arc::new(cloud.clone());
+
+        validate_storage_destination(&google_drive_config(), &transport)
+            .await
+            .expect("an empty folder is fine");
+
+        cloud
+            .upload_blob(&file, VAULT_HEADER_BLOB_NAME)
+            .await
+            .unwrap();
+        let result = validate_storage_destination(&google_drive_config(), &transport).await;
+        assert!(matches!(result, Err(IpcError::AlreadyExists(_))));
+    }
+
+    #[test]
+    fn test_rclone_errors_are_shortened_for_the_user() {
+        assert_eq!(
+            short_rclone_error("\n  CRITICAL: no access Details: [ { \"@type\": 1 } ]\nmore"),
+            "CRITICAL: no access"
+        );
+        assert_eq!(short_rclone_error(""), "no details");
+        let long = short_rclone_error(&"æ".repeat(500));
+        assert_eq!(long, format!("{}…", "æ".repeat(200)));
+    }
 
     #[test]
     fn test_session_status_fields_populated() {

@@ -410,8 +410,11 @@ mod sync_to_destination_tests {
     use crate::crypto::{ManifestKey, SqlcipherKey};
     use crate::storage::SqlCipherMetadataStore;
     use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport};
-    use crate::storage::cloud::{CloudTransport, CloudTransportError};
-    use crate::ui::sync_commands::sync_to_destination;
+    use crate::storage::cloud::{
+        CloudTransport, CloudTransportError, VAULT_HEADER_BLOB_NAME, read_cloud_vault_id,
+        upload_vault_header,
+    };
+    use crate::ui::sync_commands::{copy_vault_to_new_primary, sync_to_destination};
     use crate::ui::types::SyncProgressUpdate;
 
     const DEST_ID: &str = "test-backup-dest";
@@ -508,6 +511,166 @@ mod sync_to_destination_tests {
         dest.download_blob(&format!("vault/{blob_name}.blob"), &verify)
             .await
             .expect("uploaded blob must be reachable on dest transport");
+    }
+
+    /// A mirror deletes blobs that aren't in this vault, so a folder that holds another
+    /// vault must be left exactly as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sync_to_destination_leaves_another_vaults_folder_alone() {
+        let _lock = ceremony_lock().await;
+        let ctx = setup().await;
+
+        let dest = MockCloudTransport::new();
+        let mut other_header = ctx.vault.header.clone();
+        other_header.vault_id = Uuid::new_v4().to_string();
+        upload_vault_header(&other_header, &dest, ctx.staging.path())
+            .await
+            .unwrap();
+        let local_blob = ctx.staging.path().join("other.blob");
+        tokio::fs::write(&local_blob, b"another vault")
+            .await
+            .unwrap();
+        let other_blob = format!("vault/{}.blob", Uuid::new_v4());
+        dest.upload_blob(&local_blob, &other_blob).await.unwrap();
+
+        let result = sync_to_destination(
+            DEST_ID,
+            &[],
+            &HashSet::new(),
+            &dest,
+            &MockCloudTransport::new(),
+            &ctx.store,
+            &ctx.vault.vault_db_path,
+            &ctx.sqlcipher_key,
+            &ctx.manifest_key,
+            &ctx.vault.vault_id,
+            &ctx.vault.header,
+            ctx.staging.path(),
+            ctx.mirror_tmp.path(),
+            true,
+            &noop_progress(),
+        )
+        .await;
+
+        assert!(result.is_err(), "the backup must be refused");
+        assert_eq!(
+            dest.list_blobs("vault/").await.unwrap(),
+            [other_blob],
+            "the other vault's files must still be there"
+        );
+        assert_eq!(
+            read_cloud_vault_id(&dest, ctx.staging.path())
+                .await
+                .unwrap(),
+            Some(other_header.vault_id),
+            "the other vault's header must still be there"
+        );
+    }
+
+    /// Moving a vault writes a manifest and a header, so a folder that holds another vault
+    /// must be refused before anything is written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_moving_a_vault_leaves_another_vaults_folder_alone() {
+        let _lock = ceremony_lock().await;
+        let ctx = setup().await;
+
+        let new_primary = MockCloudTransport::new();
+        let mut other_header = ctx.vault.header.clone();
+        other_header.vault_id = Uuid::new_v4().to_string();
+        upload_vault_header(&other_header, &new_primary, ctx.staging.path())
+            .await
+            .unwrap();
+
+        let blob_name = Uuid::new_v4().to_string();
+        let staged_blob = ctx.staging.path().join(format!("{blob_name}.blob"));
+        tokio::fs::write(&staged_blob, b"encrypted blob payload")
+            .await
+            .unwrap();
+        let manifest_key_bytes = ctx.manifest_key.with_exposed(|bytes| *bytes);
+        let empty_folder = MockCloudTransport::new();
+        let progress = Channel::new(|_| Ok(()));
+        let move_to = |folder: MockCloudTransport| {
+            let (ctx, blob_name, progress) = (&ctx, &blob_name, &progress);
+            async move {
+                copy_vault_to_new_primary(
+                    &MockCloudTransport::new(),
+                    &folder,
+                    std::slice::from_ref(blob_name),
+                    &ctx.vault.vault_db_path,
+                    &ctx.sqlcipher_key,
+                    &manifest_key_bytes,
+                    &ctx.vault.vault_id,
+                    &ctx.vault.header,
+                    ctx.staging.path(),
+                    progress,
+                )
+                .await
+            }
+        };
+
+        let result = move_to(new_primary.clone()).await;
+        assert!(result.is_err(), "the move must be refused");
+        assert_eq!(
+            new_primary.list_blobs("").await.unwrap(),
+            [VAULT_HEADER_BLOB_NAME],
+            "nothing may be added to the other vault's folder"
+        );
+        assert_eq!(
+            read_cloud_vault_id(&new_primary, ctx.staging.path())
+                .await
+                .unwrap(),
+            Some(other_header.vault_id),
+            "the other vault's header must still be there"
+        );
+
+        move_to(empty_folder.clone())
+            .await
+            .expect("moving to an empty folder must work");
+        assert_eq!(
+            empty_folder.list_blobs("").await.unwrap().len(),
+            3,
+            "the blob, the manifest and the header must be in the new folder"
+        );
+    }
+
+    /// If the folder can't be checked, it may hold another vault. Then nothing in it is
+    /// replaced or deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sync_to_destination_replaces_nothing_in_a_folder_it_cannot_check() {
+        let _lock = ceremony_lock().await;
+        let ctx = setup().await;
+
+        let dest = MockCloudTransport::new();
+        let local_blob = ctx.staging.path().join("other.blob");
+        tokio::fs::write(&local_blob, b"unknown vault")
+            .await
+            .unwrap();
+        let unknown_blob = format!("vault/{}.blob", Uuid::new_v4());
+        dest.upload_blob(&local_blob, &unknown_blob).await.unwrap();
+        dest.inject_failure(VAULT_HEADER_BLOB_NAME, CloudTransportErrorKind::Timeout)
+            .await;
+
+        sync_to_destination(
+            DEST_ID,
+            &[],
+            &HashSet::new(),
+            &dest,
+            &MockCloudTransport::new(),
+            &ctx.store,
+            &ctx.vault.vault_db_path,
+            &ctx.sqlcipher_key,
+            &ctx.manifest_key,
+            &ctx.vault.vault_id,
+            &ctx.vault.header,
+            ctx.staging.path(),
+            ctx.mirror_tmp.path(),
+            true,
+            &noop_progress(),
+        )
+        .await
+        .expect("the next backup tries again, so this is no error");
+
+        assert_eq!(dest.list_blobs("").await.unwrap(), [unknown_blob]);
     }
 
     /// Blob in pending queue but absent from all_blob_names (orphan) → records cleared,

@@ -135,7 +135,9 @@ async function clearMessages(browser) {
     () =>
       browser.execute(() => {
         const messages = document.querySelectorAll(".toast-item");
-        messages.forEach((message) => message.querySelector("button")?.click());
+        messages.forEach((message) =>
+          message.querySelector('[data-testid="toast-dismiss"]')?.click(),
+        );
         return messages.length === 0;
       }),
     { timeout: 15000, timeoutMsg: "Messages still cover the window after 15s" },

@@ -16,9 +16,9 @@ use crate::storage::cloud::destination_session::{
 };
 use crate::storage::cloud::stderr_sanitiser::sanitise_stderr;
 use crate::storage::cloud::{
-    GoogleClient, OAuthConfigOutcome, OAuthProvider, begin_oauth_setup,
-    cancel_oauth_setup as cancel_oauth_setup_process, drive_config_after_browser,
-    read_cloud_vault_id, resume_oauth_with_selected_drive,
+    CloudTransportError, GoogleClient, OAuthConfigOutcome, OAuthProvider, VaultHeaderSyncError,
+    begin_oauth_setup, cancel_oauth_setup as cancel_oauth_setup_process,
+    drive_config_after_browser, read_cloud_vault_id, resume_oauth_with_selected_drive,
 };
 use crate::storage::device_id::get_or_create_device_id;
 
@@ -567,6 +567,12 @@ pub async fn replace_google_drive_login(
                 .await
                 .map_err(|error| {
                     tracing::warn!(error = %error, "could not check the new Google login");
+                    if let VaultHeaderSyncError::Transport(
+                        error @ CloudTransportError::GoogleDriveApiDisabled { .. },
+                    ) = error
+                    {
+                        return IpcError::from(error);
+                    }
                     IpcError::CloudError(
                         "Could not check the Google account. Please try again.".into(),
                     )

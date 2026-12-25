@@ -57,6 +57,15 @@ pub enum CloudTransportError {
     AuthenticationFailed,
     #[error("cloud transport operation timed out")]
     Timeout,
+    /// The user's Google project may not use Google Drive yet. The text is shown to the user.
+    #[error(
+        "Google Drive is not turned on for your client ID yet. Open {activation_url} and click \
+         Enable. Then wait a few minutes and try again."
+    )]
+    GoogleDriveApiDisabled {
+        /// Google's page for turning it on in the right project.
+        activation_url: String,
+    },
     #[error("cloud transport local I/O error")]
     IoError(#[from] std::io::Error),
     #[error("rclone process failed with exit code {exit_code}")]
