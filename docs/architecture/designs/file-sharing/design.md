@@ -246,6 +246,7 @@ Scoped cloud credentials are embedded inside the HPKE envelope's `cloud_endpoint
 
 Security properties:
 - Credentials are inside the HPKE ciphertext — only the recipient can read them.
+- `cloud_endpoint` is untrusted input: anyone with the recipient's public key can create a valid package. The recipient validates every credential field on import and again before it is written to an rclone configuration file, and rejects the package if a field contains whitespace, line breaks, control characters or quotes (`sharing/received_remote.rs`).
 - Scoped credentials cannot access anything outside `shared/<file_share_id>/`.
 - The sender's master cloud credentials and vault key material never leave the sender's device.
 - Blobs are opaque AEAD ciphertext; without `file_key`, they are permanently inaccessible regardless of credential possession.

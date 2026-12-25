@@ -8,6 +8,7 @@ pub(crate) mod gdrive_api;
 pub(crate) mod hpke;
 mod identity;
 mod packages;
+pub(crate) mod received_remote;
 mod revocation;
 mod store;
 mod types;

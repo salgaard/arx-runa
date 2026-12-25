@@ -15,6 +15,7 @@ use crate::crypto::types::{FileId, FileKey, KeyEncryptionKey};
 use crate::crypto::wrap_file_key;
 use crate::sharing::error::SharingError;
 use crate::sharing::hpke;
+use crate::sharing::received_remote::validate_received_endpoint;
 use crate::sharing::store::{FileShareSnapshot, ReceivedShare, SharingStore};
 use crate::sharing::types::X25519PublicKey;
 /// JSON payload sealed inside the HPKE envelope of a share package.
@@ -193,7 +194,7 @@ fn validate_payload(payload: &SharePackagePayload) -> Result<(), SharingError> {
             )));
         }
     }
-    Ok(())
+    validate_received_endpoint(&payload.cloud_endpoint)
 }
 
 /// Decodes a base64-encoded file key, returning exactly 32 bytes.
@@ -615,6 +616,57 @@ mod tests {
         .expect("import should succeed");
 
         assert_eq!(received.expires_at, None);
+    }
+
+    /// Verifies that a package with an unsafe credential is rejected and never stored.
+    #[tokio::test]
+    async fn test_import_rejects_credentials_with_line_breaks_without_storing() {
+        let kek = make_test_kek();
+        let node_id = Uuid::new_v4();
+        let node = make_test_node(node_id, make_wrapped_file_key(&kek, node_id));
+        let chunks = make_test_chunks(&node.node_id);
+        let (_sender_secret, sender_public_key) = make_x25519_keypair();
+        let (recipient_secret, recipient_public_key) = make_x25519_keypair();
+        let (snapshot, share_file_key) = make_test_snapshot(&node, &chunks);
+
+        for (application_key, is_valid) in [("K002abc", true), ("K002abc\nsecond line", false)] {
+            let sharing_store = FakeSharingStore {
+                owner_public_key: sender_public_key,
+                received_shares: Arc::new(Mutex::new(Vec::new())),
+            };
+            let wire = create_share_package(
+                &recipient_public_key,
+                None,
+                serde_json::json!({
+                    "provider": "b2",
+                    "bucket": "my-bucket",
+                    "key_id": "0021a2b3c4d5",
+                    "application_key": application_key,
+                    "path_prefix": "shared/abc/",
+                }),
+                &snapshot,
+                &share_file_key,
+                &sharing_store,
+            )
+            .await
+            .expect("create should succeed");
+
+            let result = import_share_package(
+                &wire,
+                &recipient_secret,
+                &kek,
+                &sharing_store,
+                1_700_000_200,
+            )
+            .await;
+
+            assert_eq!(result.is_ok(), is_valid);
+            if !is_valid {
+                assert!(matches!(result, Err(SharingError::InvalidSharePackage)));
+            }
+            let stored_count = sharing_store.received_shares.lock().await.len();
+            assert_eq!(stored_count, usize::from(is_valid));
+        }
     }
 
     /// Verifies that a missing `file_name` field causes `InvalidJsonPayload`.
