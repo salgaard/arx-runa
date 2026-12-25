@@ -3,7 +3,11 @@ name: Mirror to GitLab
 on:
   push:
     branches: [ master, development ] # Add other branches if you use them
-  delete:
+
+# Each run copies all branches and tags, so two at the same time collide on GitLab.
+concurrency:
+  group: mirror-to-gitlab
+  cancel-in-progress: false
 
 jobs:
   mirror_to_gitlab:
