@@ -11,6 +11,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 - **Tested:** a temporary test showed the problem. The tests aren't in the repo, so the fix needs its own.
 - **Read:** seen by reading the code, not by running it.
 - **Idea:** not a problem today.
+- **Not tried:** no known problem, but it still has to be tried for real.
 
 **Size** is a rough guess. Small is a change in one or two places, medium touches several files, and large needs a design first.
 
@@ -18,7 +19,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 1 | Changing the password without internet locks you out of the vault | Tested | Medium |
+| 1 | A failed upload while the password is changed locks you out of the vault | Tested | Medium |
 | 2 | A device with the old password overwrites the vault in the cloud | Tested | Medium |
 | 3 | Some JPEG files are destroyed on upload | Tested | Small |
 | 4 | Shared files stop working after a new password, new key file or recovery | Tested | Medium |
@@ -45,6 +46,12 @@ Every point was checked against `master` with pull request #51 included. Line nu
 | 26-37 | Ideas for later | Idea | |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
 | 39 | A vault can be created without choosing a folder | Tested | Small |
+| 41 | Starting the app twice removes the first one's cloud login | Read | Small |
+| 42 | A backup can fail partly without telling you | Read | Small |
+| 43 | An empty vault folder is left behind if the key file already exists | Read | Small |
+| 44 | OneDrive still depends on rclone's shared login | Read | Medium |
+| 45 | A vault header that can't be read is replaced | Read | Small |
+| 46 | Three cloud steps haven't been tried on a real cloud | Not tried | Small |
 
 Suggested order: 1 and 2 together, because they share a fix, then 3 and 4.
 
@@ -52,9 +59,11 @@ Suggested order: 1 and 2 together, because they share a fix, then 3 and 4.
 
 ## Bugs
 
-### 1. Changing the password without internet locks you out of the vault
+### 1. A failed upload while the password is changed locks you out of the vault
 
 **What happens:** if a cloud is set up and the upload fails while the password is changed, the vault can't be opened again after it is locked. The old password, the new password and the recovery phrase are all rejected. Versions 0.1.7 to 0.1.10 all have the same code.
+
+After 0.1.10, the app first checks that the storage can be reached, and changes nothing if it can't. So changing the password without internet is safe there. The problem is still there if the upload fails after that check, for example because the connection drops or the storage is full. It is also still there for an external drive that isn't plugged in, because the check can't tell that from an empty folder.
 
 **Why:** the vault header holds the salt that turns the password into a key. The change happens in this order:
 
@@ -264,6 +273,52 @@ None of these change how the app works.
 **How to test:** a unit test for the form, and one that `create_vault` refuses an empty folder. The e2e tests create their vault without a folder today, so they need one too.
 
 ---
+
+### 41. Starting the app twice removes the first one's cloud login
+
+**What happens:** if Arx Runa is started while it is already open, the new one deletes the temporary folder with the first one's `rclone.conf`. The first one can then no longer reach the cloud until the vault is locked and opened again.
+
+**Why:** the clean-up at the start (`src-tauri/src/lib.rs`) removes every folder named `arx-runa-` plus 16 characters, without checking that it is left over from a crash. Nothing stops the app from being started twice.
+
+**Suggested fix:** let a second start show the window that is already open, for example with Tauri's single-instance plugin.
+
+**How to test:** start the app twice with a cloud vault open in the first, and sync.
+
+### 42. A backup can fail partly without telling you
+
+**What happens:** if the manifest or the vault header can't be uploaded to a backup, or the backup folder can't be checked, the backup still counts as successful. The files are there, but a recovery from that backup gives an older version of the vault, or none if it was the first backup.
+
+**Why:** `sync_to_destination` (`src-tauri/src/ui/sync_commands.rs`) only writes these errors to the log. Only failed blobs are counted.
+
+**Suggested fix:** count them as a failed backup, so they show up like failed blobs do. **How to test:** let the upload of the manifest fail in the mock cloud, and check the result.
+
+### 43. An empty vault folder is left behind if the key file already exists
+
+`create_vault` (`src-tauri/src/ui/auth_commands.rs`) makes the vault's folder before it checks whether there is already a key file at the chosen place. If there is, it stops and leaves the empty folder. It does no harm.
+
+**Fix:** check for the key file first. **Test:** no new folder after the error.
+
+### 44. OneDrive still depends on rclone's shared login
+
+Google Drive uses a client ID that each user makes, so nobody else can cut off their access. OneDrive still uses the one that rclone shares between all its users (`create_oauth_remote` in `src-tauri/src/storage/cloud/wizard.rs`). It works today, but if it is shut down, like rclone's shared Google ID, users can't reach their files through Arx Runa until they sign in another way.
+
+**Suggested fix:** let users enter their own Microsoft client ID, as for Google Drive. **How to test:** the same tests as for Google Drive.
+
+### 45. A vault header that can't be read is replaced
+
+Before writing to a storage folder, the app checks which vault is in it (`refuse_another_vaults_folder` in `src-tauri/src/storage/cloud/sync.rs`). If the header there can't be read, the app takes it for a damaged one and replaces it, because that repairs the vault. But it could also belong to another vault, made by a newer version of the app.
+
+There is no newer header format today, so this can't happen yet. **Fix it before the format changes:** stop if the header has an unknown `schema_version`, and only replace it if it isn't valid JSON. **Test:** a header with a higher version must still be there afterwards.
+
+### 46. Three cloud steps haven't been tried on a real cloud
+
+They have automatic tests with a simulated cloud, but nobody has tried them on a real one:
+
+- Changing the Google login of a vault that is in use.
+- Creating or syncing a second vault in a folder that already has one. It must be refused.
+- Moving a vault to another storage.
+
+**How to test:** use a test vault without important files, and check afterwards that it can be recovered on another device.
 
 ## Security and privacy improvements
 

@@ -53,6 +53,10 @@ pub enum IpcError {
     DataDesync(String),
 }
 
+/// Shown when a step is refused because it would overwrite another vault.
+const FOLDER_HAS_ANOTHER_VAULT: &str = "Another vault already uses this storage folder, so nothing was changed there. \
+     Give each vault its own folder.";
+
 impl From<crate::auth::AuthenticationError> for IpcError {
     /// Maps authentication errors to sanitised IPC error variants without leaking internal details.
     fn from(error: crate::auth::AuthenticationError) -> Self {
@@ -74,6 +78,12 @@ impl From<crate::auth::AuthenticationError> for IpcError {
             A::NoRecoverySlot => {
                 IpcError::InvalidInput("No recovery slot configured for this vault".into())
             }
+            A::FolderHasAnotherVault => IpcError::InvalidInput(FOLDER_HAS_ANOTHER_VAULT.into()),
+            A::StorageUnreachable => IpcError::CloudError(
+                "The storage for this vault can't be reached, so nothing was changed. \
+                 Check your connection and try again."
+                    .into(),
+            ),
         }
     }
 }
@@ -159,6 +169,10 @@ impl From<crate::storage::SyncError> for IpcError {
                 );
             }
             Sy::Storage { source } => return IpcError::from(source),
+            Sy::FolderHasAnotherVault => IpcError::InvalidInput(FOLDER_HAS_ANOTHER_VAULT.into()),
+            Sy::Transport {
+                source: source @ crate::storage::CloudTransportError::GoogleDriveApiDisabled { .. },
+            } => return IpcError::from(source),
             Sy::CloudManifestUnreadable { .. } => {
                 IpcError::CloudError("Cloud manifest unreadable — vault may need recovery".into())
             }
@@ -196,6 +210,7 @@ impl From<crate::storage::CloudTransportError> for IpcError {
         let ipc_error = match error {
             C::NotFound => IpcError::NotFound("Cloud blob not found".into()),
             C::AuthenticationFailed => IpcError::CloudError("Cloud authentication failed".into()),
+            C::GoogleDriveApiDisabled { .. } => IpcError::CloudError(error.to_string()),
             C::BucketNameTaken => {
                 IpcError::AlreadyExists("Cloud bucket name is already in use".into())
             }

@@ -301,6 +301,45 @@ pub(crate) async fn create_session_rclone_dir() -> Result<std::path::PathBuf, Cl
     Ok(dir)
 }
 
+/// A temporary folder for an `rclone.conf` that is only needed during one operation.
+///
+/// Dropping it wipes and removes the file and the folder, so the login in it doesn't stay
+/// behind when the operation fails or is cancelled halfway.
+pub(crate) struct TemporaryRcloneConfig {
+    directory: std::path::PathBuf,
+}
+
+impl TemporaryRcloneConfig {
+    /// Creates the folder. The caller writes the config to [`Self::path`].
+    pub(crate) async fn create() -> Result<Self, CloudTransportError> {
+        Ok(Self {
+            directory: create_session_rclone_dir().await?,
+        })
+    }
+
+    /// Where the `rclone.conf` belongs.
+    pub(crate) fn path(&self) -> std::path::PathBuf {
+        self.directory.join("rclone.conf")
+    }
+
+    fn remove(&self) -> std::io::Result<()> {
+        let path = self.path();
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            std::fs::write(&path, vec![0u8; metadata.len() as usize])?;
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::remove_dir_all(&self.directory)
+    }
+}
+
+impl Drop for TemporaryRcloneConfig {
+    fn drop(&mut self) {
+        if let Err(error) = self.remove() {
+            tracing::warn!(error = %error, "failed to remove a temporary rclone config");
+        }
+    }
+}
+
 /// Overwrites and removes a session-lived `rclone.conf`.
 pub async fn destroy_session_rclone_conf(path: &Path) -> Result<(), CloudTransportError> {
     let path_buf = path.to_path_buf();
@@ -406,9 +445,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        BackupSyncMode, DestinationSession, DestinationType, build_session_rclone_conf,
-        delete_destination_session, destroy_session_rclone_conf, get_primary_destination,
-        insert_destination_session, list_destination_sessions, update_destination_login,
+        BackupSyncMode, DestinationSession, DestinationType, TemporaryRcloneConfig,
+        build_session_rclone_conf, delete_destination_session, destroy_session_rclone_conf,
+        get_primary_destination, insert_destination_session, list_destination_sessions,
+        update_destination_login,
     };
     use crate::storage::error::StorageError;
     use crate::storage::sqlcipher::SqlCipherMetadataStore;
@@ -455,6 +495,16 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].destination_id, "one");
         assert_eq!(sessions[0].backup_mode, Some(BackupSyncMode::Mirror));
+    }
+
+    #[tokio::test]
+    async fn test_temporary_rclone_config_is_removed_when_dropped() {
+        let config = TemporaryRcloneConfig::create().await.unwrap();
+        let path = config.path();
+        std::fs::write(&path, "[remote]\ntoken = secret\n").unwrap();
+        drop(config);
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
     }
 
     #[tokio::test]

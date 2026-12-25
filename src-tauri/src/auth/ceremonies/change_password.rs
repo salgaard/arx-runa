@@ -38,6 +38,7 @@ pub async fn change_password(
     if session_manager.state().await != crate::auth::LifecycleState::Active {
         return Err(AuthenticationError::SessionNotActive);
     }
+    check_storage_folder(cloud_transport, vault_header).await?;
 
     let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
     let current_params = argon2_parameters_from_json(&vault_header.argon2_params);
@@ -847,6 +848,58 @@ mod tests {
         .unwrap();
         assert_eq!(row_blob, bad_wrapped);
         assert_eq!(vault.header.argon2_salt, header_before.argon2_salt);
+    }
+
+    /// Stopping after the database has its new key would lock the user out, so both problems
+    /// must be found before that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_change_password_changes_nothing_if_the_folder_is_taken_or_unreachable() {
+        let _lock = ceremony_lock().await;
+        for folder_is_taken in [true, false] {
+            let mut vault = create_tier_one_vault().await;
+            let old_salt = vault.header.argon2_salt.clone();
+            let old_keys = derive_vault_keys_tier_one(&vault);
+            let expected_vault_id = if folder_is_taken {
+                put_another_vault_in(&vault.cloud, &vault.header).await
+            } else {
+                vault
+                    .cloud
+                    .inject_failure(
+                        super::super::VAULT_HEADER_BLOB_NAME,
+                        crate::storage::cloud::mock::CloudTransportErrorKind::Timeout,
+                    )
+                    .await;
+                vault.header.vault_id.clone()
+            };
+
+            let request = ChangePasswordRequest {
+                current_password_bytes: TEST_PASSWORD,
+                new_password_bytes: TEST_NEW_PASSWORD,
+                current_key_source: None,
+                recovery_phrase: None,
+                argon2_params: test_parameters(),
+                argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
+                vault_db_path: vault.vault_db_path.clone(),
+            };
+            let result = change_password(
+                request,
+                &vault.session,
+                &vault.cloud,
+                &mut vault.header,
+                &vault.vault_id,
+            )
+            .await;
+
+            assert!(result.is_err(), "the password change must be refused");
+            assert_eq!(vault.header.argon2_salt, old_salt);
+            crate::storage::SqlCipherMetadataStore::open(
+                &vault.vault_db_path,
+                &old_keys.sqlcipher_key,
+            )
+            .await
+            .expect("the vault must still open with the old password");
+            assert_eq!(vault_id_in(&vault.cloud).await, Some(expected_vault_id));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -17,9 +17,11 @@ use crate::storage::cloud::destination_session::{
 };
 use crate::storage::cloud::manifest_backup::{download_manifest_backup, upload_manifest_backup};
 use crate::storage::cloud::remote_path::validate_remote_name;
-use crate::storage::cloud::sync::drain_pending_deletions;
+use crate::storage::cloud::sync::{drain_pending_deletions, refuse_another_vaults_folder};
 use crate::storage::cloud::vault_header::VaultHeader;
-use crate::storage::cloud::vault_header_io::upload_vault_header;
+use crate::storage::cloud::vault_header_io::{
+    VaultHeaderSyncError, read_cloud_vault_id, upload_vault_header,
+};
 use crate::storage::cloud::{
     CloudEndpoint, CloudTransport, CloudTransportError, DestinationSessionPublic,
     PENDING_POST_RECOVERY_PUSH_META_KEY, PushReport, RcloneTransport, SyncConfig, pull_vault,
@@ -952,6 +954,96 @@ pub async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, I
     Ok(crate::ui::events::current_sync_status(&state).await)
 }
 
+/// Copies the whole vault from the current primary to the folder that it moves to. That
+/// folder can then recover the vault on its own.
+///
+/// Returns the blobs that were downloaded to local staging for this.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn copy_vault_to_new_primary(
+    primary_transport: &dyn CloudTransport,
+    new_transport: &dyn CloudTransport,
+    all_blob_names: &[String],
+    db_path: &std::path::Path,
+    sqlcipher_key: &SqlcipherKey,
+    manifest_key_bytes: &[u8; 32],
+    vault_id: &VaultId,
+    vault_header: &VaultHeader,
+    staging_dir: &std::path::Path,
+    progress: &Channel<MigrationProgress>,
+) -> Result<Vec<String>, IpcError> {
+    // First, so that a refused move has not downloaded or changed anything.
+    refuse_another_vaults_folder(new_transport, staging_dir, &vault_header.vault_id).await?;
+
+    let blobs_total = all_blob_names.len() as u32;
+
+    // Phase 1 — download blobs that are not yet in local staging.
+    let _ = progress.send(MigrationProgress {
+        percent: 0,
+        blobs_transferred: 0,
+        blobs_total,
+        current_phase: "Downloading blobs from primary".to_owned(),
+    });
+
+    let mut downloaded: Vec<String> = Vec::new();
+    for (index, blob_name) in all_blob_names.iter().enumerate() {
+        let local_path = staging_dir.join(format!("{blob_name}.blob"));
+        if !tokio::fs::try_exists(&local_path).await.unwrap_or(false) {
+            let remote_path = blob_remote_path(blob_name);
+            if let Err(e) = primary_transport
+                .download_blob(&remote_path, &local_path)
+                .await
+            {
+                for name in &downloaded {
+                    let _ = tokio::fs::remove_file(staging_dir.join(format!("{name}.blob"))).await;
+                }
+                return Err(IpcError::CloudError(format!("download {blob_name}: {e}")));
+            }
+            downloaded.push(blob_name.clone());
+        }
+        let _ = progress.send(MigrationProgress {
+            percent: (index as u32 * 50 / blobs_total.max(1)) as u8,
+            blobs_transferred: index as u32,
+            blobs_total,
+            current_phase: format!("Preparing {blob_name}"),
+        });
+    }
+
+    // Phase 2 — upload all blobs to the new destination.
+    for (blobs_transferred, blob_name) in (0u32..).zip(all_blob_names) {
+        let local_path = staging_dir.join(format!("{blob_name}.blob"));
+        let remote_path = blob_remote_path(blob_name);
+
+        let _ = progress.send(MigrationProgress {
+            percent: 50 + (blobs_transferred * 50 / blobs_total.max(1)) as u8,
+            blobs_transferred,
+            blobs_total,
+            current_phase: format!("Uploading {blob_name}"),
+        });
+
+        new_transport
+            .upload_blob(&local_path, &remote_path)
+            .await
+            .map_err(|e| IpcError::CloudError(format!("upload {blob_name}: {e}")))?;
+    }
+
+    // Upload manifest backup and vault header so the new destination is independently recoverable.
+    upload_manifest_backup(
+        db_path,
+        sqlcipher_key,
+        manifest_key_bytes,
+        vault_id,
+        new_transport,
+        staging_dir,
+    )
+    .await
+    .map_err(|e| IpcError::CloudError(format!("manifest backup: {e}")))?;
+    upload_vault_header(vault_header, new_transport, staging_dir)
+        .await
+        .map_err(|e| IpcError::CloudError(format!("vault header: {e}")))?;
+
+    Ok(downloaded)
+}
+
 /// Re-download every vault blob from the current primary destination into
 /// local staging (if not already present), upload all of them to the new
 /// destination, then atomically promote the new destination to primary and
@@ -1019,101 +1111,36 @@ pub async fn migrate_vault(
     let all_blob_names: Vec<String> = chunks.iter().map(|c| c.blob_name.clone()).collect();
     let blobs_total = all_blob_names.len() as u32;
 
-    // Record which blobs are already in staging before we download anything.
-    let mut pre_existing_staged: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    for blob_name in &all_blob_names {
-        let local_path = staging_dir.join(format!("{blob_name}.blob"));
-        if tokio::fs::try_exists(&local_path).await.unwrap_or(false) {
-            pre_existing_staged.insert(blob_name.clone());
-        }
-    }
-
-    let primary_transport = state.cloud_transport.read().await.clone();
-
-    let app_handle = state
-        .app_handle
-        .get()
-        .ok_or_else(|| IpcError::InternalError("App handle not initialised".into()))?;
-    let binary_path = rclone_binary_path(Some(app_handle));
-
-    // Phase 1 — download blobs that are not yet in local staging.
-    let _ = progress.send(MigrationProgress {
-        percent: 0,
-        blobs_transferred: 0,
-        blobs_total,
-        current_phase: "Downloading blobs from primary".to_owned(),
-    });
-
-    let mut downloaded_for_migration: Vec<String> = Vec::new();
-    for (index, blob_name) in all_blob_names.iter().enumerate() {
-        if !pre_existing_staged.contains(blob_name) {
-            let local_path = staging_dir.join(format!("{blob_name}.blob"));
-            let remote_path = blob_remote_path(blob_name);
-            if let Err(e) = primary_transport
-                .download_blob(&remote_path, &local_path)
-                .await
-            {
-                for name in &downloaded_for_migration {
-                    let _ = tokio::fs::remove_file(staging_dir.join(format!("{name}.blob"))).await;
-                }
-                return Err(IpcError::CloudError(format!("download {blob_name}: {e}")));
-            }
-            downloaded_for_migration.push(blob_name.clone());
-        }
-        let _ = progress.send(MigrationProgress {
-            percent: (index as u32 * 50 / blobs_total.max(1)) as u8,
-            blobs_transferred: index as u32,
-            blobs_total,
-            current_phase: format!("Preparing {blob_name}"),
-        });
-    }
-
-    // Phase 2 — upload all blobs to the new destination.
-    let new_transport: Arc<dyn CloudTransport> =
-        Arc::new(build_destination_transport(binary_path, &config_path, &dest).await?);
-
-    let mut blobs_transferred: u32 = 0;
-    for blob_name in &all_blob_names {
-        let local_path = staging_dir.join(format!("{blob_name}.blob"));
-        let remote_path = blob_remote_path(blob_name);
-
-        let _ = progress.send(MigrationProgress {
-            percent: 50 + (blobs_transferred * 50 / blobs_total.max(1)) as u8,
-            blobs_transferred,
-            blobs_total,
-            current_phase: format!("Uploading {blob_name}"),
-        });
-
-        if let Err(e) = new_transport.upload_blob(&local_path, &remote_path).await {
-            let _ = destroy_session_rclone_conf(&config_path).await;
-            return Err(IpcError::CloudError(format!("upload {blob_name}: {e}")));
-        }
-        blobs_transferred += 1;
-    }
-
-    // Upload manifest backup and vault header so the new destination is independently recoverable.
-    upload_manifest_backup(
-        &db_path,
-        &sqlcipher_key,
-        &manifest_key_bytes,
-        &crypto_vault_id,
-        &*new_transport,
-        &staging_dir,
-    )
-    .await
-    .map_err(|e| IpcError::CloudError(format!("manifest backup: {e}")))?;
-
     let header_json = tokio::fs::read_to_string(&header_path)
         .await
         .map_err(|e| IpcError::CloudError(format!("vault header: {e}")))?;
     let vault_header: VaultHeader = serde_json::from_str(&header_json)
         .map_err(|_| IpcError::InternalError("An error occurred".into()))?;
-    upload_vault_header(&vault_header, &*new_transport, &staging_dir)
-        .await
-        .map_err(|e| IpcError::CloudError(format!("vault header: {e}")))?;
 
+    let primary_transport = state.cloud_transport.read().await.clone();
+    let app_handle = state
+        .app_handle
+        .get()
+        .ok_or_else(|| IpcError::InternalError("App handle not initialised".into()))?;
+    let binary_path = rclone_binary_path(Some(app_handle));
+    let new_transport = build_destination_transport(binary_path, &config_path, &dest).await?;
+
+    let copied = copy_vault_to_new_primary(
+        &*primary_transport,
+        &new_transport,
+        &all_blob_names,
+        &db_path,
+        &sqlcipher_key,
+        &manifest_key_bytes,
+        &crypto_vault_id,
+        &vault_header,
+        &staging_dir,
+        &progress,
+    )
+    .await;
+    // The file holds the login for the new destination, so remove it before handling an error.
     let _ = destroy_session_rclone_conf(&config_path).await;
+    let downloaded_for_migration = copied?;
 
     // Atomically promote new destination in DB — commit point.
     set_primary_destination(db, &new_destination_id)
@@ -1154,7 +1181,7 @@ pub async fn migrate_vault(
 
     let _ = progress.send(MigrationProgress {
         percent: 100,
-        blobs_transferred,
+        blobs_transferred: blobs_total,
         blobs_total,
         current_phase: "Migration complete".to_owned(),
     });
@@ -1208,6 +1235,22 @@ pub(crate) async fn sync_to_destination(
         files_processed: 0,
         files_total: blobs_total,
     });
+
+    // Everything below writes to the folder, and a mirror also deletes what isn't in this
+    // vault. So stop if the folder holds another vault.
+    let folder_owner = read_cloud_vault_id(dest_transport, staging_dir).await;
+    if let Ok(Some(found)) = &folder_owner
+        && *found != vault_id.to_uuid().to_string()
+    {
+        return Err(crate::storage::SyncError::FolderHasAnotherVault.into());
+    }
+    if let Err(error) = &folder_owner {
+        tracing::warn!(destination_id, error = %error, "could not check whose vault the backup folder holds");
+    }
+    // A folder that can't be checked only gets new blobs: nothing in it is replaced or deleted.
+    // A damaged header is replaced, because that repairs the backup.
+    let may_replace = !matches!(folder_owner, Err(VaultHeaderSyncError::Transport(_)));
+    let may_delete = mirror_mode && folder_owner.is_ok();
 
     let mut uploaded: u32 = 0;
     let mut failed: u32 = 0;
@@ -1295,27 +1338,30 @@ pub(crate) async fn sync_to_destination(
 
     // Upload encrypted manifest backup so the destination is independently recoverable.
     let manifest_key_bytes = manifest_key.with_exposed(|b| *b);
-    if let Err(e) = upload_manifest_backup(
-        db_path,
-        sqlcipher_key,
-        &manifest_key_bytes,
-        vault_id,
-        dest_transport,
-        staging_dir,
-    )
-    .await
+    if may_replace
+        && let Err(e) = upload_manifest_backup(
+            db_path,
+            sqlcipher_key,
+            &manifest_key_bytes,
+            vault_id,
+            dest_transport,
+            staging_dir,
+        )
+        .await
     {
         tracing::warn!(destination_id, error = %e, "backup manifest upload failed");
     }
 
     // Upload vault header (sensitive fields stripped) for recovery bootstrapping.
-    if let Err(e) = upload_vault_header(vault_header, dest_transport, staging_dir).await {
+    if may_replace
+        && let Err(e) = upload_vault_header(vault_header, dest_transport, staging_dir).await
+    {
         tracing::warn!(destination_id, error = %e, "backup vault header upload failed");
     }
 
     // Mirror mode: delete blobs on the remote that no longer exist in the vault.
     let mut deleted: u32 = 0;
-    if mirror_mode {
+    if may_delete {
         const LIST_BLOBS_MAX_ATTEMPTS: u32 = 3;
         const LIST_BLOBS_RETRY_DELAY: Duration = Duration::from_secs(5);
 
@@ -1537,6 +1583,8 @@ pub async fn sync_backup(
     let mut total_uploaded: u32 = 0;
     let mut total_deleted: u32 = 0;
     let mut total_failed: u32 = 0;
+    // One backup that fails must not stop the others, so the error is returned at the end.
+    let mut first_error: Option<IpcError> = None;
 
     for dest in &backup_dests {
         let config_path = staging_dir.join(format!(".rclone-backup-{}.conf", dest.destination_id));
@@ -1549,7 +1597,7 @@ pub async fn sync_backup(
             .map_err(IpcError::from)?;
 
         let mirror_mode = dest.backup_mode == Some(BackupSyncMode::Mirror);
-        let counts = sync_to_destination(
+        let result = sync_to_destination(
             &dest.destination_id,
             &pending_blobs,
             &all_blob_names,
@@ -1566,19 +1614,29 @@ pub async fn sync_backup(
             mirror_mode,
             &progress,
         )
-        .await?;
-
-        total_uploaded += counts.uploaded;
-        total_failed += counts.failed;
-        total_deleted += counts.deleted;
-
+        .await;
         let _ = destroy_session_rclone_conf(&config_path).await;
+
+        match result {
+            Ok(counts) => {
+                total_uploaded += counts.uploaded;
+                total_failed += counts.failed;
+                total_deleted += counts.deleted;
+            }
+            Err(error) => {
+                tracing::warn!(destination_id = %dest.destination_id, error = %error, "backup failed");
+                first_error.get_or_insert(error);
+            }
+        }
     }
 
     // Clean up the per-invocation temp directory (contains blobs downloaded from primary
     // that were not found in local staging). Errors here are non-fatal.
     let _ = tokio::fs::remove_dir_all(&mirror_temp_dir).await;
 
+    if let Some(error) = first_error {
+        return Err(error);
+    }
     Ok(SyncResult {
         files_uploaded: total_uploaded,
         files_downloaded: 0,

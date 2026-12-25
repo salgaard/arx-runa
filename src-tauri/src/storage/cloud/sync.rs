@@ -21,7 +21,9 @@ use super::manifest_backup::{
 };
 use super::remote_path::validate_remote_path;
 use super::vault_header::VaultHeader;
-use super::vault_header_io::{VAULT_HEADER_BLOB_NAME, VaultHeaderSyncError, upload_vault_header};
+use super::vault_header_io::{
+    VAULT_HEADER_BLOB_NAME, VaultHeaderSyncError, read_cloud_vault_id, upload_vault_header,
+};
 use super::{CloudTransport, CloudTransportError, SyncConfig};
 #[cfg(test)]
 use crate::crypto::compute_checksum;
@@ -112,6 +114,9 @@ pub enum SyncError {
     /// Cloud/local `snapshot_counter` mismatch.
     #[error("snapshot_counter conflict with cloud")]
     Conflict(SyncConflict),
+    /// The cloud folder holds a different vault, which a push would overwrite.
+    #[error("the cloud folder holds a different vault")]
+    FolderHasAnotherVault,
     /// Cloud manifest backup exists but cannot be decrypted or integrity-checked.
     #[error("cloud manifest backup could not be decrypted or verified: {reason}")]
     CloudManifestUnreadable { reason: ManifestBackupSyncError },
@@ -535,6 +540,10 @@ pub async fn push_vault(
         }
         Err(other) => return Err(other),
     };
+    // Without a manifest this vault can read, the folder may belong to another vault.
+    if cloud_snapshot_state.is_none() {
+        refuse_another_vaults_folder(cloud_transport, staging_dir, &vault_header.vault_id).await?;
+    }
     if let Some(cloud_state) = cloud_snapshot_state
         && cloud_state.snapshot_counter > local_counter
     {
@@ -708,6 +717,26 @@ pub async fn pull_vault(
         blobs_skipped_present,
         duration_seconds: started.elapsed().as_secs_f64(),
     })
+}
+
+/// Fails if the cloud folder holds another vault, or if that can't be checked.
+///
+/// Call it before writing to a folder that may be new to this vault. A damaged header is
+/// accepted, because writing a new one repairs it.
+pub(crate) async fn refuse_another_vaults_folder(
+    cloud_transport: &dyn CloudTransport,
+    staging_dir: &Path,
+    vault_id: &str,
+) -> Result<(), SyncError> {
+    match read_cloud_vault_id(cloud_transport, staging_dir).await {
+        Ok(Some(found)) if found != vault_id => Err(SyncError::FolderHasAnotherVault),
+        Ok(_) => Ok(()),
+        Err(VaultHeaderSyncError::Transport(source)) => Err(SyncError::Transport { source }),
+        Err(error) => {
+            tracing::warn!(error = %error, "the vault header in the cloud is damaged; replacing it");
+            Ok(())
+        }
+    }
 }
 
 /// Deletes cloud-side vault blobs plus manifest backup and vault header.
@@ -1328,6 +1357,47 @@ mod tests {
         .await;
 
         assert!(matches!(result, Err(SyncError::Conflict(_))));
+    }
+
+    #[tokio::test]
+    async fn test_push_vault_leaves_another_vaults_folder_alone() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("local.db");
+        let key_bytes = [11u8; 32];
+        let store = setup_store(&db_path, &key_bytes).await.unwrap();
+        let cloud = MockCloudTransport::new();
+        let mut other_header = sample_header();
+        other_header.vault_id = Uuid::new_v4().to_string();
+        upload_vault_header(&other_header, &cloud, temp.path())
+            .await
+            .unwrap();
+
+        let result = push_vault(
+            &db_path,
+            &SqlcipherKey::from_bytes(key_bytes),
+            &ManifestKey::from_bytes([12u8; 32]),
+            &store,
+            &cloud,
+            &sample_header(),
+            temp.path(),
+            &SyncConfig::default(),
+            None,
+        )
+        .await;
+
+        assert!(result.is_err(), "the sync must be refused");
+        assert_eq!(
+            crate::storage::cloud::read_cloud_vault_id(&cloud, temp.path())
+                .await
+                .unwrap(),
+            Some(other_header.vault_id),
+            "the other vault's header must still be there"
+        );
+        assert_eq!(
+            cloud.list_blobs("").await.unwrap().len(),
+            1,
+            "nothing may be added to the other vault's folder"
+        );
     }
 
     #[tokio::test]
