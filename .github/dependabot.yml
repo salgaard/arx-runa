@@ -9,6 +9,11 @@ updates:
       interval: "weekly"
     commit-message:
       prefix: "ci"
+    ignore:
+      # Version 1 writes other links in latest.json and renames the macOS update file.
+      # Automatic updates break unless release.yml is changed at the same time.
+      - dependency-name: "tauri-apps/tauri-action"
+        update-types: ["version-update:semver-major"]
     groups:
       github-actions:
         patterns:
