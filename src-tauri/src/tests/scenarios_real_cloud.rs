@@ -43,7 +43,7 @@ fn b2_test_config() -> Option<B2TestConfig> {
 }
 
 /// Returns the bundled rclone sidecar binary path for the current target.
-fn bundled_rclone() -> PathBuf {
+pub(crate) fn bundled_rclone() -> PathBuf {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin");
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     return base.join("rclone-x86_64-pc-windows-msvc.exe");
@@ -114,31 +114,42 @@ async fn cleanup_transport(transport: &RcloneTransport) {
 // ---------------------------------------------------------------------------
 
 struct GdriveTestConfig {
+    client_id: String,
+    client_secret: String,
     refresh_token: String,
 }
 
 fn gdrive_test_config() -> Option<GdriveTestConfig> {
     Some(GdriveTestConfig {
+        client_id: strip_whitespace(std::env::var("ARX_TEST_GDRIVE_CLIENT_ID").ok()?),
+        client_secret: strip_whitespace(std::env::var("ARX_TEST_GDRIVE_CLIENT_SECRET").ok()?),
         refresh_token: strip_whitespace(std::env::var("ARX_TEST_GDRIVE_REFRESH_TOKEN").ok()?),
     })
 }
 
-fn gdrive_rclone_config_content(refresh_token: &str) -> String {
+fn gdrive_rclone_config_content(credentials: &GdriveTestConfig) -> String {
+    let GdriveTestConfig {
+        client_id,
+        client_secret,
+        refresh_token,
+    } = credentials;
     // Non-empty placeholder access_token with past expiry: rclone sees "expired token with
     // refresh_token" and uses the refresh path.  An empty access_token causes rclone to treat
     // the token as absent entirely, skipping the refresh and returning "no refresh token".
     let token_json = format!(
         r#"{{"access_token":"x","token_type":"Bearer","refresh_token":"{refresh_token}","expiry":"2000-01-01T00:00:00Z"}}"#
     );
-    format!("[arxdrivetest]\ntype = drive\nscope = drive\ntoken = {token_json}\n")
+    format!(
+        "[arxdrivetest]\ntype = drive\nscope = drive\nclient_id = {client_id}\nclient_secret = {client_secret}\ntoken = {token_json}\n"
+    )
 }
 
 fn build_gdrive_transport(
     config_path: &Path,
     path_prefix: &str,
-    refresh_token: &str,
+    credentials: &GdriveTestConfig,
 ) -> RcloneTransport {
-    std::fs::write(config_path, gdrive_rclone_config_content(refresh_token))
+    std::fs::write(config_path, gdrive_rclone_config_content(credentials))
         .expect("rclone Drive config must be writable");
 
     // Google Drive has no bucket concept: empty bucket, path_prefix is the Drive folder.
@@ -453,7 +464,7 @@ async fn test_gdrive_push_vault_manifest_blob_present_after_sync() {
     let path_prefix = format!("arx-runa-test/ci-{}", Uuid::new_v4().simple());
     let config_temp = temp_dir();
     let config_path = config_temp.path().join("rclone.conf");
-    let transport = build_gdrive_transport(&config_path, &path_prefix, &creds.refresh_token);
+    let transport = build_gdrive_transport(&config_path, &path_prefix, &creds);
 
     push_vault(
         &vault.vault_db_path,
@@ -512,7 +523,7 @@ async fn test_gdrive_backup_round_trip_bytes_survive_upload_and_download() {
     let path_prefix = format!("arx-runa-test/ci-{}", Uuid::new_v4().simple());
     let config_temp = temp_dir();
     let config_path = config_temp.path().join("rclone.conf");
-    let transport = build_gdrive_transport(&config_path, &path_prefix, &creds.refresh_token);
+    let transport = build_gdrive_transport(&config_path, &path_prefix, &creds);
 
     let source_bytes: &[u8] = b"gdrive real cloud round trip test payload";
     let source_temp = temp_dir();

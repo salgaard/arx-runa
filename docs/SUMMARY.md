@@ -42,6 +42,7 @@
 
 # Reference
 
+- [Connect Google Drive](guides/google-drive.md)
 - [Glossary](guides/glossary.md)
 - [Security Model](guides/security-model.md)
 - [Known Issues](known-issues.md)
