@@ -45,6 +45,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 | 26-37 | Ideas for later | Idea | |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
 | 39 | A vault can be created without choosing a folder | Tested | Small |
+| 40 | Google Drive depends on a login that is being shut down | Read | Large |
 
 Suggested order: 1 and 2 together, because they share a fix, then 3 and 4.
 
@@ -262,6 +263,18 @@ None of these change how the app works.
 **Suggested fix:** require a folder, or the matching fields for the other storage types, both in the form and in `create_vault`. The two messages should also say what is wrong.
 
 **How to test:** a unit test for the form, and one that `create_vault` refuses an empty folder. The e2e tests create their vault without a folder today, so they need one too.
+
+### 40. Google Drive depends on a login that is being shut down
+
+**What happens:** Arx Runa signs in to Google Drive with rclone's shared client ID, the ID that tells Google which app is asking. rclone says that this ID "is being retired and will stop working during 2026". When Google turns it off, no one can connect Google Drive, and vaults that already use it will most likely stop syncing, because their login belongs to the same ID. It still worked on 25 December 2026, and no exact date has been announced.
+
+**Why:** `begin_oauth_setup` (`src-tauri/src/storage/cloud/wizard.rs`) gives rclone no client ID, and `decide_answer` says yes to keep using the shared one. A newer rclone doesn't help, because the ID itself is turned off.
+
+**Suggested fix:** register Arx Runa's own client ID with Google and give it to rclone, or let users enter their own. The app asks for access to the whole Drive (`scope=drive`), which Google only approves after a security assessment every year. The narrower `drive.file` scope doesn't need that, but it only shows files made with the same client ID, so existing vaults would have to be moved. Users have to sign in again in both cases.
+
+**How to test:** connect Google Drive with the new ID, sync from two devices, share a file, and open a vault that was made with the old ID.
+
+**More:** [rclone's announcement](https://forum.rclone.org/t/google-drive-and-google-photos-users-action-required/54005/) and [Google's scope list](https://developers.google.com/workspace/drive/api/guides/api-specific-auth).
 
 ---
 

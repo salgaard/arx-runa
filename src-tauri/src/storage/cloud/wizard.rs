@@ -457,6 +457,9 @@ pub(crate) struct RcloneConfigExample {
 /// rclone's name for the OneDrive drive-selection question.
 const ONEDRIVE_DRIVE_CHOOSER: &str = "config_driveid";
 
+/// rclone's name for the question whether to keep using its shared Google client ID.
+const SHARED_GOOGLE_CLIENT_ID_QUESTION: &str = "config_shared_client_id";
+
 /// A drive offered by rclone's OneDrive chooser, surfaced to the UI so the user
 /// can choose which drive to use.
 #[derive(Debug, Clone)]
@@ -516,7 +519,14 @@ fn drives_needing_selection(option: &RcloneConfigOption) -> Option<Vec<DriveChoi
 /// here; the config loop pauses for an explicit user choice (see
 /// [`drives_needing_selection`]). A single-drive chooser still resolves here via
 /// its sole example.
+///
+/// The exception is rclone's question about its shared Google client ID (rclone
+/// 1.75 and newer). Its default is "no", which makes rclone ask for a client ID of
+/// our own. Arx Runa has none, so the answer is always "yes".
 pub(crate) fn decide_answer(option: &RcloneConfigOption) -> Result<String, CloudTransportError> {
+    if option.name == SHARED_GOOGLE_CLIENT_ID_QUESTION {
+        return Ok("true".to_owned());
+    }
     if !option.default_str.is_empty() {
         return Ok(option.default_str.clone());
     }
@@ -635,8 +645,8 @@ fn extract_rclone_auth_url(line: &str) -> Option<String> {
 /// redacted diagnostics). The caller must insert the returned handle into
 /// `AppState.oauth_setups`.
 ///
-/// Because every config question is answered programmatically with rclone's own
-/// default (`decide_answer`), no terminal input is ever required — this is what
+/// Because every config question is answered programmatically
+/// (`decide_answer`), no terminal input is ever required — this is what
 /// fixes setup stalling on accounts whose drive layout shows an interactive
 /// chooser.
 pub async fn begin_oauth_setup(
@@ -843,8 +853,7 @@ pub async fn complete_oauth_setup(
 /// Drives non-interactive config states from `question` until the remote is
 /// fully written, pausing if a multi-drive OneDrive chooser is encountered.
 ///
-/// Each automatic question is answered with rclone's own default via
-/// `decide_answer`. If rclone offers more than one drive, the loop stops and
+/// Each automatic question is answered via `decide_answer`. If rclone offers more than one drive, the loop stops and
 /// returns [`OAuthConfigOutcome::NeedsDriveSelection`] so the caller can ask the
 /// user; once `State` is empty the remote is dumped via `complete_oauth_setup`.
 /// The bounded guard prevents a pathological provider from looping forever.
@@ -974,6 +983,18 @@ mod tests {
         // First OneDrive/Google Drive question: use the local web browser.
         let question = parse_config_question(
             r#"{"State":"*oauth-islocal,choose_type,,","Option":{"Name":"config_is_local","DefaultStr":"true","Default":true,"Type":"bool"},"Error":""}"#,
+        )
+        .unwrap();
+        let answer = decide_answer(question.option.as_ref().unwrap()).unwrap();
+        assert_eq!(answer, "true");
+    }
+
+    #[test]
+    fn test_decide_answer_accepts_shared_google_client_id() {
+        // rclone 1.75 and newer ask this before the browser step. The default "false"
+        // leads to a `client_id` question that has no default answer.
+        let question = parse_config_question(
+            r#"{"State":"client_id_warning","Option":{"Name":"config_shared_client_id","Default":false,"Examples":[{"Value":"true","Help":"Yes"},{"Value":"false","Help":"No"}],"DefaultStr":"false","Type":"bool"},"Error":""}"#,
         )
         .unwrap();
         let answer = decide_answer(question.option.as_ref().unwrap()).unwrap();
