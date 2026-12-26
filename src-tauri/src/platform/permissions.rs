@@ -5,7 +5,7 @@
 ///   for the file owner (`OW`), SYSTEM (`SY`), and Built-in Administrators (`BA`).
 ///   SYSTEM and BA are included because excluding them breaks Windows Defender,
 ///   VSS, and system recovery. This is an accepted platform limitation; see
-///   `docs/architecture/design-invariants.md` § "Out-of-Scope Architectural Limitations".
+///   `docs/architecture/design-invariants.md` § "Limits that are chosen".
 ///
 /// The file must already exist.
 pub(crate) fn set_file_private_permissions(path: &std::path::Path) -> std::io::Result<()> {

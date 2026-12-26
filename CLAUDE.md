@@ -22,7 +22,6 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 - Always correct: `docs/how-it-works`, `docs/use-cases`, `docs/guides`, `docs/download.md`, `docs/known-issues.md`, `docs/architecture/design-invariants.md` and `.claude/rules`. If a change makes one of them wrong, fix it in the same change.
 - History, not updated: everything else in `docs/`. It explains why things are as they are. If it disagrees with the code, the code is right. A big new decision gets a new, short record in `docs/architecture-decisions`.
 - `docs/known-issues.md` lists every known bug and improvement. Check it before looking into a bug. Don't start anything under "Ideas for later" unless asked.
-- "The report" / "rapporten" is `docs/report/arx-runa-bachelorrapport.md`. It is handed in: read it, but don't change it.
 
 ## Commands
 Run from the repo root. Without `--workspace`, cargo skips the whole backend (`src-tauri`).
