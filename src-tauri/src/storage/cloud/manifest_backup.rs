@@ -265,9 +265,8 @@ pub async fn download_manifest_backup(
     .map_err(|error| ManifestBackupSyncError::DbPersistIo(error.to_string()))??;
 
     let destination_for_integrity = destination_db_path.clone();
-    let key_bytes = sqlcipher_key.with_exposed(|bytes| *bytes);
+    let verify_key = sqlcipher_key.with_exposed(SqlcipherKey::from_slice);
     let integrity_join = tokio::task::spawn_blocking(move || {
-        let verify_key = SqlcipherKey::from_slice(&key_bytes);
         verify_manifest_database_integrity(&destination_for_integrity, &verify_key)
     })
     .await;

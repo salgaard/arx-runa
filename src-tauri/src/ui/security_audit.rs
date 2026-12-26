@@ -324,6 +324,58 @@ mod security_audit {
         );
     }
 
+    /// Verifies that a copy of a key is always in `Zeroizing`, which wipes it from memory.
+    ///
+    /// Finds the three ways the code copies a key out of its protected wrapper. Tests may
+    /// make plain copies.
+    #[test]
+    fn test_key_copies_in_production_code_are_zeroized() {
+        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let plain_copy = regex::Regex::new(concat!(
+            r"with_exposed\(\|(\w+)\| \*\w+\)",
+            r"|\*[\w.]+\.expose\(\)",
+            r"|with_\w+_key\(\|\w+\| \{\s*let mut \w+ = \[0u8; 32\]",
+        ))
+        .expect("pattern must be valid");
+
+        let mut checked_copies = 0;
+        let mut violations = Vec::new();
+        for (path, content) in collect_rs_source(&source_dir) {
+            let is_test_file = path.components().any(|part| part.as_os_str() == "tests")
+                || path.ends_with("test_support.rs")
+                || path.ends_with("security_audit.rs");
+            if is_test_file {
+                continue;
+            }
+            let content = content.replace("\r\n", "\n");
+            let production = content
+                .split("#[cfg(test)]\nmod ")
+                .next()
+                .unwrap_or_default();
+
+            for copy in plain_copy.find_iter(production) {
+                checked_copies += 1;
+                let statement_start = production[..copy.start()]
+                    .rfind([';', '{', '}'])
+                    .map_or(0, |position| position + 1);
+                if !production[statement_start..copy.start()].contains("Zeroizing::new(") {
+                    let line = production[..copy.start()].matches('\n').count() + 1;
+                    violations.push(format!("{}:{line}", path.display()));
+                }
+            }
+        }
+
+        assert!(
+            checked_copies > 0,
+            "the pattern no longer finds any key copies"
+        );
+        assert!(
+            violations.is_empty(),
+            "these key copies stay in memory, so put them in Zeroizing:\n  {}",
+            violations.join("\n  "),
+        );
+    }
+
     /// Verifies that the window may only call the app's own commands and open file dialogs.
     ///
     /// Any other permission would also be open to code that someone manages to run in the
