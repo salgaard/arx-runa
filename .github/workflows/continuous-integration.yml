@@ -1,8 +1,7 @@
 name: CI
 
-# Pull requests are tested on Linux only, so they finish quickly. After a merge, master is
-# tested on Linux, Windows and macOS. Check that this run has passed before a release.
-# The run on master also fills the build cache that pull requests start from.
+# Pull requests and master are tested on Linux, Windows and macOS. Check that the run on master
+# has passed before a release. It also fills the build cache that pull requests start from.
 on:
   pull_request:
     branches: [master]
@@ -16,7 +15,7 @@ on:
       - "docs/**"
       - "**/*.md"
       - ".claude/**"
-  # Run by hand from the Actions tab to test a branch on all three systems.
+  # Run by hand from the Actions tab to test a branch without a pull request.
   workflow_dispatch:
 
 env:
@@ -35,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "windows-latest", "macos-latest"]') }}
+        platform: ["ubuntu-24.04", "windows-latest", "macos-latest"]
 
     steps:
       - name: Checkout repository

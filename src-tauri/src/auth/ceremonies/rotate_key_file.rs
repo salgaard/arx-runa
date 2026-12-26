@@ -8,25 +8,24 @@ use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::derive_master_key_into;
 use crate::auth::session::{SessionKeys, SessionManager};
 use crate::auth::staging;
-use crate::crypto::{SqlcipherKey, VaultId, wrap_master_key_for_recovery};
+use crate::crypto::{VaultId, wrap_master_key_for_recovery};
 use crate::storage::cloud::vault_header::VaultHeader;
-use crate::storage::cloud::{upload_manifest_backup, upload_vault_header};
-
-#[cfg(test)]
-use super::STAGING_FILE_NAME;
 
 /// Rotates the Tier 2 USB key file, re-wrapping all stored keys under a new
 /// master key derived from the current password + new key file.
 ///
 /// Only permitted for Tier 2 vaults; Tier 1 returns
 /// [`AuthenticationError::VaultHeaderInvalid`].
+///
+/// The new header is also saved next to the database. A failed upload is not an error: the key
+/// file is changed on this computer, and the next sync updates the cloud.
 pub async fn rotate_key_file(
     request: RotateKeyFileRequest<'_>,
     session_manager: &SessionManager,
     cloud_transport: &dyn TransportProvider,
     vault_header: &mut VaultHeader,
     vault_id: &VaultId,
-) -> Result<(), AuthenticationError> {
+) -> Result<bool, AuthenticationError> {
     let _operation_guard = session_manager.begin_operation();
 
     if vault_header.tier != 2 {
@@ -64,10 +63,6 @@ pub async fn rotate_key_file(
         &mut current_master_key,
     )?;
     let current_session_keys = SessionKeys::from_master_key_bytes(&current_master_key)?;
-    let current_kek =
-        key_encryption_key_from_array(current_session_keys.key_encryption_key.expose());
-    let current_sqlcipher = SqlcipherKey::from_slice(current_session_keys.sqlcipher_key.expose());
-    drop(current_session_keys);
     drop(current_master_key);
 
     let parent = request
@@ -104,34 +99,19 @@ pub async fn rotate_key_file(
         &mut new_master_key,
     )?;
     let new_session_keys = SessionKeys::from_master_key_bytes(&new_master_key)?;
-    let new_kek = key_encryption_key_from_array(new_session_keys.key_encryption_key.expose());
-    let new_sqlcipher = SqlcipherKey::from_slice(new_session_keys.sqlcipher_key.expose());
 
-    let vault_id_bytes = *vault_id.as_bytes();
-    let vault_db_path = request.vault_db_path.clone();
-    let rewrap_result: Result<(), AuthenticationError> =
-        tokio::task::spawn_blocking(move || -> Result<(), AuthenticationError> {
-            let conn = open_sqlcipher(&vault_db_path, &current_sqlcipher)?;
-            rekey_vault_db(conn, &current_kek, &new_kek, new_sqlcipher, vault_id_bytes)
-        })
-        .await
-        .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
-    if let Err(error) = rewrap_result {
-        remove_file_if_exists(&request.target_new_key_file_path).await;
-        return Err(error);
-    }
-
-    vault_header.argon2_salt = encode_base64(new_salt.as_slice());
-    vault_header.argon2_params = argon2_parameters_to_json(&resolved_argon2_params);
-    vault_header.key_file_blake3 = Some(new_key_file_blake3);
+    let mut new_header = vault_header.clone();
+    new_header.argon2_salt = encode_base64(new_salt.as_slice());
+    new_header.argon2_params = argon2_parameters_to_json(&resolved_argon2_params);
+    new_header.key_file_blake3 = Some(new_key_file_blake3);
     if will_remove_slots {
-        vault_header.recovery_slots.clear();
+        new_header.recovery_slots.clear();
     } else if let Some(recovery_key) = recovery_key_for_rewrap.as_ref() {
         let master_key = master_key_from_array(&new_master_key);
         let rewrapped = wrap_master_key_for_recovery(&master_key, recovery_key, vault_id)
             .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
         drop(master_key);
-        if let Some(slot) = vault_header
+        if let Some(slot) = new_header
             .recovery_slots
             .iter_mut()
             .find(|slot| slot.method == "bip39")
@@ -142,58 +122,40 @@ pub async fn rotate_key_file(
     drop(recovery_key_for_rewrap);
     drop(new_master_key);
 
-    // Compute upload artifacts before the session swap consumes `new_session_keys`.
-    // Skip cloud uploads entirely for local-only vaults (no configured transport):
-    // attempting them would fail and, after the rekey + session swap below, abort
-    // the ceremony — leaving the on-disk vault header out of step with the
-    // re-keyed database (a potential lockout). The caller persists the updated
-    // header locally; a configured vault still uploads as before.
-    let upload_artifacts = if cloud_transport.is_configured() {
-        Some((
-            Zeroizing::new(*new_session_keys.manifest_key.expose()),
-            SqlcipherKey::from_slice(new_session_keys.sqlcipher_key.expose()),
-        ))
-    } else {
-        None
-    };
+    if let Err(failure) = change_vault_keys(
+        &request.vault_db_path,
+        &current_session_keys,
+        &new_session_keys,
+        &new_header,
+        vault_id,
+    )
+    .await
+    {
+        if failure.nothing_changed {
+            remove_file_if_exists(&request.target_new_key_file_path).await;
+        }
+        return Err(failure.into());
+    }
+    drop(current_session_keys);
+    *vault_header = new_header;
+
     session_manager
         .swap_active_session(new_session_keys, vault_id.to_uuid().to_string())
         .await?;
-    if let Some((new_manifest_key_bytes, new_sqlcipher_for_upload)) = upload_artifacts {
-        let staging_dir = staging::staging_directory().await?;
-        if let Err(error) = upload_vault_header(vault_header, cloud_transport, &staging_dir).await {
-            return Err(map_vault_header_sync_error(error));
-        }
-        if let Err(error) = upload_manifest_backup(
-            &request.vault_db_path,
-            &new_sqlcipher_for_upload,
-            &new_manifest_key_bytes,
-            vault_id,
-            cloud_transport,
-            &staging_dir,
-        )
-        .await
-        {
-            tracing::warn!(
-                ?error,
-                "Failed to upload re-keyed manifest backup after key file rotation; next sync will repair"
-            );
-        }
-    }
+    let cloud_has_new_keys = upload_changed_keys(
+        vault_header,
+        &request.vault_db_path,
+        session_manager,
+        cloud_transport,
+        vault_id,
+    )
+    .await;
 
     drop(new_salt);
     drop(current_key_file);
     drop(new_key_file);
 
-    // Clean up pending vault artifact if it exists (M2)
-    if let Some(config_directory) = crate::platform::application_directories::config_directory() {
-        let pending_path = config_directory.join("pending-vault-header.json");
-        if tokio::fs::try_exists(&pending_path).await.unwrap_or(false) {
-            let _ = tokio::fs::remove_file(&pending_path).await;
-        }
-    }
-
-    Ok(())
+    Ok(cloud_has_new_keys)
 }
 
 #[cfg(test)]
@@ -209,9 +171,10 @@ mod tests {
     use crate::auth::kdf::derive_master_key_into;
     use crate::auth::key_source::MockKeySource;
     use crate::auth::session::SessionKeys;
-    use crate::auth::staging;
     use crate::auth::{SetupRecoveryRequest, setup_recovery};
-    use crate::crypto::{FileId, RecoveryKey, WrappedMasterKey, unwrap_master_key_from_recovery};
+    use crate::crypto::{
+        FileId, RecoveryKey, SqlcipherKey, WrappedMasterKey, unwrap_master_key_from_recovery,
+    };
     use crate::storage::cloud::CloudTransport;
     use crate::storage::cloud::CloudTransportError;
 
@@ -623,8 +586,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_rotate_key_file_upload_failure_keeps_new_local_keys_and_returns_vault_header_invalid()
-     {
+    async fn test_rotate_key_file_upload_failure_succeeds_and_notes_that_the_cloud_is_behind() {
         let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
         let failing_cloud = UploadFailCloudTransport;
@@ -636,13 +598,6 @@ mod tests {
             .expect("key file must be 32 bytes");
         let old_source = MockKeySource::new(old_key_bytes);
         let new_key_file_path = vault._temp.path().join("rotated-upload-fail.bin");
-
-        let pending_path = staging::staging_directory()
-            .await
-            .expect("staging dir must exist")
-            .join(STAGING_FILE_NAME);
-        let _ = staging::remove_if_exists(&pending_path).await;
-        let _ = tokio::fs::remove_dir_all(&pending_path).await;
 
         let request = RotateKeyFileRequest {
             password_bytes: TEST_PASSWORD,
@@ -661,10 +616,10 @@ mod tests {
             &vault.vault_id,
         )
         .await;
-        assert!(matches!(
-            result,
-            Err(AuthenticationError::VaultHeaderInvalid)
-        ));
+        assert!(
+            matches!(result, Ok(false)),
+            "a failed upload is not an error, but must be reported: {result:?}"
+        );
         assert_ne!(vault.header.argon2_salt, old_salt);
 
         let new_key_file: [u8; 32] = std::fs::read(&new_key_file_path)
@@ -691,12 +646,7 @@ mod tests {
             .await
             .expect("session must remain active with rotated keys");
         assert_eq!(session_sqlcipher, expected_sqlcipher);
-
-        let pending_exists = tokio::fs::try_exists(&pending_path)
-            .await
-            .expect("staging probe must succeed");
-        assert!(pending_exists);
-        let _ = staging::remove_if_exists(&pending_path).await;
+        assert_eq!(cloud_needs_new_keys(&vault.session).await, Some(true));
     }
 
     #[tokio::test(flavor = "multi_thread")]

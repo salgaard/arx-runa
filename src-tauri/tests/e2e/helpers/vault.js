@@ -1,7 +1,8 @@
 // Shared helpers for creating, unlocking, and locking a vault via the UI.
 //
 // Vault creation always uses Tier 1 (password only) to avoid the key-file
-// file-picker dialog, which cannot be automated via WebDriver.
+// file-picker dialog, which cannot be automated via WebDriver. In run-app.js,
+// `answerFileDialog` stands in for it.
 
 const fs = require("fs");
 const os = require("os");

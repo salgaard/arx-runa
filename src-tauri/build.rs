@@ -65,8 +65,6 @@ fn main() {
             "prefetch_video",
             "check_cloud_configured",
             "configure_cloud",
-            "check_pending_vault_operations",
-            "retry_pending_vault_operation",
             "flush_epoch_buffer",
         ]),
     ))

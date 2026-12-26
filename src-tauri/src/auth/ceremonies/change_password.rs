@@ -7,16 +7,14 @@ use crate::auth::TransportProvider;
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::derive_master_key_into;
 use crate::auth::session::{SessionKeys, SessionManager};
-use crate::auth::staging;
-use crate::crypto::{SqlcipherKey, VaultId, wrap_master_key_for_recovery};
+use crate::crypto::{VaultId, wrap_master_key_for_recovery};
 use crate::storage::cloud::vault_header::VaultHeader;
-use crate::storage::cloud::{upload_manifest_backup, upload_vault_header};
-
-#[cfg(test)]
-use super::STAGING_FILE_NAME;
 
 /// Changes the user's password by re-wrapping all stored keys under a new
 /// master key and rekeying the SQLCipher database.
+///
+/// The new header is also saved next to the database. A failed upload is not an error: the
+/// password is changed on this computer, and the next sync updates the cloud.
 ///
 /// The active session is swapped via [`SessionManager::swap_active_session`].
 ///
@@ -32,7 +30,7 @@ pub async fn change_password(
     cloud_transport: &dyn TransportProvider,
     vault_header: &mut VaultHeader,
     vault_id: &VaultId,
-) -> Result<(), AuthenticationError> {
+) -> Result<bool, AuthenticationError> {
     let _operation_guard = session_manager.begin_operation();
 
     if session_manager.state().await != crate::auth::LifecycleState::Active {
@@ -72,9 +70,6 @@ pub async fn change_password(
     )?;
     let current_session_keys = SessionKeys::from_master_key_bytes(&current_master_key)?;
     drop(current_master_key);
-    let current_kek =
-        key_encryption_key_from_array(current_session_keys.key_encryption_key.expose());
-    let current_sqlcipher = SqlcipherKey::from_slice(current_session_keys.sqlcipher_key.expose());
 
     let (will_remove_slots, recovery_key_for_rewrap) =
         match resolve_recovery_slot_action(vault_header, request.recovery_phrase, vault_id)? {
@@ -94,28 +89,18 @@ pub async fn change_password(
         &mut new_master_key,
     )?;
     let new_session_keys = SessionKeys::from_master_key_bytes(&new_master_key)?;
-    let new_kek = key_encryption_key_from_array(new_session_keys.key_encryption_key.expose());
-    let new_sqlcipher = SqlcipherKey::from_slice(new_session_keys.sqlcipher_key.expose());
 
-    let vault_id_bytes = *vault_id.as_bytes();
-    let vault_db_path = request.vault_db_path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), AuthenticationError> {
-        let conn = open_sqlcipher(&vault_db_path, &current_sqlcipher)?;
-        rekey_vault_db(conn, &current_kek, &new_kek, new_sqlcipher, vault_id_bytes)
-    })
-    .await
-    .map_err(|_| AuthenticationError::VaultHeaderInvalid)??;
-
-    vault_header.argon2_salt = encode_base64(new_salt.as_slice());
-    vault_header.argon2_params = argon2_parameters_to_json(&resolved_argon2_params);
+    let mut new_header = vault_header.clone();
+    new_header.argon2_salt = encode_base64(new_salt.as_slice());
+    new_header.argon2_params = argon2_parameters_to_json(&resolved_argon2_params);
     if will_remove_slots {
-        vault_header.recovery_slots.clear();
+        new_header.recovery_slots.clear();
     } else if let Some(recovery_key) = recovery_key_for_rewrap.as_ref() {
         let master_key = master_key_from_array(&new_master_key);
         let rewrapped = wrap_master_key_for_recovery(&master_key, recovery_key, vault_id)
             .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
         drop(master_key);
-        if let Some(slot) = vault_header
+        if let Some(slot) = new_header
             .recovery_slots
             .iter_mut()
             .find(|slot| slot.method == "bip39")
@@ -126,57 +111,33 @@ pub async fn change_password(
     drop(recovery_key_for_rewrap);
     drop(new_master_key);
 
-    // Compute upload artifacts before the session swap consumes `new_session_keys`.
-    // Skip cloud uploads entirely for local-only vaults (no configured transport):
-    // attempting them would fail and, after the rekey + session swap below, abort
-    // the ceremony — leaving the on-disk vault header out of step with the
-    // re-keyed database (a potential lockout). The caller persists the updated
-    // header locally; a configured vault still uploads as before.
-    let upload_artifacts = if cloud_transport.is_configured() {
-        Some((
-            Zeroizing::new(*new_session_keys.manifest_key.expose()),
-            SqlcipherKey::from_slice(new_session_keys.sqlcipher_key.expose()),
-        ))
-    } else {
-        None
-    };
+    change_vault_keys(
+        &request.vault_db_path,
+        &current_session_keys,
+        &new_session_keys,
+        &new_header,
+        vault_id,
+    )
+    .await?;
+    drop(current_session_keys);
+    *vault_header = new_header;
+
     session_manager
         .swap_active_session(new_session_keys, vault_id.to_uuid().to_string())
         .await?;
-    if let Some((new_manifest_key_bytes, new_sqlcipher_for_upload)) = upload_artifacts {
-        let staging_dir = staging::staging_directory().await?;
-        if let Err(error) = upload_vault_header(vault_header, cloud_transport, &staging_dir).await {
-            return Err(map_vault_header_sync_error(error));
-        }
-        if let Err(error) = upload_manifest_backup(
-            &request.vault_db_path,
-            &new_sqlcipher_for_upload,
-            &new_manifest_key_bytes,
-            vault_id,
-            cloud_transport,
-            &staging_dir,
-        )
-        .await
-        {
-            tracing::warn!(
-                ?error,
-                "Failed to upload re-keyed manifest backup after password change; next sync will repair"
-            );
-        }
-    }
+    let cloud_has_new_keys = upload_changed_keys(
+        vault_header,
+        &request.vault_db_path,
+        session_manager,
+        cloud_transport,
+        vault_id,
+    )
+    .await;
 
     drop(new_salt);
     drop(current_key_file_bytes);
 
-    // Clean up pending vault artifact if it exists (M2)
-    if let Some(config_directory) = crate::platform::application_directories::config_directory() {
-        let pending_path = config_directory.join("pending-vault-header.json");
-        if tokio::fs::try_exists(&pending_path).await.unwrap_or(false) {
-            let _ = tokio::fs::remove_file(&pending_path).await;
-        }
-    }
-
-    Ok(())
+    Ok(cloud_has_new_keys)
 }
 
 #[cfg(test)]
@@ -190,9 +151,9 @@ mod tests {
     use crate::auth::error::AuthenticationError;
     use crate::auth::kdf::derive_master_key_into;
     use crate::auth::session::SessionKeys;
-    use crate::auth::staging;
     use crate::crypto::{
-        FileId, RecoveryKey, WrappedFileKey, WrappedMasterKey, unwrap_master_key_from_recovery,
+        FileId, RecoveryKey, SqlcipherKey, WrappedFileKey, WrappedMasterKey,
+        unwrap_master_key_from_recovery,
     };
     use crate::storage::cloud::CloudTransport;
     use crate::storage::cloud::CloudTransportError;
@@ -903,18 +864,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_change_password_upload_failure_keeps_new_local_keys_and_returns_vault_header_invalid()
-     {
+    async fn test_change_password_upload_failure_succeeds_and_notes_that_the_cloud_is_behind() {
         let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let failing_cloud = UploadFailCloudTransport;
         let old_salt = vault.header.argon2_salt.clone();
-
-        let pending_path = staging::staging_directory()
-            .await
-            .expect("staging dir must exist")
-            .join(STAGING_FILE_NAME);
-        let _ = staging::remove_if_exists(&pending_path).await;
 
         let request = ChangePasswordRequest {
             current_password_bytes: TEST_PASSWORD,
@@ -933,10 +887,10 @@ mod tests {
             &vault.vault_id,
         )
         .await;
-        assert!(matches!(
-            result,
-            Err(AuthenticationError::VaultHeaderInvalid)
-        ));
+        assert!(
+            matches!(result, Ok(false)),
+            "a failed upload is not an error, but must be reported: {result:?}"
+        );
         assert_ne!(vault.header.argon2_salt, old_salt);
 
         let new_salt = decode_base64_32(&vault.header.argon2_salt).unwrap();
@@ -958,25 +912,66 @@ mod tests {
             .await
             .expect("session must remain active with rotated keys");
         assert_eq!(session_sqlcipher, expected_sqlcipher);
+        assert_eq!(cloud_needs_new_keys(&vault.session).await, Some(true));
+    }
 
-        let pending_exists = tokio::fs::try_exists(&pending_path)
-            .await
-            .expect("staging probe must succeed");
-        assert!(pending_exists);
-        let _ = staging::remove_if_exists(&pending_path).await;
+    /// SQLCipher reports success when the last step, the commit, is blocked. The file keys must
+    /// then be the old ones too, because they are useless without the key that encrypts them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_change_password_with_a_blocked_commit_fails_and_keeps_all_old_keys() {
+        let _lock = ceremony_lock().await;
+        let mut vault = create_tier_one_vault().await;
+        let header_before = vault.header.clone();
+        let old_keys = derive_vault_keys_tier_one(&vault);
+        let reader = crate::storage::sqlcipher::open_sqlcipher(
+            &vault.vault_db_path,
+            &SqlcipherKey::from_slice(&old_keys.sqlcipher_key),
+        )
+        .expect("the vault must open");
+        reader.execute_batch("BEGIN;").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))
+            .unwrap();
+
+        let request = ChangePasswordRequest {
+            current_password_bytes: TEST_PASSWORD,
+            new_password_bytes: TEST_NEW_PASSWORD,
+            current_key_source: None,
+            recovery_phrase: None,
+            argon2_params: test_parameters(),
+            argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
+            vault_db_path: vault.vault_db_path.clone(),
+        };
+        let result = change_password(
+            request,
+            &vault.session,
+            &vault.cloud,
+            &mut vault.header,
+            &vault.vault_id,
+        )
+        .await;
+        drop(reader);
+
+        assert!(result.is_err(), "the password can't be changed now");
+        assert_eq!(vault.header, header_before);
+        verify_credentials_via_identity_row(
+            &vault.vault_db_path,
+            SqlcipherKey::from_slice(&old_keys.sqlcipher_key),
+            key_encryption_key_from_array(&old_keys.key_encryption_key),
+            FileId::new(*vault.vault_id.as_bytes()),
+        )
+        .await
+        .expect("the old password must open the database and the keys in it");
+        assert!(
+            !vault._temp.path().join("vault-header-next.json").exists(),
+            "the unused header must be removed"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_ignores_nodes_row_with_null_node_id_during_rewrap() {
         let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
-
-        let pending_path = staging::staging_directory()
-            .await
-            .expect("staging dir must exist")
-            .join(STAGING_FILE_NAME);
-        let _ = staging::remove_if_exists(&pending_path).await;
-        let _ = tokio::fs::remove_dir_all(&pending_path).await;
 
         let current_salt = decode_base64_32(&vault.header.argon2_salt).unwrap();
         let current_params = argon2_parameters_from_json(&vault.header.argon2_params);
@@ -1033,13 +1028,6 @@ mod tests {
     async fn test_change_password_requires_explicit_migration_to_change_argon2_params() {
         let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
-
-        let pending_path = staging::staging_directory()
-            .await
-            .expect("staging dir must exist")
-            .join(STAGING_FILE_NAME);
-        let _ = staging::remove_if_exists(&pending_path).await;
-        let _ = tokio::fs::remove_dir_all(&pending_path).await;
 
         let migrate_to_non_default = ChangePasswordRequest {
             current_password_bytes: TEST_PASSWORD,

@@ -22,7 +22,9 @@ use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::schema::{apply_canonical_schema, seed_manifest_meta};
 
 #[cfg(test)]
-use super::{STAGING_FILE_NAME, VAULT_HEADER_BLOB_NAME};
+use super::VAULT_HEADER_BLOB_NAME;
+#[cfg(test)]
+use crate::storage::cloud::VAULT_HEADER_UPLOAD_STAGING_FILE_NAME;
 
 /// Removes the vault DB and optional key file on drop unless `committed` is set.
 struct VaultCleanupGuard {
@@ -269,13 +271,13 @@ pub async fn create_vault(
     }
 
     // Best-effort cloud upload. Skipped for local-only vaults (no transport configured).
-    // Non-fatal: the staging file persists for retry on next startup if the upload fails.
+    // Non-fatal: the first sync uploads the header again.
     if cloud_transport.is_configured() {
         let staging_dir = staging::staging_directory().await?;
         if let Err(error) = upload_vault_header(&header, cloud_transport, &staging_dir).await {
             tracing::warn!(
                 ?error,
-                "vault header cloud upload failed; local copy written, will retry on next startup"
+                "vault header cloud upload failed; local copy written, next sync will repair"
             );
         }
     }
@@ -575,7 +577,7 @@ mod tests {
         let pending_path = staging::staging_directory()
             .await
             .expect("staging dir must exist")
-            .join(STAGING_FILE_NAME);
+            .join(VAULT_HEADER_UPLOAD_STAGING_FILE_NAME);
         let _ = staging::remove_if_exists(&pending_path).await;
         let request = CreateVaultRequest {
             tier: Tier::Two,
@@ -597,9 +599,7 @@ mod tests {
         assert_eq!(session.state().await, crate::auth::LifecycleState::Active);
         assert!(vault_db_path.exists());
         assert!(key_file_path.exists());
-        // Staging file remains because the upload failed before the remote received it.
-        assert!(tokio::fs::try_exists(&pending_path).await.unwrap_or(false));
-        let _ = staging::remove_if_exists(&pending_path).await;
+        assert!(!tokio::fs::try_exists(&pending_path).await.unwrap_or(false));
         session.lock().await;
     }
 
@@ -614,7 +614,7 @@ mod tests {
         let pending_path = staging::staging_directory()
             .await
             .expect("staging dir must exist")
-            .join(STAGING_FILE_NAME);
+            .join(VAULT_HEADER_UPLOAD_STAGING_FILE_NAME);
         let _ = staging::remove_if_exists(&pending_path).await;
         let _ = tokio::fs::remove_dir_all(&pending_path).await;
         tokio::fs::create_dir_all(&pending_path)
@@ -763,7 +763,7 @@ mod tests {
         let pending_path = staging::staging_directory()
             .await
             .expect("staging dir must exist")
-            .join(STAGING_FILE_NAME);
+            .join(VAULT_HEADER_UPLOAD_STAGING_FILE_NAME);
         let _ = staging::remove_if_exists(&pending_path).await;
         let request = CreateVaultRequest {
             tier: Tier::One,

@@ -17,6 +17,7 @@ use crate::storage::cloud::manifest_backup::encrypt_manifest_backup;
 use crate::storage::cloud::mock::MockCloudTransport;
 use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{MANIFEST_BACKUP_BLOB_NAME, upload_manifest_backup};
+use crate::storage::metadata_store::MetadataStore;
 
 pub(crate) const TEST_PASSWORD: &[u8] = b"correct horse battery staple";
 pub(crate) const TEST_NEW_PASSWORD: &[u8] = b"stapler battery horse correct";
@@ -390,5 +391,93 @@ pub(crate) fn derive_vault_keys_from_header_tier_two(
         sqlcipher_key: *keys.sqlcipher_key.expose(),
         manifest_key: *keys.manifest_key.expose(),
         key_encryption_key: *keys.key_encryption_key.expose(),
+    }
+}
+
+/// Returns whether the vault has noted that the cloud still needs its new keys.
+pub(crate) async fn cloud_needs_new_keys(session: &SessionManager) -> Option<bool> {
+    session
+        .get_metadata_store()
+        .await
+        .expect("the vault must be open")
+        .get_meta(crate::storage::cloud::PENDING_POST_RECOVERY_PUSH_META_KEY)
+        .await
+        .expect("the vault must be readable")
+        .map(|value| value == "1")
+}
+
+/// A vault in the app's own (test) folder, where unlocking looks for it.
+///
+/// The folder is removed when the value is dropped.
+pub(crate) struct VaultOnDisk {
+    pub(crate) directory: PathBuf,
+    pub(crate) vault_db_path: PathBuf,
+    pub(crate) header_path: PathBuf,
+    /// `None` for a vault with only a password.
+    pub(crate) key_file_path: Option<PathBuf>,
+    pub(crate) cloud: MockCloudTransport,
+    pub(crate) session: SessionManager,
+    pub(crate) vault_id: VaultId,
+}
+
+impl Drop for VaultOnDisk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+impl VaultOnDisk {
+    /// Reads the header that is saved on the computer.
+    pub(crate) fn saved_header(&self) -> VaultHeader {
+        let bytes = std::fs::read(&self.header_path).expect("the saved header must be readable");
+        serde_json::from_slice(&bytes).expect("the saved header must be valid")
+    }
+
+    /// Unlocks from the files on disk in a new session, as after a restart of the app.
+    pub(crate) async fn unlock(
+        &self,
+        password: &[u8],
+        key_file_path: Option<PathBuf>,
+    ) -> Result<SessionManager, crate::auth::AuthenticationError> {
+        let session = test_session_manager();
+        unlock_vault(password, key_file_path, &self.header_path, &session).await?;
+        Ok(session)
+    }
+}
+
+/// Creates a vault in the app's own (test) folder.
+pub(crate) async fn create_vault_on_disk(tier: Tier) -> VaultOnDisk {
+    let vault_uuid = uuid::Uuid::new_v4();
+    let vault_db_path = crate::ui::vault_paths::vault_db_path(&vault_uuid.to_string());
+    let directory = vault_db_path
+        .parent()
+        .expect("the database is in a folder")
+        .to_path_buf();
+    let key_file_path = (tier == Tier::Two).then(|| directory.join("first.key"));
+    let cloud = MockCloudTransport::new();
+    let session = test_session_manager();
+    let request = CreateVaultRequest {
+        tier,
+        password_bytes: TEST_PASSWORD,
+        target_key_file_path: key_file_path.clone(),
+        vault_db_path: vault_db_path.clone(),
+        argon2_params: Argon2Params::DEFAULT,
+        chunk_size_bytes: CreateVaultRequest::DEFAULT_CHUNK_SIZE_BYTES,
+        epoch_buffer_enabled: CreateVaultRequest::DEFAULT_EPOCH_BUFFER_ENABLED,
+        vault_name: Some("On disk".to_owned()),
+        suggested_vault_id: Some(vault_uuid),
+        primary_destination: None,
+    };
+    let vault_id = create_vault(request, &session, &cloud)
+        .await
+        .expect("create_vault must succeed");
+    VaultOnDisk {
+        header_path: directory.join("vault-header.json"),
+        directory,
+        vault_db_path,
+        key_file_path,
+        cloud,
+        session,
+        vault_id,
     }
 }

@@ -1,0 +1,407 @@
+//! Scenario tests: a password or key file change that is interrupted (Use Case 3).
+//!
+//! The vault header and the database are separate files. Whatever goes wrong while the keys
+//! change, the files on disk must still open with the old or the new password.
+
+use async_trait::async_trait;
+
+use crate::auth::ceremonies::test_support::*;
+use crate::auth::local_header::{replace_header, save_next_header};
+use crate::auth::{
+    Argon2MigrationIntent, AuthenticationError, ChangePasswordRequest, FileKeySource,
+    RecoverWithPhraseRequest, RotateKeyFileRequest, SetupRecoveryRequest, Tier, change_password,
+    recover_with_phrase, rotate_key_file, setup_recovery,
+};
+use crate::storage::cloud::vault_header::VaultHeader;
+use crate::storage::cloud::{CloudTransport, CloudTransportError};
+
+/// Storage that can be reached and is empty, but where every upload fails.
+#[derive(Debug)]
+struct FullCloud;
+
+#[async_trait]
+impl CloudTransport for FullCloud {
+    async fn upload_blob(
+        &self,
+        _local_path: &std::path::Path,
+        _remote_path: &str,
+    ) -> Result<(), CloudTransportError> {
+        Err(CloudTransportError::Other("the storage is full".to_owned()))
+    }
+
+    async fn download_blob(
+        &self,
+        _remote_path: &str,
+        _local_path: &std::path::Path,
+    ) -> Result<(), CloudTransportError> {
+        Err(CloudTransportError::NotFound)
+    }
+
+    async fn delete_blob(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+        Ok(())
+    }
+
+    async fn list_blobs(&self, _remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Changes the vault's password from [`TEST_PASSWORD`] to [`TEST_NEW_PASSWORD`].
+async fn change_test_password(
+    vault: &VaultOnDisk,
+    cloud: &dyn CloudTransport,
+    recovery_phrase: Option<&[u8]>,
+) -> Result<bool, AuthenticationError> {
+    let request = ChangePasswordRequest {
+        current_password_bytes: TEST_PASSWORD,
+        new_password_bytes: TEST_NEW_PASSWORD,
+        current_key_source: None,
+        recovery_phrase,
+        argon2_params: test_parameters(),
+        argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
+        vault_db_path: vault.vault_db_path.clone(),
+    };
+    change_password(
+        request,
+        &vault.session,
+        cloud,
+        &mut vault.saved_header(),
+        &vault.vault_id,
+    )
+    .await
+}
+
+/// Changes the vault's key file to the returned one.
+async fn rotate_test_key_file(
+    vault: &VaultOnDisk,
+    cloud: &dyn CloudTransport,
+) -> (std::path::PathBuf, Result<bool, AuthenticationError>) {
+    let old_key_source = FileKeySource::new(vault.key_file_path.clone().expect("tier 2"));
+    let new_key_file_path = vault.directory.join("second.key");
+    let request = RotateKeyFileRequest {
+        password_bytes: TEST_PASSWORD,
+        current_key_source: &old_key_source,
+        target_new_key_file_path: new_key_file_path.clone(),
+        recovery_phrase: None,
+        argon2_params: test_parameters(),
+        argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
+        vault_db_path: vault.vault_db_path.clone(),
+    };
+    let result = rotate_key_file(
+        request,
+        &vault.session,
+        cloud,
+        &mut vault.saved_header(),
+        &vault.vault_id,
+    )
+    .await;
+    (new_key_file_path, result)
+}
+
+/// Returns the vault header that is in the cloud.
+async fn vault_header_in(cloud: &dyn CloudTransport) -> VaultHeader {
+    let directory = temp_dir();
+    let path = directory.path().join("header.json");
+    cloud
+        .download_blob("vault-header.json", &path)
+        .await
+        .expect("the cloud must have a header");
+    serde_json::from_slice(&std::fs::read(path).expect("the header must be readable"))
+        .expect("the header must be valid")
+}
+
+/// Gives the vault a recovery phrase.
+async fn set_up_test_recovery(
+    vault: &VaultOnDisk,
+    current_password: &[u8],
+) -> Result<zeroize::Zeroizing<String>, AuthenticationError> {
+    setup_recovery(
+        SetupRecoveryRequest {
+            current_password_bytes: current_password,
+            current_key_source: None,
+            argon2_params: test_parameters(),
+            argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
+            vault_db_path: vault.vault_db_path.clone(),
+        },
+        &vault.session,
+        &vault.cloud,
+        &mut vault.saved_header(),
+        &vault.vault_id,
+    )
+    .await
+}
+
+/// Puts the saved headers back to how they are if the app stops when the database has its new
+/// key, but the new header isn't in place yet. Returns the new header.
+async fn undo_the_last_step(vault: &VaultOnDisk, old_header: &VaultHeader) -> VaultHeader {
+    let new_header = vault.saved_header();
+    replace_header(&vault.header_path, old_header)
+        .await
+        .expect("the old header must be saved");
+    save_next_header(&vault.header_path, &new_header)
+        .await
+        .expect("the new header must be saved");
+    new_header
+}
+
+/// Where versions 0.1.7 to 0.1.10 left the new header when its upload failed.
+async fn leftover_path() -> std::path::PathBuf {
+    crate::auth::staging::staging_directory()
+        .await
+        .expect("the config folder must exist")
+        .join("pending-vault-header.json")
+}
+
+/// Leaves the files as versions 0.1.7 to 0.1.10 did when the upload of the new header failed.
+async fn leave_files_like_older_versions(vault: &VaultOnDisk, old_header: &VaultHeader) {
+    let mut cloud_header = vault.saved_header();
+    cloud_header.name = None;
+    cloud_header.key_file_blake3 = None;
+    let json = serde_json::to_vec_pretty(&cloud_header).expect("the header must serialise");
+    std::fs::write(leftover_path().await, json).expect("the leftover must be saved");
+    replace_header(&vault.header_path, old_header)
+        .await
+        .expect("the old header must be saved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_change_password_with_failed_upload_vault_opens_with_new_password() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+
+    let result = change_test_password(&vault, &FullCloud, None).await;
+    vault.session.lock().await;
+
+    vault
+        .unlock(TEST_NEW_PASSWORD, None)
+        .await
+        .expect("the vault must open with the new password");
+    assert!(
+        matches!(result, Ok(false)),
+        "the password was changed, but not in the cloud, got: {result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_change_password_with_working_upload_reports_that_the_cloud_is_updated() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+
+    let result = change_test_password(&vault, &vault.cloud, None).await;
+
+    assert!(matches!(result, Ok(true)), "got: {result:?}");
+    assert_eq!(cloud_needs_new_keys(&vault.session).await, Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rotate_key_file_with_failed_upload_vault_opens_with_new_key_file() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::Two).await;
+
+    let (new_key_file_path, result) = rotate_test_key_file(&vault, &FullCloud).await;
+    vault.session.lock().await;
+
+    vault
+        .unlock(TEST_PASSWORD, Some(new_key_file_path))
+        .await
+        .expect("the vault must open with the new key file");
+    assert!(
+        matches!(result, Ok(false)),
+        "the key file was changed, but not in the cloud, got: {result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unlock_after_a_stop_before_the_database_change_opens_with_old_password() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    let old_header = vault.saved_header();
+    vault.session.lock().await;
+    let mut unused_header = old_header.clone();
+    unused_header.argon2_salt = "bmV2ZXIgdXNlZCBmb3IgdGhlIGRhdGFiYXNlICAgICA=".to_owned();
+    save_next_header(&vault.header_path, &unused_header)
+        .await
+        .expect("the new header must be saved");
+
+    vault
+        .unlock(TEST_PASSWORD, None)
+        .await
+        .expect("the vault must open with the old password");
+
+    assert_eq!(vault.saved_header(), old_header);
+    assert!(!vault.directory.join("vault-header-next.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unlock_after_a_stop_before_the_new_header_is_in_place_opens_with_new_password() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    let old_header = vault.saved_header();
+    change_test_password(&vault, &vault.cloud, None)
+        .await
+        .expect("the password must change");
+    vault.session.lock().await;
+    let new_header = undo_the_last_step(&vault, &old_header).await;
+
+    let session = vault
+        .unlock(TEST_NEW_PASSWORD, None)
+        .await
+        .expect("the vault must open with the new password");
+
+    assert_eq!(vault.saved_header(), new_header);
+    assert!(!vault.directory.join("vault-header-next.json").exists());
+    assert_eq!(cloud_needs_new_keys(&session).await, Some(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unlock_with_wrong_password_after_a_stop_keeps_both_headers() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    let old_header = vault.saved_header();
+    change_test_password(&vault, &vault.cloud, None)
+        .await
+        .expect("the password must change");
+    vault.session.lock().await;
+    undo_the_last_step(&vault, &old_header).await;
+
+    let result = vault.unlock(TEST_WRONG_PASSWORD, None).await;
+
+    assert!(matches!(
+        result.err(),
+        Some(AuthenticationError::InvalidCredentials)
+    ));
+    assert_eq!(vault.saved_header(), old_header);
+    assert!(vault.directory.join("vault-header-next.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_recover_with_phrase_after_a_stop_before_the_new_header_is_in_place_succeeds() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    let phrase = set_up_test_recovery(&vault, TEST_PASSWORD)
+        .await
+        .expect("the recovery phrase must be set up");
+    let old_header = vault.saved_header();
+    change_test_password(&vault, &vault.cloud, Some(phrase.as_bytes()))
+        .await
+        .expect("the password must change");
+    vault.session.lock().await;
+    undo_the_last_step(&vault, &old_header).await;
+
+    let session = test_session_manager();
+    recover_with_phrase(
+        RecoverWithPhraseRequest {
+            phrase: phrase.as_bytes(),
+            vault_db_path: vault.vault_db_path.clone(),
+            new_password_bytes: b"a third password for the vault",
+            new_key_file_path: None,
+            argon2_params: test_parameters(),
+            argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
+            vault_header: Some(vault.saved_header()),
+        },
+        &session,
+        &vault.cloud,
+    )
+    .await
+    .expect("the recovery phrase must open the vault");
+    session.lock().await;
+
+    vault
+        .unlock(b"a third password for the vault", None)
+        .await
+        .expect("the vault must open with the password from the recovery");
+}
+
+/// The waiting header is the only one that fits the database, so nothing may replace it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_change_password_with_a_header_that_does_not_fit_keeps_the_waiting_header() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    let old_header = vault.saved_header();
+    change_test_password(&vault, &vault.cloud, None)
+        .await
+        .expect("the password must change");
+    undo_the_last_step(&vault, &old_header).await;
+
+    let result = change_test_password(&vault, &vault.cloud, None).await;
+    vault.session.lock().await;
+
+    assert!(matches!(
+        result,
+        Err(AuthenticationError::InvalidCredentials)
+    ));
+    vault
+        .unlock(TEST_NEW_PASSWORD, None)
+        .await
+        .expect("the waiting header must still open the vault");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unlock_opens_a_vault_that_an_older_version_locked() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::Two).await;
+    let old_header = vault.saved_header();
+    let (new_key_file_path, result) = rotate_test_key_file(&vault, &vault.cloud).await;
+    result.expect("the key file must change");
+    vault.session.lock().await;
+    let new_header = vault.saved_header();
+    leave_files_like_older_versions(&vault, &old_header).await;
+
+    vault
+        .unlock(TEST_PASSWORD, Some(new_key_file_path))
+        .await
+        .expect("the vault must open with the new key file");
+
+    assert_eq!(
+        vault.saved_header(),
+        new_header,
+        "the name and the key file's fingerprint must be back"
+    );
+    assert!(!leftover_path().await.exists());
+}
+
+/// The cloud still has the old keys then, so a new header alone would not fit the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_setup_recovery_after_a_failed_upload_asks_for_a_sync_and_changes_nothing() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    let header_in_cloud = vault_header_in(&vault.cloud).await;
+    change_test_password(&vault, &FullCloud, None)
+        .await
+        .expect("the change must count although the upload fails");
+
+    let result = set_up_test_recovery(&vault, TEST_NEW_PASSWORD).await;
+
+    assert!(
+        matches!(result, Err(AuthenticationError::SyncNeeded)),
+        "the phrase would not open the copy in the cloud"
+    );
+    assert_eq!(vault_header_in(&vault.cloud).await, header_in_cloud);
+    assert!(vault.saved_header().recovery_slots.is_empty());
+}
+
+/// A phrase that isn't saved would never work, so the user must not get it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_setup_recovery_when_the_header_cannot_be_saved_returns_no_phrase() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    std::fs::create_dir(vault.directory.join("vault-header-next.json"))
+        .expect("a folder must block the file");
+
+    let result = set_up_test_recovery(&vault, TEST_PASSWORD).await;
+
+    assert!(result.is_err(), "the phrase isn't saved");
+    assert!(vault.saved_header().recovery_slots.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_setup_recovery_saves_the_phrase_in_the_header_on_the_computer() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+
+    set_up_test_recovery(&vault, TEST_PASSWORD)
+        .await
+        .expect("the recovery phrase must be set up");
+
+    assert_eq!(vault.saved_header().recovery_slots.len(), 1);
+}
