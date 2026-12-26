@@ -63,6 +63,10 @@ pub enum AuthenticationError {
     #[error("the cloud must be synced first")]
     SyncNeeded,
 
+    /// There already is a file where the new key file goes. Returned before anything has changed.
+    #[error("a key file already exists at the chosen place")]
+    KeyFileAlreadyExists,
+
     /// A key-source operation failed.
     #[error(transparent)]
     KeySource(#[from] KeySourceError),
@@ -92,6 +96,7 @@ impl AuthenticationError {
             Self::StorageUnreachable => "StorageUnreachable",
             Self::KeyChangeUnfinished => "KeyChangeUnfinished",
             Self::SyncNeeded => "SyncNeeded",
+            Self::KeyFileAlreadyExists => "KeyFileAlreadyExists",
             Self::KeySource(_) => "KeySource",
             _ => "Unknown",
         }

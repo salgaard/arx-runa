@@ -130,9 +130,10 @@ pub(super) async fn ensure_parent_directory_exists(path: &Path) -> Result<(), Au
             .await
             .map_err(|_| AuthenticationError::VaultHeaderInvalid)?
     {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
+        tokio::fs::create_dir_all(parent).await.map_err(|error| {
+            tracing::error!(?parent, %error, "Failed to create the vault's folder");
+            AuthenticationError::VaultHeaderInvalid
+        })?;
     }
     Ok(())
 }
@@ -145,6 +146,21 @@ pub(super) async fn precheck_recovery_destination(path: &Path) -> Result<(), Aut
         .map_err(|_| AuthenticationError::VaultHeaderInvalid)?
     {
         return Err(AuthenticationError::VaultHeaderInvalid);
+    }
+    Ok(())
+}
+
+/// Fails if there already is a file where the new key file goes, because it may open another vault.
+///
+/// Call it before anything changes, so there is nothing to clean up.
+pub(super) async fn refuse_existing_key_file(
+    new_key_file_path: &Path,
+) -> Result<(), AuthenticationError> {
+    if tokio::fs::try_exists(new_key_file_path)
+        .await
+        .map_err(|_| AuthenticationError::VaultHeaderInvalid)?
+    {
+        return Err(AuthenticationError::KeyFileAlreadyExists);
     }
     Ok(())
 }
