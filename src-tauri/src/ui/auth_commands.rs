@@ -26,12 +26,12 @@ use crate::auth::local_header::read_current_header;
 use crate::crypto::VaultId;
 use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::{
-    CloudEndpoint, CloudTransport as _, CloudTransportError, DestinationSessionPublic,
+    CloudEndpoint, CloudTransport, CloudTransportError, DestinationSessionPublic,
     PENDING_POST_RECOVERY_PUSH_META_KEY, RcloneTransport, SyncConfig, VAULT_HEADER_BLOB_NAME,
     destination_session::{
         BackupSyncMode, DestinationSession, DestinationType, TemporaryRcloneConfig,
-        build_session_rclone_conf, create_session_rclone_dir, destroy_session_rclone_conf,
-        get_primary_destination, insert_destination_session,
+        build_session_rclone_conf, connection_config, create_session_rclone_dir,
+        destroy_session_rclone_conf, get_primary_destination, insert_destination_session,
     },
     validate_single_remote_stanza,
     vault_header::VaultHeader,
@@ -47,7 +47,7 @@ use crate::storage::MetadataStore as _;
 use crate::storage::staging::write_owner_only;
 use crate::storage::vault_ops::flush_epoch_buffer;
 use crate::ui::commands_common::{
-    ProgressChannel, rclone_binary_path, require_active_session, sanitise_password,
+    ProgressChannel, lock_out_sync, rclone_binary_path, require_active_session, sanitise_password,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::{AppState, SessionVaultInfo};
@@ -526,7 +526,7 @@ pub async fn create_vault(
 pub async fn change_password(
     mut current_password: String,
     mut new_password: String,
-    recovery_phrase: Option<String>,
+    mut recovery_phrase: Option<String>,
     current_key_file_path: Option<PathBuf>,
     state: State<'_, AppState>,
 ) -> Result<bool, IpcError> {
@@ -535,6 +535,9 @@ pub async fn change_password(
 
     let current_bytes = sanitise_password(&mut current_password);
     let new_bytes = sanitise_password(&mut new_password);
+    let recovery_phrase_bytes = recovery_phrase.as_mut().map(sanitise_password);
+    // A sync that started with the old header would put it back in the cloud when it is done.
+    let _sync_guard = lock_out_sync(&state)?;
     validate_password(std::str::from_utf8(&current_bytes).unwrap_or(""))?;
     validate_password(std::str::from_utf8(&new_bytes).unwrap_or(""))?;
 
@@ -555,8 +558,6 @@ pub async fn change_password(
     let cloud_transport_arc = state.cloud_transport.read().await.clone();
 
     let current_key_source: Option<FileKeySource> = current_key_file_path.map(FileKeySource::new);
-    let mut recovery_phrase = recovery_phrase;
-    let recovery_phrase_bytes = recovery_phrase.as_mut().map(sanitise_password);
     let request = ChangePasswordRequest {
         current_password_bytes: &current_bytes,
         new_password_bytes: &new_bytes,
@@ -590,13 +591,16 @@ pub async fn rotate_key_file(
     mut current_password: String,
     current_key_file_path: PathBuf,
     new_key_file_destination: PathBuf,
-    recovery_phrase: Option<String>,
+    mut recovery_phrase: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<bool, IpcError> {
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
 
     let password_bytes = sanitise_password(&mut current_password);
+    let recovery_phrase_bytes = recovery_phrase.as_mut().map(sanitise_password);
+    // A sync that started with the old header would put it back in the cloud when it is done.
+    let _sync_guard = lock_out_sync(&state)?;
 
     let (_, db_path, header_path) = {
         let vault_id = state
@@ -627,8 +631,6 @@ pub async fn rotate_key_file(
     } else {
         new_key_file_destination
     };
-    let mut recovery_phrase = recovery_phrase;
-    let recovery_phrase_bytes = recovery_phrase.as_mut().map(sanitise_password);
     let request = RotateKeyFileRequest {
         password_bytes: &password_bytes,
         current_key_source: &current_key_source,
@@ -664,6 +666,8 @@ pub async fn setup_recovery(
     require_active_session(&state).await?;
 
     let password_bytes = sanitise_password(&mut password);
+    // A sync that started with the old header would put it back in the cloud when it is done.
+    let _sync_guard = lock_out_sync(&state)?;
     validate_password(std::str::from_utf8(&password_bytes).unwrap_or(""))?;
 
     let (_, db_path, header_path) = {
@@ -1052,7 +1056,9 @@ pub async fn configure_cloud(
 /// Recover an existing vault from cloud storage onto this device.
 ///
 /// Downloads `vault-header.json` from `transport`, parses it, and returns it.
-async fn probe_and_read_vault_header(transport: &RcloneTransport) -> Result<VaultHeader, IpcError> {
+async fn probe_and_read_vault_header(
+    transport: &dyn CloudTransport,
+) -> Result<VaultHeader, IpcError> {
     let probe_path = std::env::temp_dir().join("arx-runa-recover-header-probe.json");
     transport
         .download_blob("vault-header.json", &probe_path)
@@ -1070,9 +1076,15 @@ async fn probe_and_read_vault_header(transport: &RcloneTransport) -> Result<Vaul
         })?;
     let header_bytes = tokio::fs::read(&probe_path).await.map_err(IpcError::from)?;
     let _ = tokio::fs::remove_file(&probe_path).await;
-    serde_json::from_slice(&header_bytes).map_err(|_| {
-        IpcError::CloudError("Vault header at the cloud destination is malformed".into())
-    })
+    let malformed =
+        || IpcError::CloudError("Vault header at the cloud destination is malformed".into());
+    let vault_header: VaultHeader =
+        serde_json::from_slice(&header_bytes).map_err(|_| malformed())?;
+    vault_header.validate_structure().map_err(|error| {
+        tracing::warn!(%error, "refused the vault header at the cloud destination");
+        malformed()
+    })?;
+    Ok(vault_header)
 }
 
 /// Persists the recovery destination, rebuilds the rclone transport, and prepares vault storage.
@@ -1148,12 +1160,9 @@ pub async fn recover_vault_from_cloud(
     let conf_path = rclone_config.path();
     let binary_path = rclone_binary_path(state.app_handle.get());
 
-    let normalised_blob = validate_single_remote_stanza(
-        &dest_session.rclone_config_blob,
-        &dest_session.rclone_remote_name,
-    )
-    .map_err(|e| IpcError::InvalidInput(format!("Invalid rclone config: {e}")))?;
-    write_owner_only(&conf_path, normalised_blob.as_bytes())
+    let config_blob = connection_config(&dest_session)
+        .map_err(|e| IpcError::InvalidInput(format!("Invalid rclone config: {e}")))?;
+    write_owner_only(&conf_path, config_blob.as_bytes())
         .await
         .map_err(IpcError::from)?;
 
@@ -1320,25 +1329,17 @@ pub async fn recover_vault_from_cloud_with_phrase(
     let conf_path = rclone_config.path();
     let binary_path = rclone_binary_path(state.app_handle.get());
 
-    let config_blob = match dest_session.destination_type {
-        DestinationType::LocalPath | DestinationType::ExternalDrive => {
-            format!("[{}]\ntype = local\n", dest_session.rclone_remote_name)
-        }
-        DestinationType::Cloud => {
-            if dest_session.rclone_config_blob.trim().is_empty() {
-                return Err(IpcError::InvalidInput(
-                    "The selected destination has no cloud configuration. \
-                     Complete the cloud destination setup before using phrase recovery."
-                        .into(),
-                ));
-            }
-            validate_single_remote_stanza(
-                &dest_session.rclone_config_blob,
-                &dest_session.rclone_remote_name,
-            )
-            .map_err(|e| IpcError::InvalidInput(format!("Invalid rclone config: {e}")))?
-        }
-    };
+    if dest_session.destination_type == DestinationType::Cloud
+        && dest_session.rclone_config_blob.trim().is_empty()
+    {
+        return Err(IpcError::InvalidInput(
+            "The selected destination has no cloud configuration. \
+             Complete the cloud destination setup before using phrase recovery."
+                .into(),
+        ));
+    }
+    let config_blob = connection_config(&dest_session)
+        .map_err(|e| IpcError::InvalidInput(format!("Invalid rclone config: {e}")))?;
     write_owner_only(&conf_path, config_blob.as_bytes())
         .await
         .map_err(IpcError::from)?;
@@ -1510,6 +1511,44 @@ pub async fn is_path_on_removable_drive(path: String) -> Result<bool, IpcError> 
 mod tests {
     use super::*;
     use crate::ui::types::SessionStatus;
+
+    /// The ID becomes the name of the vault's folder, and an incomplete folder is removed before the
+    /// vault is fetched. The storage isn't trusted, so its ID must not lead to another folder.
+    #[tokio::test]
+    async fn test_vault_header_from_the_storage_can_not_name_another_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("vault-header.json");
+        let vault_id = "11111111-2222-3333-4444-555555555555";
+        let braces = format!("{{{vault_id}}}");
+        for (found_id, accepted) in [
+            (vault_id, true),
+            ("", false),
+            (".", false),
+            ("../../..", false),
+            ("C:\\Users", false),
+            ("/home", false),
+            (braces.as_str(), false),
+        ] {
+            let header = serde_json::json!({
+                "vault_id": found_id,
+                "schema_version": VaultHeader::SCHEMA_VERSION,
+                "tier": 1,
+                "argon2_salt": "ERERERERERERERERERERERERERERERERERERERERERE=",
+                "argon2_params": { "memory_cost": 65_536, "time_cost": 3, "parallelism": 4 },
+                "recovery_slots": [],
+            });
+            std::fs::write(&file, header.to_string()).unwrap();
+            let cloud = crate::storage::cloud::mock::MockCloudTransport::new();
+            cloud
+                .upload_blob(&file, VAULT_HEADER_BLOB_NAME)
+                .await
+                .unwrap();
+
+            let result = probe_and_read_vault_header(&cloud).await;
+
+            assert_eq!(result.is_ok(), accepted, "{found_id:?}: {result:?}");
+        }
+    }
 
     fn google_drive_config() -> DestinationSessionConfig {
         DestinationSessionConfig {

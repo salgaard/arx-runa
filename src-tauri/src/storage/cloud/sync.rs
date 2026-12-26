@@ -16,15 +16,16 @@ use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
 use super::backup::queue_for_backups;
+use super::folder_check::{
+    FolderContents, ManifestContents, check_folder_before_writing, remember_seen_manifest,
+};
 use super::manifest_backup::{
     MANIFEST_BACKUP_BLOB_NAME, ManifestBackupSyncError, download_manifest_backup,
     upload_manifest_backup,
 };
 use super::remote_path::validate_remote_path;
 use super::vault_header::VaultHeader;
-use super::vault_header_io::{
-    VAULT_HEADER_BLOB_NAME, VaultHeaderSyncError, read_cloud_vault_id, upload_vault_header,
-};
+use super::vault_header_io::{VAULT_HEADER_BLOB_NAME, VaultHeaderSyncError, upload_vault_header};
 use super::{CloudTransport, CloudTransportError, SyncConfig};
 #[cfg(test)]
 use crate::crypto::compute_checksum;
@@ -42,11 +43,9 @@ const PENDING_DELETIONS_BATCH_LIMIT: usize = 128;
 /// `manifest_meta` key flagging that a re-keyed vault still needs its first
 /// push to the cloud.
 ///
-/// Set to `"1"` by `recover_with_phrase`, `change_password` and `rotate_key_file`
-/// when their own cloud uploads fail or can't reach a live transport (e.g. the
-/// pre-auth recovery path runs against `NoOpCloudTransport`), and by `unlock_vault`
-/// when it finishes a key change that was interrupted. The first successful
-/// `push_vault` clears it to `"0"`. Until then the cloud still holds the old-key
+/// Set to `"1"` in the transaction that changes the keys, by `unlock_vault` when it
+/// finishes a key change that was interrupted, and by `push_vault` before it replaces
+/// other keys in the cloud. Cleared to `"0"` when everything is there. Until then the cloud still holds the old-key
 /// manifest/blobs, so a file read may surface [`StorageError::DecryptionFailed`].
 pub const PENDING_POST_RECOVERY_PUSH_META_KEY: &str = "pending_post_recovery_push";
 
@@ -57,6 +56,8 @@ pub(crate) struct CloudSnapshotState {
     pub snapshot_counter: u64,
     /// Optional cloud `last_synced_at` metadata.
     pub last_synced_at: Option<i64>,
+    /// Checksum of the encrypted manifest backup.
+    pub manifest_checksum: String,
 }
 
 /// Conflict payload surfaced when local/cloud `snapshot_counter` diverges.
@@ -117,6 +118,21 @@ pub enum SyncError {
     /// The cloud folder holds a different vault, which a push would overwrite.
     #[error("the cloud folder holds a different vault")]
     FolderHasAnotherVault,
+    /// The cloud has this vault with keys that this device never had, so a push could overwrite a
+    /// newer copy.
+    #[error("the cloud has the vault with another password or key file")]
+    KeysChangedElsewhere,
+    /// The keys were changed on another device, but the cloud doesn't have everything yet that is
+    /// needed to fetch the vault with them.
+    #[error("another device has not finished changing the password or key file")]
+    KeyChangeUnfinishedElsewhere,
+    /// Another device has synced the vault with keys that this one has replaced. So the copy in the
+    /// cloud can have files that this device doesn't know.
+    #[error("another device has synced the vault with the old password or key file")]
+    OldKeysSyncedElsewhere,
+    /// A backup has this vault with keys that this device doesn't know.
+    #[error("the backup has the vault with another password or key file")]
+    BackupHasUnknownKeys,
     /// Cloud manifest backup exists but cannot be decrypted or integrity-checked.
     #[error("cloud manifest backup could not be decrypted or verified: {reason}")]
     CloudManifestUnreadable { reason: ManifestBackupSyncError },
@@ -139,7 +155,7 @@ pub enum SyncError {
         /// Rollback failure.
         rollback_error: Box<StorageError>,
     },
-    /// Push failed after manifest success while uploading vault header.
+    /// Push failed while uploading the vault header.
     #[error("vault header upload failed: {source}")]
     VaultHeaderUploadFailed { source: VaultHeaderSyncError },
     /// Pull finished with one or more per-blob failures.
@@ -200,7 +216,9 @@ pub(crate) async fn read_cloud_snapshot_state(
     .await;
 
     let state_result = match download_result {
-        Ok(()) => read_cloud_snapshot_from_probe_db(&probe_path, sqlcipher_key).await,
+        Ok(checksum) => {
+            read_cloud_snapshot_from_probe_db(&probe_path, sqlcipher_key, checksum).await
+        }
         Err(ManifestBackupSyncError::Transport(CloudTransportError::NotFound)) => Ok(None),
         Err(
             reason @ (ManifestBackupSyncError::CryptoFailed
@@ -489,6 +507,9 @@ pub(crate) async fn fetch_missing_file_blobs(
 
 /// Pushes staged vault blobs, then uploads manifest backup and vault header.
 ///
+/// Stops before anything is replaced if the cloud has another vault, or keys that were changed on
+/// another device.
+///
 /// The blobs are also queued for every backup destination, before the first one is uploaded.
 ///
 /// The optional `progress` callback is invoked with
@@ -520,41 +541,44 @@ pub async fn push_vault(
     let local_last_synced = read_optional_i64_meta(metadata_store, "last_synced_at").await?;
     let previous_last_synced_raw = metadata_store.get_meta("last_synced_at").await?;
 
-    // CloudManifestUnreadable means the cloud manifest is encrypted with a different
-    // key than what we hold — this happens after a phrase-recovery rekey where the
-    // manifest backup upload was skipped (no transport at recovery time). Treat it as
-    // "no valid cloud snapshot" so the push proceeds and overwrites the stale blob.
-    let cloud_snapshot_state = match read_cloud_snapshot_state(
+    let mut stored_copy = check_folder_before_writing(
         cloud_transport,
         staging_dir,
+        vault_header,
+        metadata_store,
         manifest_key,
-        &vault_id,
         sqlcipher_key,
     )
-    .await
-    {
-        Ok(state) => state,
-        Err(SyncError::CloudManifestUnreadable { .. }) => {
-            tracing::warn!(
-                "Cloud manifest unreadable with current key (post-rekey stale blob); treating as first push"
-            );
-            None
+    .await?;
+    match &stored_copy.manifest {
+        ManifestContents::Newer(cloud_state) => {
+            return Err(SyncError::Conflict(SyncConflict {
+                local_counter,
+                cloud_counter: cloud_state.snapshot_counter,
+                local_last_synced,
+                cloud_last_synced: cloud_state.last_synced_at,
+            }));
         }
-        Err(other) => return Err(other),
-    };
-    // Without a manifest this vault can read, the folder may belong to another vault.
-    if cloud_snapshot_state.is_none() {
-        refuse_another_vaults_folder(cloud_transport, staging_dir, &vault_header.vault_id).await?;
-    }
-    if let Some(cloud_state) = cloud_snapshot_state
-        && cloud_state.snapshot_counter > local_counter
-    {
-        return Err(SyncError::Conflict(SyncConflict {
-            local_counter,
-            cloud_counter: cloud_state.snapshot_counter,
-            local_last_synced,
-            cloud_last_synced: cloud_state.last_synced_at,
-        }));
+        // The check has ruled out a copy with something that this device doesn't know, unless the user
+        // has deleted its header. So the push may replace it.
+        ManifestContents::Unreadable => {
+            tracing::warn!("The manifest in the cloud can't be read; replacing it");
+            if matches!(
+                stored_copy.header,
+                FolderContents::Empty | FolderContents::DamagedHeader
+            ) {
+                // Nobody can open what is in the cloud. Without a header, a device with other keys
+                // would take the folder for its own while the files are uploaded.
+                send_header_before_the_rest(
+                    vault_header,
+                    cloud_transport,
+                    staging_dir,
+                    metadata_store,
+                )
+                .await?;
+            }
+        }
+        ManifestContents::Missing | ManifestContents::Known => {}
     }
 
     let chunks = metadata_store.list_sync_chunks().await?;
@@ -600,13 +624,31 @@ pub async fn push_vault(
         );
     }
 
+    if !successful_uploads.is_empty() {
+        // The upload can take hours, so the keys can have been changed on another device meanwhile.
+        stored_copy = check_folder_before_writing(
+            cloud_transport,
+            staging_dir,
+            vault_header,
+            metadata_store,
+            manifest_key,
+            sqlcipher_key,
+        )
+        .await?;
+    }
+    if stored_copy.header == FolderContents::ReplacedKeys {
+        // Not earlier: until the manifest follows, nobody can open what is in the cloud.
+        send_header_before_the_rest(vault_header, cloud_transport, staging_dir, metadata_store)
+            .await?;
+    }
+
     let new_counter = metadata_store.increment_snapshot_counter().await?;
     metadata_store
         .set_meta("last_synced_at", &now_unix_seconds().to_string())
         .await?;
 
     let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
-    if let Err(source) = upload_manifest_backup(
+    let uploaded = upload_manifest_backup(
         vault_db_path,
         sqlcipher_key,
         &manifest_key_bytes,
@@ -614,24 +656,38 @@ pub async fn push_vault(
         cloud_transport,
         staging_dir,
     )
-    .await
-    {
-        let rollback_result = metadata_store
-            .rollback_snapshot_counter(local_counter)
-            .await;
-        let restore_result = restore_last_synced_at(metadata_store, previous_last_synced_raw).await;
-        return match (rollback_result, restore_result) {
-            (Ok(()), Ok(())) => Err(SyncError::PushManifestBackupFailed { source }),
-            (Err(rollback_error), _) | (_, Err(rollback_error)) => Err(SyncError::RollbackFailed {
-                manifest_error: Box::new(source),
-                rollback_error: Box::new(rollback_error),
-            }),
-        };
-    }
+    .await;
+    let manifest_checksum = match uploaded {
+        Ok(checksum) => checksum,
+        Err(source) => {
+            let rollback_result = metadata_store
+                .rollback_snapshot_counter(local_counter)
+                .await;
+            let restore_result =
+                restore_last_synced_at(metadata_store, previous_last_synced_raw).await;
+            return match (rollback_result, restore_result) {
+                (Ok(()), Ok(())) => Err(SyncError::PushManifestBackupFailed { source }),
+                (Err(rollback_error), _) | (_, Err(rollback_error)) => {
+                    Err(SyncError::RollbackFailed {
+                        manifest_error: Box::new(source),
+                        rollback_error: Box::new(rollback_error),
+                    })
+                }
+            };
+        }
+    };
+    remember_seen_manifest(metadata_store, &manifest_checksum).await;
 
     upload_vault_header(vault_header, cloud_transport, staging_dir)
         .await
         .map_err(|source| SyncError::VaultHeaderUploadFailed { source })?;
+    // The cloud now has everything with the current keys.
+    if let Err(error) = metadata_store
+        .set_meta(PENDING_POST_RECOVERY_PUSH_META_KEY, "0")
+        .await
+    {
+        tracing::warn!(?error, "Failed to note that the cloud has the new keys");
+    }
     drain_pending_deletions(metadata_store, cloud_transport).await?;
 
     Ok(PushReport {
@@ -639,6 +695,24 @@ pub async fn push_vault(
         snapshot_counter_after: new_counter,
         duration_seconds: started.elapsed().as_secs_f64(),
     })
+}
+
+/// Sends the header of a push that replaces other keys, so that devices with those keys are stopped
+/// even if the rest fails.
+///
+/// The vault notes first that the cloud isn't complete until the push has finished.
+async fn send_header_before_the_rest(
+    vault_header: &VaultHeader,
+    cloud_transport: &dyn CloudTransport,
+    staging_dir: &Path,
+    metadata_store: &SqlCipherMetadataStore,
+) -> Result<(), SyncError> {
+    metadata_store
+        .set_meta(PENDING_POST_RECOVERY_PUSH_META_KEY, "1")
+        .await?;
+    upload_vault_header(vault_header, cloud_transport, staging_dir)
+        .await
+        .map_err(|source| SyncError::VaultHeaderUploadFailed { source })
 }
 
 /// Pulls vault blobs described by an already-imported local manifest.
@@ -721,26 +795,6 @@ pub async fn pull_vault(
     })
 }
 
-/// Fails if the cloud folder holds another vault, or if that can't be checked.
-///
-/// Call it before writing to a folder that may be new to this vault. A damaged header is
-/// accepted, because writing a new one repairs it.
-pub(crate) async fn refuse_another_vaults_folder(
-    cloud_transport: &dyn CloudTransport,
-    staging_dir: &Path,
-    vault_id: &str,
-) -> Result<(), SyncError> {
-    match read_cloud_vault_id(cloud_transport, staging_dir).await {
-        Ok(Some(found)) if found != vault_id => Err(SyncError::FolderHasAnotherVault),
-        Ok(_) => Ok(()),
-        Err(VaultHeaderSyncError::Transport(source)) => Err(SyncError::Transport { source }),
-        Err(error) => {
-            tracing::warn!(error = %error, "the vault header in the cloud is damaged; replacing it");
-            Ok(())
-        }
-    }
-}
-
 /// Deletes cloud-side vault blobs plus manifest backup and vault header.
 pub async fn delete_vault_from_cloud(
     cloud_transport: &dyn CloudTransport,
@@ -815,6 +869,7 @@ fn validate_vault_blob_remote_path(path: &str) -> Result<(), SyncError> {
 async fn read_cloud_snapshot_from_probe_db(
     probe_path: &Path,
     sqlcipher_key: &SqlcipherKey,
+    manifest_checksum: String,
 ) -> Result<Option<CloudSnapshotState>, SyncError> {
     let probe_path = probe_path.to_path_buf();
     let sqlcipher_key = sqlcipher_key.with_exposed(SqlcipherKey::from_slice);
@@ -824,6 +879,7 @@ async fn read_cloud_snapshot_from_probe_db(
         Ok(Some(CloudSnapshotState {
             snapshot_counter,
             last_synced_at,
+            manifest_checksum,
         }))
     })
     .await
@@ -938,7 +994,7 @@ async fn restore_last_synced_at(
     }
 }
 
-async fn read_required_u64_meta(
+pub(super) async fn read_required_u64_meta(
     metadata_store: &SqlCipherMetadataStore,
     key: &str,
 ) -> Result<u64, SyncError> {
@@ -1237,11 +1293,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_push_vault_treats_stale_manifest_from_rekey_as_first_push_and_succeeds() {
-        // After a phrase-recovery rekey with no cloud transport, the cloud still holds
-        // a manifest backup encrypted with the old manifest key. push_vault must treat
-        // this as "no valid cloud snapshot" rather than a hard error, so the push
-        // proceeds and overwrites the stale blob.
+    async fn test_push_vault_replaces_a_manifest_it_cannot_read_when_there_is_no_header() {
+        // With a header, the salt in it decides: see the scenario tests for two devices. Without
+        // one, nobody can open what is in the cloud, so the push repairs it.
         let temp = tempdir().expect("tempdir should be created");
         let db_path = temp.path().join("manifest.db");
         let old_key_bytes = [1u8; 32];
@@ -1253,8 +1307,7 @@ mod tests {
         let cloud = MockCloudTransport::new();
         let staging_dir = temp.path();
 
-        // Set up an "old" store and upload a manifest backup under the old key to
-        // simulate what was on cloud before phrase recovery.
+        // A manifest with other keys.
         let old_db_path = temp.path().join("old_manifest.db");
         let old_store = setup_store(&old_db_path, &old_key_bytes)
             .await
@@ -1273,7 +1326,6 @@ mod tests {
         .expect("old manifest upload should succeed");
         drop(old_store);
 
-        // Set up the rekeyed store (new credentials, counter starts at 0).
         let store = setup_store(&db_path, &new_key_bytes)
             .await
             .expect("new store should be created");
@@ -1294,8 +1346,6 @@ mod tests {
         .await
         .expect("staging blob should be written");
 
-        // push_vault must succeed despite the cloud manifest being encrypted with
-        // the old key, treating it as a first push.
         let report = push_vault(
             &db_path,
             &new_sqlcipher_key,
@@ -1308,7 +1358,7 @@ mod tests {
             None,
         )
         .await
-        .expect("push should succeed despite stale cloud manifest");
+        .expect("push should replace the manifest");
 
         assert_eq!(report.blobs_uploaded, 1);
         assert_eq!(report.snapshot_counter_after, 1);

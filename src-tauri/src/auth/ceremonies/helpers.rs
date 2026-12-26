@@ -17,11 +17,14 @@ use crate::auth::kdf::{Argon2Params, derive_master_key_into};
 use crate::auth::session::{SessionKeys, SessionManager};
 use crate::auth::{local_header, staging};
 use crate::crypto::{
-    FileId, FileKey, KeyEncryptionKey, MasterKey, RecoveryKey, SqlcipherKey, VaultId,
+    FileId, FileKey, KeyEncryptionKey, ManifestKey, MasterKey, RecoveryKey, SqlcipherKey, VaultId,
     WrappedFileKey, WrappedMasterKey, unwrap_file_key, unwrap_master_key_from_recovery,
     wrap_file_key,
 };
-use crate::storage::cloud::sync::refuse_another_vaults_folder;
+use crate::storage::cloud::folder_check::{
+    ManifestContents, StoredCopy, check_folder_before_writing, note_key_change,
+    remember_seen_manifest,
+};
 use crate::storage::cloud::vault_header::{Argon2ParametersJson, VaultHeader};
 use crate::storage::cloud::{
     PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, VaultHeaderSyncError, upload_manifest_backup,
@@ -29,26 +32,67 @@ use crate::storage::cloud::{
 };
 use crate::storage::metadata_store::MetadataStore;
 
-/// Fails if the storage folder holds another vault, or if that can't be checked.
+/// Fails if the storage folder holds another vault, or keys or files that this device doesn't know, or
+/// if that can't be checked. Otherwise returns the copy there, or `None` when the vault has no storage.
 ///
 /// Call it before anything changes. Once the database has its new key, stopping would leave
 /// it with another key than the saved vault header, and the vault could not be opened again.
 pub(super) async fn check_storage_folder(
     cloud_transport: &dyn TransportProvider,
+    session_manager: &SessionManager,
     vault_header: &VaultHeader,
-) -> Result<(), AuthenticationError> {
+) -> Result<Option<StoredCopy>, AuthenticationError> {
     if !cloud_transport.is_configured() {
-        return Ok(());
+        return Ok(None);
     }
+    let store = session_manager
+        .get_metadata_store()
+        .await
+        .ok_or(AuthenticationError::SessionNotActive)?;
+    let manifest_key = session_manager
+        .with_manifest_key(|key| ManifestKey::from_secret_box(secret_box_from_array(key)))
+        .await?;
+    let sqlcipher_key = session_manager
+        .with_sqlcipher_key(SqlcipherKey::from_slice)
+        .await?;
     let staging_dir = staging::staging_directory().await?;
-    match refuse_another_vaults_folder(cloud_transport, &staging_dir, &vault_header.vault_id).await
-    {
-        Ok(()) => Ok(()),
+    let checked = check_folder_before_writing(
+        cloud_transport,
+        &staging_dir,
+        vault_header,
+        &store,
+        &manifest_key,
+        &sqlcipher_key,
+    )
+    .await;
+    match checked {
+        Ok(stored_copy) => Ok(Some(stored_copy)),
         Err(SyncError::FolderHasAnotherVault) => Err(AuthenticationError::FolderHasAnotherVault),
+        Err(SyncError::KeysChangedElsewhere) => Err(AuthenticationError::KeysChangedElsewhere),
+        Err(SyncError::KeyChangeUnfinishedElsewhere) => {
+            Err(AuthenticationError::KeyChangeUnfinishedElsewhere)
+        }
+        Err(SyncError::OldKeysSyncedElsewhere) => Err(AuthenticationError::OldKeysSyncedElsewhere),
         Err(error) => {
             tracing::warn!(error = %error, "could not check the storage folder; nothing was changed");
             Err(AuthenticationError::StorageUnreachable)
         }
+    }
+}
+
+/// Like [`check_storage_folder`], before the keys change. Also fails if the cloud has newer files,
+/// because the new manifest backup would remove them from the list there.
+pub(super) async fn check_storage_before_key_change(
+    cloud_transport: &dyn TransportProvider,
+    session_manager: &SessionManager,
+    vault_header: &VaultHeader,
+) -> Result<(), AuthenticationError> {
+    match check_storage_folder(cloud_transport, session_manager, vault_header).await? {
+        Some(StoredCopy {
+            manifest: ManifestContents::Newer(_),
+            ..
+        }) => Err(AuthenticationError::CloudHasNewerFiles),
+        _ => Ok(()),
     }
 }
 
@@ -441,11 +485,15 @@ impl From<AuthenticationError> for KeyChangeFailure {
 
 /// Gives the vault its new keys: the database and the header saved on this computer.
 ///
+/// `replaced_salts` has the salt of the current keys, and others that the vault may not know yet.
+/// The vault remembers them, see [`crate::storage::cloud::folder_check`].
+///
 /// The vault can be opened wherever this stops, see [`local_header`].
 pub(super) async fn change_vault_keys(
     vault_db_path: &Path,
     current_keys: &SessionKeys,
     new_keys: &SessionKeys,
+    replaced_salts: &[String],
     new_header: &VaultHeader,
     vault_id: &VaultId,
 ) -> Result<(), KeyChangeFailure> {
@@ -462,10 +510,18 @@ pub(super) async fn change_vault_keys(
     let new_kek = key_encryption_key_from_array(new_keys.key_encryption_key.expose());
     let new_sqlcipher = SqlcipherKey::from_slice(new_keys.sqlcipher_key.expose());
     let vault_id_bytes = *vault_id.as_bytes();
+    let replaced_salts = replaced_salts.to_vec();
     let database_path = vault_db_path.to_path_buf();
     let result = tokio::task::spawn_blocking(move || {
         let result = open_sqlcipher(&database_path, &current_sqlcipher).and_then(|conn| {
-            rekey_vault_db(conn, &current_kek, &new_kek, &new_sqlcipher, vault_id_bytes)
+            rekey_vault_db(
+                conn,
+                &current_kek,
+                &new_kek,
+                &new_sqlcipher,
+                &replaced_salts,
+                vault_id_bytes,
+            )
         });
         // SQLCipher doesn't report a commit that failed, so only the file itself can tell.
         if crate::storage::sqlcipher::open_sqlcipher(&database_path, &new_sqlcipher).is_ok() {
@@ -518,8 +574,9 @@ pub(super) async fn database_opens_with(vault_db_path: &Path, keys: &SessionKeys
 
 /// Sends the header and the manifest backup with the new keys to the cloud.
 ///
-/// The keys are already changed on this computer, so a failed upload is not an error. It is noted
-/// in the vault instead, and the next sync repairs the cloud.
+/// The keys are already changed on this computer, so a failed upload is not an error. The vault has
+/// noted that the cloud needs the new keys, and the next sync repairs it. The same goes for keys from
+/// another device in the cloud: they are left alone, and the next sync tells the user.
 ///
 /// Returns whether the cloud has the new keys, so the user can be asked to sync if it doesn't.
 pub(super) async fn upload_changed_keys(
@@ -538,7 +595,9 @@ pub(super) async fn upload_changed_keys(
             vault_id,
         )
         .await;
-    note_cloud_keys(session_manager, cloud_has_new_keys).await;
+    if cloud_has_new_keys {
+        note_cloud_keys(session_manager, true).await;
+    }
     cloud_has_new_keys
 }
 
@@ -565,6 +624,13 @@ async fn try_upload_changed_keys(
         tracing::warn!("Could not prepare the upload of the new keys; next sync will repair");
         return false;
     };
+    if let Err(error) = check_storage_folder(cloud_transport, session_manager, vault_header).await {
+        tracing::warn!(
+            error = %error,
+            "The new keys may not be sent to the cloud; next sync tries again"
+        );
+        return false;
+    }
     if let Err(error) = upload_vault_header(vault_header, cloud_transport, &staging_dir).await {
         tracing::warn!(
             ?error,
@@ -572,7 +638,7 @@ async fn try_upload_changed_keys(
         );
         return false;
     }
-    if let Err(error) = upload_manifest_backup(
+    let uploaded = upload_manifest_backup(
         vault_db_path,
         &sqlcipher_key,
         &manifest_key,
@@ -580,27 +646,20 @@ async fn try_upload_changed_keys(
         cloud_transport,
         &staging_dir,
     )
-    .await
-    {
-        tracing::warn!(
-            ?error,
-            "Failed to upload the manifest backup with the new keys; next sync will repair"
-        );
-        return false;
-    }
-    true
-}
-
-/// Returns whether the vault has noted that the cloud may still have the old keys.
-pub(super) async fn cloud_may_have_old_keys(session_manager: &SessionManager) -> bool {
-    let Some(store) = session_manager.get_metadata_store().await else {
-        return false;
-    };
-    match store.get_meta(PENDING_POST_RECOVERY_PUSH_META_KEY).await {
-        Ok(value) => value.as_deref() == Some("1"),
-        Err(error) => {
-            tracing::warn!(?error, "Failed to read whether the cloud has the new keys");
+    .await;
+    match uploaded {
+        Ok(checksum) => {
+            if let Some(store) = session_manager.get_metadata_store().await {
+                remember_seen_manifest(&store, &checksum).await;
+            }
             true
+        }
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "Failed to upload the manifest backup with the new keys; next sync will repair"
+            );
+            false
         }
     }
 }
@@ -629,6 +688,7 @@ fn rekey_vault_db(
     current_kek: &KeyEncryptionKey,
     new_kek: &KeyEncryptionKey,
     new_sqlcipher: &SqlcipherKey,
+    replaced_salts: &[String],
     vault_id_bytes: [u8; 16],
 ) -> Result<(), AuthenticationError> {
     conn.execute_batch("BEGIN IMMEDIATE;")
@@ -737,6 +797,8 @@ fn rekey_vault_db(
             )
             .map_err(|_| AuthenticationError::InvalidCredentials)?;
         }
+        note_key_change(&conn, replaced_salts)
+            .map_err(|_| AuthenticationError::InvalidCredentials)?;
         Ok(())
     })();
     match transaction_result {

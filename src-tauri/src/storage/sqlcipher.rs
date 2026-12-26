@@ -681,6 +681,7 @@ impl SqlCipherMetadataStore {
             if rows_changed == 0 {
                 return Err(StorageError::NotFound);
             }
+            crate::storage::cloud::folder_check::forget_seen_manifest(&tx)?;
             tx.commit().map_err(StorageError::from_rusqlite)?;
             Ok(())
         })

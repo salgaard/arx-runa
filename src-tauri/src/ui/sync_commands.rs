@@ -18,14 +18,17 @@ use crate::storage::cloud::destination_session::{
     destroy_session_rclone_conf, get_primary_destination, list_destination_sessions,
     set_primary_destination,
 };
+use crate::storage::cloud::folder_check::{
+    check_backup_before_writing, check_folder_before_writing, note_fetched_copy,
+};
 use crate::storage::cloud::manifest_backup::{download_manifest_backup, upload_manifest_backup};
 use crate::storage::cloud::remote_path::validate_remote_name;
-use crate::storage::cloud::sync::{drain_pending_deletions, refuse_another_vaults_folder};
+use crate::storage::cloud::sync::drain_pending_deletions;
 use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::vault_header_io::upload_vault_header;
 use crate::storage::cloud::{
-    CloudEndpoint, CloudTransport, DestinationSessionPublic, PENDING_POST_RECOVERY_PUSH_META_KEY,
-    PushReport, RcloneTransport, SyncConfig, pull_vault, push_vault,
+    CloudEndpoint, CloudTransport, DestinationSessionPublic, PushReport, RcloneTransport,
+    SyncConfig, pull_vault, push_vault,
 };
 use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::metadata_store::MetadataStore;
@@ -91,7 +94,7 @@ pub(crate) async fn push_active_vault(
         .map_err(IpcError::from)?;
     }
 
-    let push_report = push_vault(
+    push_vault(
         db_path,
         &sqlcipher_key,
         &manifest_key,
@@ -103,15 +106,7 @@ pub(crate) async fn push_active_vault(
         Some(progress_fn),
     )
     .await
-    .map_err(IpcError::from)?;
-
-    // This push reconciled the cloud snapshot under the current key, so any
-    // pending post-recovery repair is now satisfied.
-    if let Err(error) = db.set_meta(PENDING_POST_RECOVERY_PUSH_META_KEY, "0").await {
-        tracing::warn!(?error, "Failed to clear post-recovery push flag after push");
-    }
-
-    Ok(push_report)
+    .map_err(IpcError::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -624,6 +619,9 @@ pub async fn recover_from_cloud(
         .map_err(|_| IpcError::NotFound("Vault header not found".into()))?;
     let vault_header: VaultHeader = serde_json::from_slice(&header_bytes)
         .map_err(|_| IpcError::InternalError("An error occurred".into()))?;
+    vault_header
+        .validate_structure()
+        .map_err(|_| IpcError::InternalError("An error occurred".into()))?;
     let vault_id = vault_header.vault_id;
 
     let db_path = vault_db_path(&vault_id);
@@ -644,7 +642,7 @@ pub async fn recover_from_cloud(
         .map_err(|_| IpcError::InternalError("An error occurred".into()))
         .map(VaultId::from_uuid)?;
 
-    download_manifest_backup(
+    let manifest_checksum = download_manifest_backup(
         &*cloud_transport,
         &staging_dir,
         &manifest_key_bytes,
@@ -662,6 +660,7 @@ pub async fn recover_from_cloud(
     let new_store = SqlCipherMetadataStore::open(&db_path, &key_bytes)
         .await
         .map_err(IpcError::from)?;
+    note_fetched_copy(&new_store, &manifest_checksum).await;
 
     let progress_fn = {
         let progress = progress.clone();
@@ -723,14 +722,31 @@ pub async fn pull_and_reconcile(
         .active_vault_id()
         .await
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let (vault_id, vault_db_path, _) = resolve_vault_by_id(&vault_id)?;
+    let (vault_id, vault_db_path, header_path) = resolve_vault_by_id(&vault_id)?;
 
     let staging_dir = vault_staging_dir(&vault_id);
     let probe_path = staging_dir.join("probe-reconcile.db");
 
-    // Quick liveness check.
-    if state.session_manager.get_metadata_store().await.is_none() {
-        return Err(IpcError::VaultLocked("Vault is locked".into()));
+    let vault_header = read_current_header(&header_path).await?;
+    let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
+    let manifest_key = extract_manifest_key(&state.session_manager).await?;
+    {
+        let db_store = state
+            .session_manager
+            .get_metadata_store()
+            .await
+            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+        // Nothing is written here, but with other keys in the cloud nothing can be read either.
+        let cloud_transport = state.cloud_transport.read().await.clone();
+        check_folder_before_writing(
+            &*cloud_transport,
+            &staging_dir,
+            &vault_header,
+            &db_store,
+            &manifest_key,
+            &sqlcipher_key,
+        )
+        .await?;
     }
 
     // Capture locally pending state before the DB is replaced so re-insertion
@@ -745,8 +761,6 @@ pub async fn pull_and_reconcile(
     };
 
     let cloud_transport = state.cloud_transport.read().await.clone();
-    let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
-    let manifest_key = extract_manifest_key(&state.session_manager).await?;
     let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
 
     let _ = progress.send(SyncProgressUpdate {
@@ -762,7 +776,7 @@ pub async fn pull_and_reconcile(
         .map_err(|_| IpcError::InternalError("An error occurred".into()))
         .map(VaultId::from_uuid)?;
 
-    download_manifest_backup(
+    let manifest_checksum = download_manifest_backup(
         &*cloud_transport,
         &staging_dir,
         &manifest_key_bytes,
@@ -846,6 +860,7 @@ pub async fn pull_and_reconcile(
     let new_db = SqlCipherMetadataStore::open(&vault_db_path, &sqlcipher_key_bytes)
         .await
         .map_err(IpcError::from)?;
+    note_fetched_copy(&new_db, &manifest_checksum).await;
     state
         .session_manager
         .replace_metadata_store(Some(Arc::new(new_db)))
@@ -932,6 +947,7 @@ pub async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, I
 pub(crate) async fn copy_vault_to_new_primary(
     primary_transport: &dyn CloudTransport,
     new_transport: &dyn CloudTransport,
+    metadata_store: &SqlCipherMetadataStore,
     all_blob_names: &[String],
     db_path: &std::path::Path,
     sqlcipher_key: &SqlcipherKey,
@@ -942,7 +958,7 @@ pub(crate) async fn copy_vault_to_new_primary(
     progress: &Channel<MigrationProgress>,
 ) -> Result<Vec<String>, IpcError> {
     // First, so that a refused move has not downloaded or changed anything.
-    refuse_another_vaults_folder(new_transport, staging_dir, &vault_header.vault_id).await?;
+    check_backup_before_writing(new_transport, staging_dir, vault_header, metadata_store).await?;
 
     let blobs_total = all_blob_names.len() as u32;
 
@@ -1087,6 +1103,7 @@ pub async fn migrate_vault(
     let copied = copy_vault_to_new_primary(
         &*primary_transport,
         &new_transport,
+        db,
         &all_blob_names,
         &db_path,
         &sqlcipher_key,

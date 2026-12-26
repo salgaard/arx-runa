@@ -443,6 +443,90 @@ impl VaultOnDisk {
         unlock_vault(password, key_file_path, &self.header_path, &session).await?;
         Ok(session)
     }
+
+    /// Syncs the vault with `cloud`, using the keys of the open session.
+    pub(crate) async fn sync_with(
+        &self,
+        cloud: &dyn CloudTransport,
+    ) -> Result<crate::storage::PushReport, crate::storage::SyncError> {
+        let store = self.open_store().await;
+        let staging_dir = self.directory.join("staging");
+        crate::storage::push_vault(
+            &self.vault_db_path,
+            &self.sqlcipher_key().await,
+            &self.manifest_key().await,
+            &store,
+            cloud,
+            &self.saved_header(),
+            &staging_dir,
+            &crate::storage::SyncConfig::default(),
+            None,
+        )
+        .await
+    }
+
+    /// Returns the open database.
+    pub(crate) async fn open_store(&self) -> Arc<crate::storage::SqlCipherMetadataStore> {
+        self.session
+            .get_metadata_store()
+            .await
+            .expect("the vault must be open")
+    }
+
+    /// Returns the key of the database in the open session.
+    pub(crate) async fn sqlcipher_key(&self) -> SqlcipherKey {
+        self.session
+            .with_sqlcipher_key(SqlcipherKey::from_slice)
+            .await
+            .expect("the vault must be open")
+    }
+
+    /// Returns the key of the manifest backup in the open session.
+    pub(crate) async fn manifest_key(&self) -> crate::crypto::ManifestKey {
+        self.session
+            .with_manifest_key(|key| crate::crypto::ManifestKey::from_bytes(*key))
+            .await
+            .expect("the vault must be open")
+    }
+
+    /// Fetches the vault from the cloud on a second device, and opens it there with
+    /// [`TEST_PASSWORD`] and the same key file. The vault must have been synced.
+    pub(crate) async fn fetch_on_second_device(&self) -> VaultOnDisk {
+        let directory = temp_dir().keep();
+        let vault_db_path = directory.join("vault.db");
+        let header_path = directory.join("vault-header.json");
+        let key_file_path = self.key_file_path.as_ref().map(|path| {
+            let copy = directory.join("first.key");
+            std::fs::copy(path, &copy).expect("the key file must be copied");
+            copy
+        });
+        self.cloud
+            .download_blob(VAULT_HEADER_BLOB_NAME, &header_path)
+            .await
+            .expect("the cloud must have a header");
+        let session = test_session_manager();
+        let key_source = key_file_path.clone().map(crate::auth::FileKeySource::new);
+        recover_vault(
+            RecoverVaultRequest {
+                password_bytes: TEST_PASSWORD,
+                key_source: key_source.as_ref().map(|source| source as _),
+                vault_db_path: vault_db_path.clone(),
+            },
+            &session,
+            &self.cloud,
+        )
+        .await
+        .expect("the vault must be fetched");
+        VaultOnDisk {
+            directory,
+            vault_db_path,
+            header_path,
+            key_file_path,
+            cloud: self.cloud.clone(),
+            session,
+            vault_id: self.vault_id,
+        }
+    }
 }
 
 /// Creates a vault in the app's own (test) folder.

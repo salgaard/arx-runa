@@ -11,6 +11,7 @@ use crate::auth::kdf::Argon2Params;
 use crate::auth::key_source::FileKeySource;
 use crate::auth::local_header::{self, OtherHeader};
 use crate::auth::session::SessionManager;
+use crate::storage::cloud::folder_check::remember_replaced_salt;
 use crate::storage::cloud::vault_header::VaultHeader;
 
 /// Reads the vault header at `header_path`, derives keys from `password_utf8_bytes`
@@ -71,7 +72,14 @@ pub async fn unlock_vault(
         .await
         {
             Ok(()) => {
-                finish_interrupted_change(header_path, other, key_source, session_manager).await;
+                finish_interrupted_change(
+                    header_path,
+                    &header.argon2_salt,
+                    other,
+                    key_source,
+                    session_manager,
+                )
+                .await;
                 return Ok(header.vault_id);
             }
             Err(AuthenticationError::InvalidCredentials) => {}
@@ -112,6 +120,7 @@ async fn authenticate_with_header(
 /// Puts the header that opened the database in place, and notes that the cloud needs it too.
 async fn finish_interrupted_change(
     header_path: &Path,
+    replaced_salt: &str,
     mut other: OtherHeader,
     key_source: Option<&FileKeySource>,
     session_manager: &SessionManager,
@@ -123,6 +132,12 @@ async fn finish_interrupted_change(
     {
         other.header.key_file_blake3 =
             Some(hex::encode(blake3::hash(key_file.as_slice()).as_bytes()));
+    }
+    // Before the old header is replaced, because an older version hasn't saved its salt.
+    if let Some(store) = session_manager.get_metadata_store().await
+        && let Err(error) = remember_replaced_salt(&store, replaced_salt).await
+    {
+        tracing::warn!(?error, "Failed to save the salt of the old keys");
     }
     if let Err(error) = local_header::adopt_header(header_path, &other).await {
         tracing::warn!(

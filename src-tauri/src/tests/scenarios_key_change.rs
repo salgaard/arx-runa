@@ -9,15 +9,15 @@ use crate::auth::ceremonies::test_support::*;
 use crate::auth::local_header::{replace_header, save_next_header};
 use crate::auth::{
     Argon2MigrationIntent, AuthenticationError, ChangePasswordRequest, FileKeySource,
-    RecoverWithPhraseRequest, RotateKeyFileRequest, SetupRecoveryRequest, Tier, change_password,
-    recover_with_phrase, rotate_key_file, setup_recovery,
+    RecoverWithPhraseRequest, RotateKeyFileRequest, SessionManager, SetupRecoveryRequest, Tier,
+    change_password, recover_with_phrase, rotate_key_file, setup_recovery,
 };
 use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{CloudTransport, CloudTransportError};
 
 /// Storage that can be reached and is empty, but where every upload fails.
 #[derive(Debug)]
-struct FullCloud;
+pub(super) struct FullCloud;
 
 #[async_trait]
 impl CloudTransport for FullCloud {
@@ -47,7 +47,7 @@ impl CloudTransport for FullCloud {
 }
 
 /// Changes the vault's password from [`TEST_PASSWORD`] to [`TEST_NEW_PASSWORD`].
-async fn change_test_password(
+pub(super) async fn change_test_password(
     vault: &VaultOnDisk,
     cloud: &dyn CloudTransport,
     recovery_phrase: Option<&[u8]>,
@@ -72,7 +72,7 @@ async fn change_test_password(
 }
 
 /// Changes the vault's key file to the returned one.
-async fn rotate_test_key_file(
+pub(super) async fn rotate_test_key_file(
     vault: &VaultOnDisk,
     cloud: &dyn CloudTransport,
 ) -> (std::path::PathBuf, Result<bool, AuthenticationError>) {
@@ -99,7 +99,7 @@ async fn rotate_test_key_file(
 }
 
 /// Returns the vault header that is in the cloud.
-async fn vault_header_in(cloud: &dyn CloudTransport) -> VaultHeader {
+pub(super) async fn vault_header_in(cloud: &dyn CloudTransport) -> VaultHeader {
     let directory = temp_dir();
     let path = directory.path().join("header.json");
     cloud
@@ -111,7 +111,7 @@ async fn vault_header_in(cloud: &dyn CloudTransport) -> VaultHeader {
 }
 
 /// Gives the vault a recovery phrase.
-async fn set_up_test_recovery(
+pub(super) async fn set_up_test_recovery(
     vault: &VaultOnDisk,
     current_password: &[u8],
 ) -> Result<zeroize::Zeroizing<String>, AuthenticationError> {
@@ -134,7 +134,10 @@ async fn set_up_test_recovery(
 
 /// Puts the saved headers back to how they are if the app stops when the database has its new
 /// key, but the new header isn't in place yet. Returns the new header.
-async fn undo_the_last_step(vault: &VaultOnDisk, old_header: &VaultHeader) -> VaultHeader {
+pub(super) async fn undo_the_last_step(
+    vault: &VaultOnDisk,
+    old_header: &VaultHeader,
+) -> VaultHeader {
     let new_header = vault.saved_header();
     replace_header(&vault.header_path, old_header)
         .await
@@ -339,10 +342,22 @@ async fn test_recover_with_phrase_after_a_stop_before_the_new_header_is_in_place
 }
 
 /// Recovers a vault that is on the computer, with a new key file at `new_key_file_path`.
-async fn recover_test_vault(
+pub(super) async fn recover_test_vault(
     vault: &VaultOnDisk,
     phrase: &str,
     new_key_file_path: std::path::PathBuf,
+) -> Result<(), AuthenticationError> {
+    let session = test_session_manager();
+    recover_test_vault_with(vault, phrase, new_key_file_path, &session, &vault.cloud).await
+}
+
+/// Like [`recover_test_vault`], with this session and cloud.
+pub(super) async fn recover_test_vault_with(
+    vault: &VaultOnDisk,
+    phrase: &str,
+    new_key_file_path: std::path::PathBuf,
+    session: &SessionManager,
+    cloud: &dyn CloudTransport,
 ) -> Result<(), AuthenticationError> {
     recover_with_phrase(
         RecoverWithPhraseRequest {
@@ -354,8 +369,8 @@ async fn recover_test_vault(
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
             vault_header: Some(vault.saved_header()),
         },
-        &test_session_manager(),
-        &vault.cloud,
+        session,
+        cloud,
     )
     .await
     .map(|_| ())
@@ -427,7 +442,8 @@ async fn test_change_password_with_a_header_that_does_not_fit_keeps_the_waiting_
         .expect("the password must change");
     undo_the_last_step(&vault, &old_header).await;
 
-    let result = change_test_password(&vault, &vault.cloud, None).await;
+    // The header in the cloud would stop the change earlier, so use storage without one.
+    let result = change_test_password(&vault, &FullCloud, None).await;
     vault.session.lock().await;
 
     assert!(matches!(

@@ -88,6 +88,10 @@ pub async fn download_vault_header(
     policy: VaultHeaderTrustPolicy<'_>,
 ) -> Result<VaultHeader, VaultHeaderSyncError> {
     let temp_path = staging_dir.join(VAULT_HEADER_DOWNLOAD_STAGING_FILE_NAME);
+    // A file from an interrupted download could be taken for what the cloud holds now.
+    remove_staging_file_if_present(&temp_path)
+        .await
+        .map_err(|error| VaultHeaderSyncError::StagingIo(error.to_string()))?;
     if let Err(error) = cloud_transport
         .download_blob(VAULT_HEADER_BLOB_NAME, &temp_path)
         .await
@@ -101,9 +105,15 @@ pub async fn download_vault_header(
         return Err(VaultHeaderSyncError::Transport(error));
     }
 
+    // For bucket storage, rclone reports no error when the file isn't there.
     let bytes = tokio::fs::read(&temp_path)
         .await
-        .map_err(|error| VaultHeaderSyncError::StagingIo(error.to_string()));
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                VaultHeaderSyncError::Transport(CloudTransportError::NotFound)
+            }
+            _ => VaultHeaderSyncError::StagingIo(error.to_string()),
+        });
     let cleanup_result = remove_staging_file_if_present(&temp_path).await;
     if let Err(cleanup_error) = cleanup_result {
         tracing::warn!(
@@ -674,6 +684,60 @@ mod tests {
             read_cloud_vault_id(&cloud, staging.path()).await.unwrap(),
             Some(header.vault_id)
         );
+    }
+
+    /// Bucket storage, such as Backblaze B2: rclone reports no error for a file that isn't there.
+    #[derive(Debug)]
+    struct EmptyBucket;
+
+    #[async_trait]
+    impl CloudTransport for EmptyBucket {
+        async fn upload_blob(&self, _: &Path, _: &str) -> Result<(), CloudTransportError> {
+            Ok(())
+        }
+
+        async fn download_blob(&self, _: &str, _: &Path) -> Result<(), CloudTransportError> {
+            Ok(())
+        }
+
+        async fn delete_blob(&self, _: &str) -> Result<(), CloudTransportError> {
+            Ok(())
+        }
+
+        async fn list_blobs(&self, _: &str) -> Result<Vec<String>, CloudTransportError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_download_vault_header_from_an_empty_bucket_is_not_found() {
+        let staging = tempdir().unwrap();
+        // Left behind by a download that was interrupted. It isn't what the bucket holds.
+        let left_behind = staging.path().join(VAULT_HEADER_DOWNLOAD_STAGING_FILE_NAME);
+        std::fs::write(
+            &left_behind,
+            serde_json::to_vec(&sample_tier_one_header()).unwrap(),
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            let result = download_vault_header(
+                &EmptyBucket,
+                staging.path(),
+                VaultHeaderTrustPolicy::Bootstrap,
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(VaultHeaderSyncError::Transport(
+                        CloudTransportError::NotFound
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -7,12 +7,11 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use super::destination_session::list_destination_sessions;
+use super::folder_check::{FolderContents, check_backup_before_writing};
 use super::manifest_backup::{MANIFEST_BACKUP_BLOB_NAME, upload_manifest_backup};
 use super::sync::{SyncError, pending_blob_path};
 use super::vault_header::VaultHeader;
-use super::vault_header_io::{
-    VAULT_HEADER_BLOB_NAME, VaultHeaderSyncError, read_cloud_vault_id, upload_vault_header,
-};
+use super::vault_header_io::{VAULT_HEADER_BLOB_NAME, upload_vault_header};
 use super::{CloudTransport, CloudTransportError};
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::error::StorageError;
@@ -191,8 +190,9 @@ async fn delete_removed_blobs(
 ///
 /// # Errors
 ///
-/// [`SyncError::FolderHasAnotherVault`] if the folder holds another vault, and
-/// [`SyncError::Storage`] if the queue can't be read or changed.
+/// [`SyncError::FolderHasAnotherVault`] if the folder holds another vault,
+/// [`SyncError::BackupHasUnknownKeys`] if it holds this vault with keys that this device doesn't
+/// know, and [`SyncError::Storage`] if the queue can't be read or changed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_to_destination(
     destination_id: &str,
@@ -213,25 +213,38 @@ pub(crate) async fn sync_to_destination(
     let mut counts = BackupCounts::default();
 
     // Everything below writes to the folder, and a mirror also deletes what isn't in this
-    // vault. So stop if the folder holds another vault.
-    let folder_owner = read_cloud_vault_id(destination_transport, staging_dir).await;
-    if let Ok(Some(found)) = &folder_owner
-        && *found != vault_id.to_uuid().to_string()
+    // vault. So stop if the folder holds another vault, or newer keys from another device.
+    let folder_contents = match check_backup_before_writing(
+        destination_transport,
+        staging_dir,
+        vault_header,
+        metadata_store,
+    )
+    .await
     {
-        return Err(SyncError::FolderHasAnotherVault);
-    }
-    if let Err(error) = &folder_owner {
-        tracing::warn!(destination_id, error = %error, "could not check whose vault the backup folder holds");
-    }
+        Err(error @ (SyncError::FolderHasAnotherVault | SyncError::BackupHasUnknownKeys)) => {
+            // Without this, the backup would be shown as in sync.
+            metadata_store
+                .record_backup_failure(VAULT_HEADER_BLOB_NAME, destination_id)
+                .await?;
+            return Err(error);
+        }
+        Err(error) => {
+            tracing::warn!(destination_id, error = %error, "could not check whose vault the backup folder holds");
+            Err(error)
+        }
+        contents => contents,
+    };
     // A folder that can't be checked only gets new blobs: nothing in it is replaced or deleted.
     // A damaged header is replaced, because that repairs the backup.
-    let may_replace = !matches!(folder_owner, Err(VaultHeaderSyncError::Transport(_)));
-    let may_delete = mirror_mode && folder_owner.is_ok();
+    let may_replace = folder_contents.is_ok();
+    let may_delete =
+        mirror_mode && may_replace && !matches!(folder_contents, Ok(FolderContents::DamagedHeader));
 
     // An empty backup and a drive that isn't connected look the same. Only the backup takes the
     // header, and for the drive it would be wrong to download the whole vault.
-    let first_header = match folder_owner {
-        Ok(None) => {
+    let first_header = match folder_contents {
+        Ok(FolderContents::Empty) => {
             Some(upload_vault_header(vault_header, destination_transport, staging_dir).await)
         }
         _ => None,
@@ -334,17 +347,21 @@ pub(crate) async fn sync_to_destination(
             metadata_store,
             destination_id,
             MANIFEST_BACKUP_BLOB_NAME,
-            result,
+            result.map(|_| ()),
             &mut counts,
         )
         .await?;
     }
     let header_result = match first_header {
-        Some(result) => result,
+        Some(result) => result.map_err(|error| error.to_string()),
         None if may_replace => {
-            upload_vault_header(vault_header, destination_transport, staging_dir).await
+            upload_vault_header(vault_header, destination_transport, staging_dir)
+                .await
+                .map_err(|error| error.to_string())
         }
-        None => folder_owner.map(|_| ()),
+        None => folder_contents
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
     };
     save_result(
         metadata_store,
@@ -372,11 +389,16 @@ pub(crate) async fn sync_to_destination(
 ///
 /// Files that still wait on this computer don't count, because the next sync uploads them to
 /// whatever the primary storage is then.
+///
+/// Fails if the folder holds another vault, or this vault with keys that this device doesn't know.
 pub(crate) async fn count_files_missing_from_backup(
     metadata_store: &SqlCipherMetadataStore,
     staging_dir: &Path,
     backup_transport: &dyn CloudTransport,
+    vault_header: &VaultHeader,
 ) -> Result<u32, SyncError> {
+    check_backup_before_writing(backup_transport, staging_dir, vault_header, metadata_store)
+        .await?;
     let mut missing = HashSet::new();
     for blob in metadata_store.list_sync_chunks().await? {
         if !tokio::fs::try_exists(&pending_blob_path(staging_dir, &blob.blob_name)).await? {

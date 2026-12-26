@@ -67,6 +67,18 @@ _This describes ongoing use on a device that already has a local vault state (ma
 3. If accepted: Arx Runa runs `pull_and_reconcile`, downloads the latest manifest from cloud replacing the local copy, then retries sync
 4. If declined: Arx Runa shows a persistent banner "Working with stale manifest — conflicts possible"; user can pull at any time via the banner
 
+### Password or Key File Changed on Another Device
+
+**Trigger**: The password or key file was changed on Device A (or the vault was recovered there), and Device B still has the old one
+
+**Steps**:
+1. User syncs, pulls or changes the password on Device B
+2. Arx Runa sees that the cloud has keys that this vault never had, and stops. Nothing is changed in the cloud
+3. Arx Runa says that the cloud has the vault with another password or key file, and what to do (see [Cloud Sync](../how-it-works/cloud-sync.md))
+4. User syncs Device A, saves the files that were added on Device B lately, deletes the vault from Device B in Settings, and fetches it again with the new password or key file (see [First Time on This Device](#first-time-on-this-device))
+
+If Device B synced new files before the change on Device A reached the cloud, Device A is stopped too. The user then chooses which copy to keep (see [Cloud Sync](../how-it-works/cloud-sync.md)).
+
 ### Concurrent Edit Conflict
 
 **Trigger**: Same file was edited on two devices before either pushed
