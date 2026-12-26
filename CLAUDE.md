@@ -6,7 +6,7 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 - Never write unencrypted sensitive data to disk
 - `docs/architecture/design-invariants.md` has the rules the code must always follow
 - Finish what you start: no TODOs and no "deferred" parts. The project is in its final stage, so the work is fixing errors and hardening.
-- No abbreviations in names: `chunk_index` not `chunk_idx`. Rust keywords and acronyms (AEAD, KDF, HKDF) exempt.
+- No abbreviations in names: `chunk_index` not `chunk_idx`. Rust keywords, acronyms (AEAD, KDF, HKDF) and `db`, `conn` and `tx` are fine.
 - Targets Win/macOS/Linux; preserve behavior across all three; platform-specific code requires equivalent or documented limitation
 
 ## Working on your own
@@ -14,6 +14,7 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 - Work on a local branch from `master`, and leave the changes uncommitted. Don't commit, push or open pull requests: the user reads the changes first and does all three. The exception is `/release`. Merge to `master` only in `/release` or when the user says so.
 - Never push a version tag outside `/release`: it publishes the app to users.
 - Stay on the task. Write other problems and doubts you find in `docs/known-issues.md` instead of fixing them, and tell the user directly if one can lose data. Problems in your own change get fixed, not listed.
+- Fixing something in a command file (`src-tauri/src/ui/*_commands.rs`)? First move the logic you need to change to `auth`, `storage` or `sharing`, without changing what it does. Then fix it there, with a scenario test. Move only what the fix touches. Issue 61 in `docs/known-issues.md` has the plan.
 - A bug fix starts with a test that fails. All tests pass before you say you're done (about 1.5 minutes).
 - After a change to the window, look at it with `run-app`.
 
@@ -21,7 +22,6 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 - Always correct: `docs/how-it-works`, `docs/use-cases`, `docs/guides`, `docs/download.md`, `docs/known-issues.md`, `docs/architecture/design-invariants.md` and `.claude/rules`. If a change makes one of them wrong, fix it in the same change.
 - History, not updated: everything else in `docs/`. It explains why things are as they are. If it disagrees with the code, the code is right. A big new decision gets a new, short record in `docs/architecture-decisions`.
 - `docs/known-issues.md` lists every known bug and improvement. Check it before looking into a bug. Don't start anything under "Ideas for later" unless asked.
-- "The report" / "rapporten" is `docs/report/arx-runa-bachelorrapport.md`. It is handed in: read it, but don't change it.
 
 ## Commands
 Run from the repo root. Without `--workspace`, cargo skips the whole backend (`src-tauri`).

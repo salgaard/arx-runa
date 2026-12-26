@@ -13,11 +13,10 @@ paths:
 - Session: read key file once at start; hold derived keys in mlocked memory; timeout = zeroize all keys then drop; never persist to disk
 - Check session state before any session-scoped work; re-auth while `Active` returns `SessionAlreadyActive` — call `lock()` first
 - `reset_timer()` must be called by IPC dispatcher on every Tauri command invocation while session is `Active`
-- Long-running ops: `let _guard = session_manager.begin_operation();` — `lock()` waits for counter to reach zero before zeroizing
+- Long operations hold `let _guard = session_manager.begin_operation();`, so the automatic lock waits for them. The lock button must not wait for a whole transfer: only key changes finish first, while sync, backup, upload and download stop between two blobs. The code can't stop them yet, so don't add the guard to a transfer without that: see issue 58 in `docs/known-issues.md`
 - `SessionEvent` must never contain secret material
 - Auth backoff: delay = min(30s, 2^(attempts-1) s) before returning `InvalidCredentials`; counts consecutive failures after KDF derivation; resets on successful session installation
 - Key accessor methods invoke closures under session read lock — no key buffer may escape the closure
 - Errors: `InvalidCredentials` (wrong password or key file — caller cannot distinguish); `KeyFileNotFound` (no 32-byte file matches vault header BLAKE3 hash — does not reveal password status); other: `MemoryLockFailed`, `VaultHeaderInvalid`, `InvalidRecoveryPhrase`, `NoRecoverySlot`, `SessionAlreadyActive`, `KeyChangeUnfinished` (a header with other keys is waiting; unlocking finishes the change), `SyncNeeded` (the cloud may still have the old keys)
 - Never log key file contents or derived keys
-- Traits: `KeySource`: `read_key() -> Result<Zeroizing<[u8; 32]>, KeySourceError>`; `DeviceMonitor`: `watch() -> Pin<Box<dyn Stream<Item = DeviceEvent> + Send>>`
 - Ceremony and recovery slot rules: see auth-ceremonies.md (loads automatically on src-tauri/src/auth/ceremonies/**)

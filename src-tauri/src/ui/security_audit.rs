@@ -324,6 +324,101 @@ mod security_audit {
         );
     }
 
+    /// Verifies that a copy of a key is always in `Zeroizing`, which wipes it from memory.
+    ///
+    /// Finds the three ways the code copies a key out of its protected wrapper. Tests may
+    /// make plain copies.
+    #[test]
+    fn test_key_copies_in_production_code_are_zeroized() {
+        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let plain_copy = regex::Regex::new(concat!(
+            r"with_exposed\(\|(\w+)\| \*\w+\)",
+            r"|\*[\w.]+\.expose\(\)",
+            r"|with_\w+_key\(\|\w+\| \{\s*let mut \w+ = \[0u8; 32\]",
+        ))
+        .expect("pattern must be valid");
+
+        let mut checked_copies = 0;
+        let mut violations = Vec::new();
+        for (path, content) in collect_rs_source(&source_dir) {
+            let is_test_file = path.components().any(|part| part.as_os_str() == "tests")
+                || path.ends_with("test_support.rs")
+                || path.ends_with("security_audit.rs");
+            if is_test_file {
+                continue;
+            }
+            let content = content.replace("\r\n", "\n");
+            let production = content
+                .split("#[cfg(test)]\nmod ")
+                .next()
+                .unwrap_or_default();
+
+            for copy in plain_copy.find_iter(production) {
+                checked_copies += 1;
+                let statement_start = production[..copy.start()]
+                    .rfind([';', '{', '}'])
+                    .map_or(0, |position| position + 1);
+                if !production[statement_start..copy.start()].contains("Zeroizing::new(") {
+                    let line = production[..copy.start()].matches('\n').count() + 1;
+                    violations.push(format!("{}:{line}", path.display()));
+                }
+            }
+        }
+
+        assert!(
+            checked_copies > 0,
+            "the pattern no longer finds any key copies"
+        );
+        assert!(
+            violations.is_empty(),
+            "these key copies stay in memory, so put them in Zeroizing:\n  {}",
+            violations.join("\n  "),
+        );
+    }
+
+    /// Verifies that the window may only call the app's own commands and open file dialogs.
+    ///
+    /// Any other permission would also be open to code that someone manages to run in the
+    /// window. The backend starts rclone itself, so the window doesn't need a permission for it.
+    #[test]
+    fn test_capabilities_allow_only_own_commands_and_file_dialogs() {
+        let capabilities_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let mut checked_files = 0;
+
+        for entry in fs::read_dir(&capabilities_dir)
+            .expect("capabilities folder must be readable")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let content = fs::read_to_string(&path).expect("capability file must be readable");
+            let capability: serde_json::Value =
+                serde_json::from_str(&content).expect("capability file must be valid JSON");
+            let permissions = capability["permissions"]
+                .as_array()
+                .expect("capability must have a list of permissions");
+
+            for permission in permissions {
+                // A permission with a scope is an object, so it isn't one of the allowed ones.
+                let is_allowed = permission.as_str().is_some_and(|name| {
+                    name.starts_with("allow-")
+                        || ["core:default", "dialog:allow-open", "dialog:allow-save"]
+                            .contains(&name)
+                });
+                assert!(
+                    is_allowed,
+                    "{} gives the window a permission it must not have: {permission}",
+                    path.display(),
+                );
+            }
+            checked_files += 1;
+        }
+
+        assert!(checked_files > 0, "no capability files were checked");
+    }
+
     /// Verifies that the `tempfile` crate is not used inside the decrypt pipeline.
     ///
     /// The decrypt pipeline must never write plaintext to OS temp directories.
