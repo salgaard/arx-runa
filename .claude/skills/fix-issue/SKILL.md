@@ -1,13 +1,35 @@
 ---
-description: Fix a numbered issue from docs/known-issues.md, from a failing test to uncommitted changes that are ready to read.
-argument-hint: "<number> [number]"
+description: Fix issues from docs/known-issues.md, from a failing test to uncommitted changes that are ready to read. Without a number, it picks the most important one.
+argument-hint: "[number] [number]"
 disable-model-invocation: true
 ---
 
-# Fix issue $ARGUMENTS
+# Fix issue
+
+Numbers: "$ARGUMENTS"
+
+With numbers, fix those and no others. Without, choose first.
+
+## Choose (only without a number)
+
+1. **Check what is already being fixed.** Stop if there are uncommitted changes: they may be a fix that the user hasn't read yet. Run `git fetch`, and read the list with `git show origin/master:docs/known-issues.md`. Fixes that aren't merged yet show up in `git log --all --grep="known issue [0-9]" --not origin/master`. Leave those issues out.
+2. **Take the first one in the overview**, which is sorted by importance. Skip an issue if:
+   - it can't be tested on this computer, for example because it needs a Mac or a real cloud
+   - it says that another issue must be fixed first, and that one is still in the list
+3. **Look for issues to fix with it.** Read its code first. How many depends on its size:
+   - **Large:** fix it alone.
+   - **Medium:** fix it alone, unless the list says that a Small one belongs with it.
+   - **Small:** add up to two other Small ones that have the same cause, are in the same functions, or belong with it according to the list. The same file isn't enough, because some files are very long.
+
+   If you doubt that they fit in one session or are easy to read as one change, take fewer.
+4. **Say what you chose** in a few lines: the issues, why they belong together, and which more important ones you skipped and why. Then go on without waiting for an answer.
+
+## Fix
+
+With more than one issue, do steps 4 and 5 for one at a time, the most important first. If an issue you added yourself turns out to be bigger than it looked, leave it in the list and say so.
 
 1. **Understand it.** Read the issue in `docs/known-issues.md` and the code it names. Check that it's still true, because line numbers and code move. Stop and say so if it isn't.
-2. **Decide if you must ask.** Show a short plan and wait for a yes if the size is Large, or if the fix changes the security design, what users see or the vault format. Otherwise go on.
+2. **Decide if you must ask.** Show a short plan and wait for a yes if the size is Large, or if the fix changes the security design, what users see or the vault format. Otherwise go on. If a Large issue is too much for one session, the plan splits it into parts that each work on their own, and you do the first one. In step 8, change the issue to describe what is left instead of deleting it, and in step 9 write `Part of known issue N.`
 3. **Branch** from `origin/master`: `fix/<short-name>`.
 4. **Write the test first.** Start from the issue's "Test" line. Use `add-scenario-test` for a whole flow. Run it and see it fail for the right reason.
 5. **Fix the cause**, and look for the same mistake in other places.

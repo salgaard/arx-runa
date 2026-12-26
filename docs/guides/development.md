@@ -465,7 +465,7 @@ Other profiles in `.vscode/launch.json`:
 You start these yourself:
 
 - `/release` publishes a new version, from the checks to the installers. `/release check` only runs the checks.
-- `/fix-issue <number>` fixes an issue from [Known Issues](../known-issues.md), from a failing test to a fix. The changes are left uncommitted, so you can read them before you commit, push and open the pull request yourself.
+- `/fix-issue <number>` fixes an issue from [Known Issues](../known-issues.md), from a failing test to a fix. Without a number, it picks the most important one, and adds small ones that belong with it if there is room in the session. The changes are left uncommitted, so you can read them before you commit, push and open the pull request yourself.
 - `/interactive-design` and `/interactive-research` work through a design or a topic together with you.
 
 Claude can also use these on its own:
