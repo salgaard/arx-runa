@@ -14,7 +14,7 @@ paths:
 - After the keys have changed, a failed upload is not an error: `upload_changed_keys` notes it in the vault, and the next sync repairs the cloud. Until then, never send only the header: it must fit the manifest backup in the cloud (`setup_recovery` returns `SyncNeeded`)
 - `install_session` and `swap_active_session` accept pre-derived keys; neither re-runs KDF
 - `MANIFEST_BACKUP_BLOB_NAME` is owned by `storage::cloud::manifest_backup` — do not re-declare in `auth::ceremonies`
-- `vault_identity` is written once in `create_vault`, re-wrapped in `change_password`/`rotate_key_file`; sharing code may read `vault_identity.public_key` only — never insert, update, or delete that row
+- `vault_identity` is written once in `create_vault`, re-wrapped in `change_password`/`rotate_key_file`; sharing code may only read that row (the wrapped private key is needed to open share packages) — never insert, update, or delete it
 - Recovery: opt-in post-creation via `setup_recovery`; no slot = no recovery path
 - BIP-39 (English wordlist) only; validate with `Mnemonic::parse_in(Language::English, phrase)` before any Argon2id derivation
 - Canonical Argon2id input: `mnemonic.words().collect::<Vec<_>>().join(" ")` — not `to_string()` or other separators

@@ -2,11 +2,11 @@
 
 This is a list of everything known to be wrong or worth improving in Arx Runa. It was collected on 25 December 2026 from the project's own reviews, the exam preparation and a new check of the code. Nothing on it has been fixed yet unless the text says so.
 
-Every point was checked against `master` with pull request #51 included. Line numbers are from that version, so search for the function name if they have moved. Issues 53-63 were added on 26 December 2026 from a review of the code structure, and checked against `master` with pull request #65.
+Every point was checked against `master` with pull request #51 included. Line numbers are from that version, so search for the function name if they have moved. Issues 53-64 were added on 26 December 2026 from a review of the code structure, and checked against `master` with pull request #65.
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 64.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 65.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -61,7 +61,8 @@ The most important issues are first, both the groups and the issues in each grou
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
 | 55 | Previewing a shared file writes it unencrypted to disk | Read | Medium |
-| 15 | Two points that aren't described here | Read | Small |
+| 64 | Revoked and expired shares can stay open | Read | Medium |
+| 15 | Three points that aren't described here | Read | Medium |
 | 59 | Removing the USB drive doesn't lock the vault | Read | Small |
 | 60 | Cloud logins can stay on disk after a crash | Read | Medium |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
@@ -70,7 +71,6 @@ The most important issues are first, both the groups and the issues in each grou
 | 24 | Videos, HEIC and TIFF files keep their metadata | Read | Medium |
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
 | 18 | `rclone.conf` is on disk while the vault is open | Read | Large |
-| 17 | Some copies of keys aren't wiped from memory | Read | Small |
 | 22 | The cloud can see the tier and the recovery method | Read | Medium |
 | 21 | Argon2id only uses one processor core | Read | Small |
 
@@ -273,7 +273,6 @@ None of these change how the app works.
 
 **Added after the review on 26 December 2026:**
 
-- Invariant 9 says that a downloaded header is compared with a local copy. The app never does that, see `VaultHeaderTrustPolicy::ExistingDevice` below.
 - The numbers of commands in the comments in `src/lib.rs` and `src/ui/mod.rs` are wrong.
 
 **Leftover code:** 30 `allow(dead_code)`, unused parameters in `pull_vault`, the command `recover_from_cloud`, which the window never calls, and `VaultHeaderTrustPolicy::ExistingDevice` and `AuthUserStore`, which only the tests use.
@@ -558,13 +557,29 @@ Smaller points about the structure:
 
 **How to test:** start a sign-in, click the link and check that the browser opens.
 
+### 64. Revoked and expired shares can stay open
+
+**What happens:** there are three ways a share can stay open longer than you think:
+
+- **Expired shares** are only cleaned up at the end of "Pull & Sync" or "Pull latest", not by a normal sync as `docs/how-it-works/file-sharing.md` says. If you only use one device, that may never happen. On Backblaze B2 the login in the share expires by itself, but on Google Drive it doesn't. The other person's app refuses to open the share, but the login still works outside the app.
+- **When someone else still has the same file shared**, the files must stay in the cloud, so only the login keeps the first person out. When a share expires, the login isn't removed. When you revoke it and removing the login fails, the app still says that it worked, and the share can't be revoked again.
+- **If revoking fails completely**, the window doesn't show an error.
+
+**Why:** `sweep_expired_shares` (`src-tauri/src/ui/sharing_commands.rs:149`) is only called by `pull_and_reconcile`, and only calls `sharing::revoke_share`, which doesn't know about logins. The command `revoke_share` (`:623`) removes the login after the share has been marked as revoked, and `cleanup_gdrive_share_permission` and `cleanup_b2_share_key` don't return errors. `src/shares.rs:285` ignores the error.
+
+**Suggested fix:** put all of it in one function in `sharing`: delete the files, remove the login, and mark the share as revoked last. If a step fails, the share stays active, so it can be tried again. Use the function for expired shares too, call it after every sync, and show errors in the window.
+
+**How to test:** share a file with two contacts, let the removal of the login fail in the mock cloud and revoke one. The share must still be active, and an error must be returned. Let a share expire and run a normal sync: its login must be removed.
+
 ## Security and privacy improvements
 
 None of these is known to have exposed anyone's files. Some are limits of the design that can be made smaller.
 
-### 15. Two points that aren't described here
+### 15. Three points that aren't described here
 
 There are two smaller points about the app and its build. The repo is public, so they are described in the security report outside the repo (finding 6) until they are fixed.
+
+A third point is described in `.claude/reviews/`, which git ignores, so it is only on the maintainer's computer.
 
 ### 16. Decrypted files are sent to the window as text
 
@@ -573,12 +588,6 @@ When you open a file, its contents are sent to the window as base64 text in a no
 **Fix:** send files through the `arxvault://` address that video already uses, or at least wipe the text on the Rust side. The video code also has one copy that Tauri owns and the app can't wipe (`src-tauri/src/ui/video_stream.rs:182-186`). That one is accepted.
 
 **Test:** open a file, lock the vault, and look for known text from the file in a memory dump, with the tools in `docs/notes/zero-trace-forensic-tools.md`.
-
-### 17. Some copies of keys aren't wiped from memory
-
-Most keys are wiped as soon as they have been used. These copies are plain arrays that aren't: `recover_with_phrase.rs:247`, `sync_commands.rs:664, 683, 768, 813, 1076, 1332` and `manifest_backup.rs:268`. It only matters if someone can read the computer's memory.
-
-**Fix:** put them in `Zeroizing`. **Test:** the existing tests must still pass. The change itself is checked by reading.
 
 ### 18. `rclone.conf` is on disk while the vault is open
 
@@ -670,8 +679,7 @@ So nobody has to check these again:
 - **"A backup destination can't get files that are no longer on the computer":** wrong. They are fetched from the primary destination.
 - **"Folders can't be deleted" and "Files aren't private to the user on Windows":** both are in place.
 - **The security reviews from May 2026** (kept outside the repo):
-  - Fixed: B-001, C-001 to C-005, D-001, D-002, E-001, E-002, F-001, G-002 to G-004 and H-001 to H-003. D-003 is mostly fixed.
-  - Partly fixed: A-001, see issue 17.
+  - Fixed: A-001, B-001, C-001 to C-005, D-001, D-002, E-001, E-002, F-001, G-002 to G-004 and H-001 to H-003. D-003 is mostly fixed.
   - Accepted: G-001, see issue 16.
   - Still open, but harmless today: C-006, see issue 25.
   - No longer relevant: H-004 and H-005, because the code is gone. B-002 was only information.

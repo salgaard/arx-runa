@@ -1,6 +1,6 @@
 # Global Design Invariants
 
-These are the rules the code must always follow. This page is kept up to date with the code. The linked design documents explain the reasons behind the rules, but they are history.
+These are the rules the code must always follow. This page is kept up to date with the code. Paths are in `src-tauri/src/`, and each rule names the tests that protect it. The reasons behind the rules are in the [design documents](designs/), but those are history.
 
 ## Invariants
 
@@ -8,139 +8,155 @@ These are the rules the code must always follow. This page is kept up to date wi
 
 **Invariant**: Every chunk AEAD encrypt/decrypt operation includes AAD as `file_id || chunk_index` (`chunk_index` encoded as big-endian `u32`) to bind ciphertext to both file identity and chunk position.
 
-**Source designs**:
-- [Cryptographic Primitives](designs/cryptographic-primitives/design.md)
-- [Chunking & Manifest](designs/chunking-and-manifest/design.md)
+**Code**: `crypto/types/mod.rs` (`build_chunk_aad`), `crypto/encrypt_chunk.rs`, `crypto/decrypt_chunk.rs`
+
+**Tests**: `test_decrypt_chunk_wrong_file_id_fails_with_decryption_failed`, `test_decrypt_chunk_wrong_chunk_index_fails_with_decryption_failed`
 
 ### 2) Nonce policy (CSPRNG, non-sequential)
 
 **Invariant**: Nonces for XChaCha20-Poly1305 are random 24-byte values generated via CSPRNG. Sequential, counter-based, or derived nonce strategies are disallowed.
 
-**Source designs**:
-- [Cryptographic Primitives](designs/cryptographic-primitives/design.md)
+**Code**: `crypto/nonce.rs` (`generate_nonce`)
+
+**Tests**: `test_generate_nonce_thousand_samples_are_unique`, `test_encrypt_chunk_two_calls_same_plaintext_produce_different_blobs`
 
 ### 3) HKDF constants (`arx-runa-v1` + info strings)
 
 **Invariant**: Vault key derivation uses HKDF-SHA256 with fixed salt `b"arx-runa-v1"` and canonical info strings `b"arx-runa-key-encryption"`, `b"arx-runa-sqlcipher"`, and `b"arx-runa-manifest-backup"`. New derived keys must use distinct new info strings without changing existing constants.
 
-**Source designs**:
-- [Cryptographic Primitives](designs/cryptographic-primitives/design.md)
-- [Authentication & Session Management](designs/authentication-and-session-management/design.md)
+**Code**: `crypto/hkdf.rs`
+
+**Tests**: `test_derive_vault_keys_single_input_produces_distinct_keys`
 
 ### 4) Chunk size contract (`chunk_size_bytes`)
 
 **Invariant**: `chunk_size_bytes` is set at vault creation, stored in `manifest_meta`, and validated at vault open. Default is 4 MiB (4,194,304 bytes). Configurable range is 128 KiB (131,072 bytes) to 64 MiB (67,108,864 bytes).
 
-**Source designs**:
-- [Chunking & Manifest](designs/chunking-and-manifest/design.md)
+**Code**: `storage/validation.rs` (`parse_chunk_size_bytes`), `storage/schema.rs` (`validate_manifest_meta`)
+
+**Tests**: `test_validate_manifest_meta_rejects_out_of_range_chunk_size`, `test_parse_chunk_size_bytes_rejects_out_of_range`
 
 ### 5) Vault path validation contract (allowlist + root-escape rejection)
 
 **Invariant**: User-supplied vault-relative paths must pass centralized allowlist validation before use and must reject traversal segments (`..`), absolute paths, and control characters.
 
-**Source designs**:
-- [Tauri IPC & Frontend](designs/tauri-ipc-and-frontend/design.md)
-- [Cloud Synchronisation](designs/cloud-synchronisation/design.md)
+**Code**: `ui/validation.rs` (`validate_vault_path`)
+
+**Tests**: `test_validate_vault_path_rejects_double_dot_segment`, `test_validate_vault_path_rejects_absolute_path`, `test_validate_vault_path_rejects_control_character`
 
 ### 6) IPC sensitive-input handling at Rust boundary
 
 **Invariant**: IPC handlers that receive sensitive `String` inputs (passwords) must immediately copy them into `Zeroizing<Vec<u8>>`, scrub the Rust `String` backing bytes, and drop the original `String` before calling deeper services.
 
-**Source designs**:
-- [Tauri IPC & Frontend](designs/tauri-ipc-and-frontend/design.md)
-- [Authentication & Session Management](designs/authentication-and-session-management/design.md)
+**Code**: `ui/commands_common.rs` (`sanitise_password`)
+
+**Tests**: `test_password_string_zeroized_before_ipc_dispatch`
 
 ### 7) Zero-Trace persistence rule
 
 **Invariant**: Decrypted plaintext may exist transiently in active memory, but plaintext, keys, and passwords must never be persisted or emitted to disk, logs, telemetry, or developer-tooling outputs. Frontend sensitive state must be cleared when the vault/session locks.
 
+**Exceptions on disk**, and there are no others:
+
+- A file that the user saves from the vault, in the folder they chose.
+- The key file, where the user chose to save it.
+- Cloud logins for rclone, only while they are needed: `rclone.conf` while the vault is open (issue 18 in [Known Issues](../known-issues.md)), and temporary files when you sign in, fetch a vault, back up, move the vault or share.
+
+The code breaks this in two places: previews of files from others are written to disk (issue 55), and some of the temporary login files can stay there after a crash (issue 60).
+
 **Accepted limitation — video buffer handoff**: The video streaming handler (`video_stream.rs`) copies decrypted frame bytes into a plain `Vec<u8>` via `.to_vec()` before passing them to Tauri's URI-scheme `ResponseBuilder::body()`. Once Tauri takes ownership the bytes cannot be zeroized; no `Zeroizing` wrapper or explicit wipe is possible within the current Tauri URI-scheme responder API. This is a known, scoped exception to the in-memory transient-plaintext rule. The inline source comment marks the site for future review if the Tauri API gains a zeroize-after-send callback.
 
-**Source designs**:
-- [Tauri IPC & Frontend](designs/tauri-ipc-and-frontend/design.md)
-- [Authentication & Session Management](designs/authentication-and-session-management/design.md)
+**Code**: `storage/pipeline/decrypt_file.rs`, `ui/video_stream.rs`, `src/state` in the window
+
+**Tests**: all of `ui/security_audit.rs`
 
 ### 8) Hybrid epoch routing contract (`epoch_buffer_enabled`)
 
 **Invariant**: `epoch_buffer_enabled` is opt-in at vault creation (default `false`). When enabled, routing is hybrid: files smaller than `chunk_size_bytes` are staged for epoch packing, while files `>= chunk_size_bytes` continue on the immediate standalone chunk path (including trailing partial chunks).
 
-**Source designs**:
-- [Chunking & Manifest](designs/chunking-and-manifest/design.md)
-- [Tauri IPC & Frontend](designs/tauri-ipc-and-frontend/design.md)
+**Code**: `storage/vault_ops/routing.rs` (`decide`)
+
+**Tests**: `test_decide_epoch_disabled_small_file_returns_immediate`, `test_decide_epoch_enabled_exactly_chunk_size_returns_immediate`
 
 ### 9) Argon2 vault-header trust contract
 
-**Invariant**: New vaults are created with Argon2id defaults `m=65536 KiB`, `t=3`, `p=4`. On existing devices, downloaded vault-header Argon2 parameters must exactly match locally cached trusted parameters before derivation proceeds. On first bootstrap for a new device (no local cache), OWASP floors (`19456/2/1`) are accepted as a minimum. The app doesn't warn when they are below the Arx defaults, see issue 38 in [Known Issues](../known-issues.md).
+**Invariant**: New vaults are created with Argon2id defaults `m=65536 KiB`, `t=3`, `p=4`. A vault that is on the computer is unlocked with the header saved there, never with the one in the cloud. A header from the cloud is only used to fetch a vault to a new device, and is refused if its Argon2 parameters are below the OWASP floors (`19456/2/1`). The app doesn't warn when they are between the floors and the defaults, see issue 38 in [Known Issues](../known-issues.md).
 
-**Source designs**:
-- [Authentication & Session Management](designs/authentication-and-session-management/design.md)
-- [Cloud Synchronisation](designs/cloud-synchronisation/design.md)
+**Code**: `auth/ceremonies/unlock.rs`, `storage/cloud/vault_header.rs` (`validate_trust_policy`)
+
+**Tests**: `test_recover_vault_downloaded_header_argon2_params_below_floor_returns_vault_header_invalid`, `test_recover_with_phrase_downloaded_header_argon2_params_below_floor_returns_vault_header_invalid`
 
 ### 10) Durable cloud deletion retry (`pending_deletions`)
 
 **Invariant**: File deletion must enqueue blob names into `pending_deletions` within the same committed manifest transaction as node/chunk removal. Sync drains this queue and removes rows only after confirmed cloud deletion, so interrupted deletes are retried.
 
-**Source designs**:
-- [Chunking & Manifest](designs/chunking-and-manifest/design.md)
-- [Cloud Synchronisation](designs/cloud-synchronisation/design.md)
+**Code**: `storage/sqlcipher.rs` (`delete_node`), `storage/cloud/sync.rs` (`drain_pending_deletions`)
+
+**Tests**: `test_delete_node_transaction_commits_pending_deletions_and_cascades`, `test_pull_vault_pending_deletion_delete_failure_preserves_queue_for_retry`
 
 ### 11) Share package/import key-handling contract
 
 **Invariant**: The shared file is encrypted again with a new key that is only used for the share. The package uses HPKE (RFC 9180) and has that key as `file_key`, plus `sender_public_key`, inside the encrypted JSON payload. Recipient import must wrap raw `file_key` immediately into `received_shares.file_key_wrapped` for at-rest storage and zeroize the raw bytes after wrapping. The file's own key in the vault and the vault-wide keys (`master_key`, `sqlcipher_key`, `manifest_key`) are never given to the recipient.
 
-**Source designs**:
-- [File Sharing](designs/file-sharing/design.md)
+**Code**: `sharing/cloud.rs` (`create_share`), `sharing/packages.rs`
+
+**Tests**: `test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext`, `test_import_populates_file_key_wrapped_and_sender_public_key`
 
 ### 12) Share revocation semantics
 
-**Invariant**: Revocation defaults to future-fetch blocking and does not claim recall of plaintext already fetched/decrypted. Soft revocation sets `revoked_at` in the DB and deletes the shared cloud blobs (when this is the last active share for the file), and always revokes the cloud-level download credential (GDrive permission or B2 key). Re-encryption revocation is not implemented — the threat model does not justify the complexity given that a determined recipient can retain plaintext during the download window.
+**Invariant**: Revocation defaults to future-fetch blocking and does not claim recall of plaintext already fetched/decrypted. Soft revocation sets `revoked_at` in the DB and deletes the shared cloud blobs (when this is the last active share for the file), and always revokes the cloud-level download credential (GDrive permission or B2 key). The code doesn't always do the last part yet, see issue 64 in [Known Issues](../known-issues.md). Re-encryption revocation is not implemented — the threat model does not justify the complexity given that a determined recipient can retain plaintext during the download window.
 
-**Source designs**:
-- [File Sharing](designs/file-sharing/design.md)
-- [Cloud Synchronisation](designs/cloud-synchronisation/design.md)
+**Code**: `sharing/revocation.rs`, `ui/sharing_commands.rs` (`revoke_share`)
+
+**Tests**: `test_revoke_share_last_active_deletes_blobs_then_marks_revoked`, `test_revoke_share_not_last_active_preserves_blobs_and_marks_revoked`. Nothing tests that the login is removed
 
 ### 13) Vault identity ownership and read-only sharing access
 
-**Invariant**: Exactly one `vault_identity` row exists per vault (`id = 1`). Identity creation is owned by `auth::ceremonies::create_vault`, credential rotations re-wrap the existing row in place, and sharing code may read `vault_identity.public_key` only. The schema enforces `id INTEGER PRIMARY KEY CHECK (id = 1)`, so the single-row guarantee is a DB-level constraint independent of application logic.
+**Invariant**: Exactly one `vault_identity` row exists per vault (`id = 1`). Identity creation is owned by `auth::ceremonies::create_vault`, and credential rotations re-wrap the existing row in place. Sharing code may only read the row: the public key to identify the vault, and the wrapped private key to open share packages and receipts. The private key is unwrapped in memory and wiped after use. The schema enforces `id INTEGER PRIMARY KEY CHECK (id = 1)`, so the single-row guarantee is a DB-level constraint independent of application logic.
 
-**Source designs**:
-- [Authentication & Session Management](designs/authentication-and-session-management/design.md)
-- [File Sharing](designs/file-sharing/design.md)
+**Code**: `storage/schema.rs`, `auth/ceremonies/create.rs`, `auth/ceremonies/helpers.rs`
+
+**Tests**: `test_vault_identity_second_row_is_rejected`
 
 ### 14) Recovery slot key-handling contract (`arx-runa recovery v1`)
 
 **Invariant**: Recovery slots wrap `master_key` independently of the primary credential slot using XChaCha20-Poly1305 with AAD `b"arx-runa recovery v1" || vault_id_bytes`. The recovery phrase (BIP-39 24-word mnemonic, 256-bit entropy, English wordlist) is returned to the UI exactly once and never stored by Arx Runa. The standard BIP-39 PBKDF2 derivation step is intentionally bypassed — the space-joined mnemonic is passed directly to Argon2id with the same parameters as the primary slot. `recover_with_phrase` is a single atomic ceremony with no intermediate authenticated session. Recovery is opt-in; users without a recovery slot cannot recover a lost vault.
 
-**Source designs**:
-- [Authentication & Session Management](designs/authentication-and-session-management/design.md)
+**Code**: `crypto/recovery_wrap.rs`, `auth/ceremonies/setup_recovery.rs`, `auth/ceremonies/recover_with_phrase.rs`
+
+**Tests**: `test_unwrap_recovery_wrong_vault_id_fails_with_decryption_failed`, `test_recovery_phrase_never_appears_in_any_persistent_writer_output`
 
 ### 15) Auth tier input construction and non-oracular failure semantics
 
 **Invariant**: `master_key` derivation input is tier-dependent and fixed: Tier 1 uses password bytes only; Tier 2 concatenates password bytes with exactly 32 key-file bytes. All ceremonies that re-derive `master_key` (create, unlock, change-password, recover-with-phrase) must follow this construction. Authentication failure responses (`InvalidCredentials`) must not distinguish a wrong password from a wrong key file to prevent oracle attacks.
 
-**Source designs**:
-- [Authentication & Session Management](designs/authentication-and-session-management/design.md)
+**Code**: `auth/kdf.rs` (`derive_master_key_into`)
+
+**Tests**: `test_derive_master_key_tier1_and_tier2_differ_for_same_password`, `test_authentication_error_invalid_credentials_display_matches_design`
 
 ### 16) SQLCipher key handling from protected wrappers
 
-**Invariant**: SQLCipher keys (`sqlcipher_key`) must be applied to database open, create, and rekey operations exclusively from protected wrappers. No by-value raw copies of `sqlcipher_key` may appear on the Rust stack during these operations.
+**Invariant**: SQLCipher keys (`sqlcipher_key`) must be applied to database open, create, and rekey operations exclusively from protected wrappers. If a function needs the raw bytes of this or another key, the copy is in `Zeroizing`, which wipes it after use.
 
-**Source designs**:
-- [Chunking & Manifest](designs/chunking-and-manifest/design.md)
-- [Authentication & Session Management](designs/authentication-and-session-management/design.md)
+**Code**: `storage/sqlcipher.rs` (`open_sqlcipher`), `auth/ceremonies/helpers.rs` (`rekey_sqlcipher`)
+
+**Tests**: `test_key_copies_in_production_code_are_zeroized`
 
 ### 17) Session key memory lifecycle (`mlock` + zeroize)
 
 **Invariant**: Active `SessionKeys` must be memory-locked (`mlock`/`VirtualLock`) immediately after derivation. On vault lock or session timeout, all session key material must be zeroized before deallocation. `master_key` is scope-limited to the derivation ceremony and zeroized immediately after session keys are installed.
 
-**Source designs**:
-- [Authentication & Session Management](designs/authentication-and-session-management/design.md)
+**Code**: `auth/session/keys.rs`, `auth/session/manager.rs` (`lock`), `memory/secure_buffer.rs`
+
+**Tests**: `test_session_keys_derive_returns_memory_lock_failed_when_lock_is_forced_to_fail`, `test_session_keys_buffers_are_zeroed_after_lock`
 
 ### 18) Vault header and database change together
 
 **Invariant**: The saved vault header holds the salt for the database's key, so the vault must open with either the old or the new credentials wherever a key change stops, also after a crash or power cut. The new header is saved next to the old one before the database changes, the file keys and the database key change in one transaction, and the old header is replaced last. Unlock and phrase recovery try the waiting header when the normal one doesn't fit. A failed upload must never undo or fail a key change that has reached the database. While a header with other keys is waiting, the normal one is not sent to any storage.
 
-**Source code**: `src-tauri/src/auth/local_header.rs` and `change_vault_keys` in `src-tauri/src/auth/ceremonies/helpers.rs`
+**Code**: `auth/local_header.rs`, `auth/ceremonies/helpers.rs` (`change_vault_keys`)
+
+**Tests**: all of `tests/scenarios_key_change.rs`
 
 ---
 
