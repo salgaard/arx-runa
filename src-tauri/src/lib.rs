@@ -147,8 +147,6 @@ pub fn run() {
             ui::auth_commands::delete_vault,
             ui::auth_commands::lock_session,
             ui::auth_commands::get_session_status,
-            ui::auth_commands::check_pending_vault_operations,
-            ui::auth_commands::retry_pending_vault_operation,
             ui::auth_commands::recover_vault_from_cloud,
             ui::auth_commands::recover_vault_from_cloud_with_phrase,
             ui::auth_commands::scan_for_key_file,

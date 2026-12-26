@@ -136,6 +136,12 @@ These are the rules the code must always follow. This page is kept up to date wi
 **Source designs**:
 - [Authentication & Session Management](designs/authentication-and-session-management/design.md)
 
+### 18) Vault header and database change together
+
+**Invariant**: The saved vault header holds the salt for the database's key, so the vault must open with either the old or the new credentials wherever a key change stops, also after a crash or power cut. The new header is saved next to the old one before the database changes, the file keys and the database key change in one transaction, and the old header is replaced last. Unlock and phrase recovery try the waiting header when the normal one doesn't fit. A failed upload must never undo or fail a key change that has reached the database. While a header with other keys is waiting, the normal one is not sent to any storage.
+
+**Source code**: `src-tauri/src/auth/local_header.rs` and `change_vault_keys` in `src-tauri/src/auth/ceremonies/helpers.rs`
+
 ---
 
 ## Limits that are chosen

@@ -1,5 +1,5 @@
 ---
-description: Fix a numbered issue from docs/known-issues.md, from a failing test to a pull request.
+description: Fix a numbered issue from docs/known-issues.md, from a failing test to uncommitted changes that are ready to read.
 argument-hint: "<number> [number]"
 disable-model-invocation: true
 ---
@@ -14,6 +14,6 @@ disable-model-invocation: true
 6. **Check it.** Run all tests and clippy. If the window is affected, also run e2e and look at the result with `run-app`.
 7. **Review it** with `/code-review`, and fix what is real.
 8. **Update the docs.** Delete the issue from `docs/known-issues.md`, both the section and the line in the overview, and leave the other numbers as they are. Correct the rules and pages that mention it.
-9. **Commit, push and open a pull request** to `master`.
+9. **Leave the changes uncommitted** on the branch. Don't commit, push or open a pull request: the user reads the changes first and does all three. Suggest a commit message that ends with a line `Fixes known issue N.` for each issue, so the fix can be found by its number.
 
 Finish with what was wrong, how it's fixed, which test proves it, and anything you couldn't test.

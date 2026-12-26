@@ -8,6 +8,7 @@ use secrecy::SecretBox;
 use tauri::State;
 use tauri::ipc::Channel;
 
+use crate::auth::local_header::read_current_header;
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::destination_session::{
@@ -583,12 +584,7 @@ pub async fn sync_to_cloud(
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
     let (vault_id, db_path, header_path) = resolve_vault_by_id(&vault_id)?;
 
-    // Read vault header.
-    let header_json = tokio::fs::read_to_string(&header_path)
-        .await
-        .map_err(|e| IpcError::InternalError(format!("vault header read failed: {e}")))?;
-    let vault_header: VaultHeader = serde_json::from_str(&header_json)
-        .map_err(|e| IpcError::InternalError(format!("vault header parse failed: {e}")))?;
+    let vault_header = read_current_header(&header_path).await?;
 
     // Wrap the Tauri channel in a ProgressChannel to gracefully handle
     // closed connections (M3: Streaming Progress Channel Validation)
@@ -1111,11 +1107,7 @@ pub async fn migrate_vault(
     let all_blob_names: Vec<String> = chunks.iter().map(|c| c.blob_name.clone()).collect();
     let blobs_total = all_blob_names.len() as u32;
 
-    let header_json = tokio::fs::read_to_string(&header_path)
-        .await
-        .map_err(|e| IpcError::CloudError(format!("vault header: {e}")))?;
-    let vault_header: VaultHeader = serde_json::from_str(&header_json)
-        .map_err(|_| IpcError::InternalError("An error occurred".into()))?;
+    let vault_header = read_current_header(&header_path).await?;
 
     let primary_transport = state.cloud_transport.read().await.clone();
     let app_handle = state
@@ -1477,14 +1469,7 @@ pub async fn sync_backup(
     let staging_dir = vault_staging_dir(&vault_id);
 
     // Parse header once before the destination loop so sensitive fields can be stripped.
-    let header_json = tokio::fs::read_to_string(&header_path).await.map_err(|e| {
-        tracing::error!(error = %e, "sync_backup: failed to read vault header");
-        IpcError::InternalError("An error occurred".into())
-    })?;
-    let vault_header: VaultHeader = serde_json::from_str(&header_json).map_err(|e| {
-        tracing::error!(error = %e, "sync_backup: failed to parse vault header");
-        IpcError::InternalError("An error occurred".into())
-    })?;
+    let vault_header = read_current_header(&header_path).await?;
 
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let manifest_key = extract_manifest_key(&state.session_manager).await?;

@@ -1,11 +1,6 @@
-//! Staging-file writer for `pending-vault-header.json`.
+//! Writes files that only their owner can read, and finds the folder for temporary headers.
 //!
-//! Phase 2.4 needs to write the next vault-header value to a staging file
-//! under the app's config directory before uploading it to the cloud,
-//! so that a crash between the write and the upload leaves a record the
-//! Phase 4.5 push flow will consume (header upload is idempotent per push).
-//! This helper centralises the owner-only permission logic so every ceremony
-//! writes consistently.
+//! Used for vault headers, key files and `rclone.conf`, so they all get the same permissions.
 //!
 //! Platform handling:
 //! - Unix (Linux/macOS): file is created with mode `0o600`.

@@ -10,6 +10,7 @@ pub mod device_monitor;
 pub mod error;
 pub mod kdf;
 pub mod key_source;
+pub(crate) mod local_header;
 pub mod path_hint;
 pub(crate) mod removable_drive;
 pub mod session;

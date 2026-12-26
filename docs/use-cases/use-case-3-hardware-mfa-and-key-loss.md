@@ -126,7 +126,7 @@ This use case covers all credential-loss and recovery scenarios across both auth
 4. User enters 24-word phrase; Arx Runa verifies it decrypts the current `master_key` correctly
 5. User enters new password; Arx Runa derives new `master_key` and re-wraps all keys
 6. Recovery slot is updated: `master_key` re-encrypted under the same `recovery_key` (phrase unchanged)
-7. Vault header uploaded; session continues with new keys
+7. Vault header saved on the computer and uploaded; session continues with new keys. If the upload fails, the next sync repeats it
 
 **Outcome**: Password changed; existing recovery phrase remains valid. If the user cannot provide the phrase at step 4, they can skip it — the recovery slot is removed with a warning.
 

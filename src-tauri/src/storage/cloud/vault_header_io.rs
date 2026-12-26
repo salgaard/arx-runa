@@ -21,8 +21,11 @@ const DEFAULT_ARGON2_PARALLELISM: u32 = 4;
 
 /// Cloud-root blob name for the plaintext vault header JSON.
 pub const VAULT_HEADER_BLOB_NAME: &str = "vault-header.json";
-/// Upload-side staging filename for pending vault-header writes.
-pub const VAULT_HEADER_UPLOAD_STAGING_FILE_NAME: &str = "pending-vault-header.json";
+/// Name of the temporary file that holds the header while it is uploaded.
+///
+/// Don't rename it to `pending-vault-header.json`: older versions can have left the only header
+/// that fits a vault under that name, see [`crate::auth::local_header`].
+pub const VAULT_HEADER_UPLOAD_STAGING_FILE_NAME: &str = "vault-header-upload.json";
 const VAULT_HEADER_DOWNLOAD_STAGING_FILE_NAME: &str = "pending-vault-header-download.json";
 
 /// Errors produced while syncing `vault-header.json`.
@@ -66,19 +69,16 @@ pub async fn upload_vault_header(
         return Err(VaultHeaderSyncError::StagingIo(error.to_string()));
     }
 
-    if let Err(error) = cloud_transport
+    let result = cloud_transport
         .upload_blob(&staging_path, VAULT_HEADER_BLOB_NAME)
-        .await
-    {
-        return Err(VaultHeaderSyncError::Transport(error));
-    }
+        .await;
     if let Err(cleanup_error) = remove_staging_file_if_present(&staging_path).await {
         tracing::warn!(
             ?cleanup_error,
-            "vault-header staging cleanup failed after successful upload"
+            "vault-header staging cleanup failed after upload"
         );
     }
-    Ok(())
+    result.map_err(VaultHeaderSyncError::Transport)
 }
 
 /// Downloads, deserialises, and validates the plaintext vault header JSON.
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_upload_vault_header_retains_staging_file_on_transport_failure() {
+    async fn test_upload_vault_header_removes_staging_file_on_transport_failure() {
         let cloud = MockCloudTransport::new();
         cloud
             .inject_failure(
@@ -372,7 +372,7 @@ mod tests {
         assert!(matches!(result, Err(VaultHeaderSyncError::Transport(_))));
         let staging_path = directory.path().join(VAULT_HEADER_UPLOAD_STAGING_FILE_NAME);
         assert!(
-            tokio::fs::try_exists(staging_path)
+            !tokio::fs::try_exists(staging_path)
                 .await
                 .expect("staging existence check should succeed")
         );
