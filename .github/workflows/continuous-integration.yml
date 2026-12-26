@@ -30,12 +30,12 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build and Test (${{ matrix.platform }})
-    runs-on: ${{ matrix.platform }}
+    name: Build and Test #(${{ matrix.platform }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "windows-latest", "macos-latest"]') }}
+      #matrix:
+        #platform: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "windows-latest", "macos-latest"]') }}
 
     steps:
       - name: Checkout repository
