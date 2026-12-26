@@ -115,10 +115,11 @@ async fn set_up_test_recovery(
     vault: &VaultOnDisk,
     current_password: &[u8],
 ) -> Result<zeroize::Zeroizing<String>, AuthenticationError> {
+    let key_source = vault.key_file_path.clone().map(FileKeySource::new);
     setup_recovery(
         SetupRecoveryRequest {
             current_password_bytes: current_password,
-            current_key_source: None,
+            current_key_source: key_source.as_ref().map(|source| source as _),
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
             vault_db_path: vault.vault_db_path.clone(),
@@ -310,6 +311,84 @@ async fn test_recover_with_phrase_after_a_stop_before_the_new_header_is_in_place
         .unlock(b"a third password for the vault", None)
         .await
         .expect("the vault must open with the password from the recovery");
+}
+
+/// Recovers a vault that is on the computer, with a new key file at `new_key_file_path`.
+async fn recover_test_vault(
+    vault: &VaultOnDisk,
+    phrase: &str,
+    new_key_file_path: std::path::PathBuf,
+) -> Result<(), AuthenticationError> {
+    recover_with_phrase(
+        RecoverWithPhraseRequest {
+            phrase: phrase.as_bytes(),
+            vault_db_path: vault.vault_db_path.clone(),
+            new_password_bytes: TEST_NEW_PASSWORD,
+            new_key_file_path: Some(new_key_file_path),
+            argon2_params: test_parameters(),
+            argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
+            vault_header: Some(vault.saved_header()),
+        },
+        &test_session_manager(),
+        &vault.cloud,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_recover_with_phrase_when_the_key_file_already_exists_changes_nothing() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::Two).await;
+    let phrase = set_up_test_recovery(&vault, TEST_PASSWORD)
+        .await
+        .expect("the recovery phrase must be set up");
+    vault.session.lock().await;
+    let existing_key_file = vault.directory.join("arx-runa.key");
+    std::fs::write(&existing_key_file, b"the key file of another vault").unwrap();
+
+    let result = recover_test_vault(&vault, &phrase, existing_key_file.clone()).await;
+
+    assert!(
+        vault.vault_db_path.exists(),
+        "the database was there before the recovery, so it must be kept"
+    );
+    assert!(
+        matches!(result, Err(AuthenticationError::KeyFileAlreadyExists)),
+        "got: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read(&existing_key_file).unwrap(),
+        b"the key file of another vault"
+    );
+    vault
+        .unlock(TEST_PASSWORD, vault.key_file_path.clone())
+        .await
+        .expect("the vault must open with the old password and key file");
+}
+
+/// The key file can also fail for other reasons, such as a USB drive that was removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_recover_with_phrase_when_the_key_file_cannot_be_written_keeps_the_vault() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::Two).await;
+    let phrase = set_up_test_recovery(&vault, TEST_PASSWORD)
+        .await
+        .expect("the recovery phrase must be set up");
+    vault.session.lock().await;
+    let missing_folder = vault.directory.join("removed-drive");
+
+    let result = recover_test_vault(&vault, &phrase, missing_folder.join("arx-runa.key")).await;
+
+    assert!(result.is_err(), "the key file can't be written");
+    assert!(
+        vault.vault_db_path.exists(),
+        "the database was there before the recovery, so it must be kept"
+    );
+    vault
+        .unlock(TEST_PASSWORD, vault.key_file_path.clone())
+        .await
+        .expect("the vault must open with the old password and key file");
 }
 
 /// The waiting header is the only one that fits the database, so nothing may replace it.

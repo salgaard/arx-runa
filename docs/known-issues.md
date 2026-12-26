@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 67.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 68.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -24,7 +24,6 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 47 | Recovery deletes the vault's database if the key file already exists | Tested | Small |
 | 3 | Some JPEG files are destroyed on upload | Tested | Small |
 | 53 | Files from an interrupted sync never reach the backups | Tested | Small |
 | 2 | A device with the old password overwrites the vault in the cloud | Tested | Medium |
@@ -87,7 +86,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 20 | The commitment in share packages differs from the paper | Read | Small |
 | 25 | One error type sends its text straight to the window | Read | Small |
 | 10 | Clean-up after a failed photo upload isn't waited for | Read | Small |
-| 43 | An empty vault folder is left behind if the key file already exists | Read | Small |
+| 67 | A key file that couldn't be written completely is left behind | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
 
 Numbers 26-37 are [ideas for later](#ideas-for-later).
@@ -286,7 +285,9 @@ None of these change how the app works.
 
 **Why:** `validate_vault_creation_form` (`src/auth.rs:268`) checks the name, password and key file, but not the storage. The backend saves the empty folder too, and only writes "path is empty" to the log when it tries to use it (`src-tauri/src/ui/auth_commands.rs:267`).
 
-**Suggested fix:** require a folder, or the matching fields for the other storage types, both in the form and in `create_vault`. The two messages should also say what is wrong.
+The field itself says "leave blank for app default" (`src/components/destination_selector.rs:536`), but there is no default folder.
+
+**Suggested fix:** require a folder, or the matching fields for the other storage types, both in the form and in `create_vault`, and correct the text of the field. The two messages should also say what is wrong.
 
 **How to test:** a unit test for the form, and one that `create_vault` refuses an empty folder. The e2e tests create their vault without a folder today, so they need one too.
 
@@ -307,12 +308,6 @@ None of these change how the app works.
 **Why:** `sync_to_destination` (`src-tauri/src/ui/sync_commands.rs`) only writes these errors to the log. Only blobs that fail during the upload to the backup are counted. A blob that can't be fetched from the primary storage first isn't. If it is missing there, it is also removed from the queue, so the backup never gets it and nobody is told that the primary storage has lost a file.
 
 **Suggested fix:** count all of them as a failed backup, so they show up like failed blobs do. **How to test:** let the upload of the manifest fail in the mock cloud, and check the result.
-
-### 43. An empty vault folder is left behind if the key file already exists
-
-`create_vault` (`src-tauri/src/ui/auth_commands.rs`) makes the vault's folder before it checks whether there is already a key file at the chosen place. If there is, it stops and leaves the empty folder. It does no harm.
-
-**Fix:** check for the key file first. **Test:** no new folder after the error.
 
 ### 44. OneDrive still depends on rclone's shared login
 
@@ -335,20 +330,6 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 - Moving a vault to another storage.
 
 **How to test:** use a test vault without important files, and check afterwards that it can be recovered on another device.
-
-### 47. Recovery deletes the vault's database if the key file already exists
-
-**What happens:** you recover a vault with a key file on a computer that has the vault, and choose a folder that already has an `arx-runa.key`. The recovery fails, and the vault's database on the computer is deleted. Files that haven't been synced are lost, and a vault that was never synced is lost completely.
-
-**Why:** `recover_with_phrase` (`src-tauri/src/auth/ceremonies/recover_with_phrase.rs`) never replaces a key file, so it stops when there is one. It then removes the database, to clean up after a download. But it also does that when the database was there before the recovery.
-
-**Tested:** the recovery returned an error, and `vault.db` was gone.
-
-**Until it's fixed:** choose a folder without a key file.
-
-**Suggested fix:** only remove the database if this recovery downloaded it (`db_exists` is false). Also check for the key file before anything else, and tell the user that it is already there.
-
-**How to test:** recover a vault that is on the computer, with a key file that already exists. The database must still be there and open with the old password and key file.
 
 ### 48. A password change during a sync can leave the wrong files in the cloud
 
@@ -593,6 +574,12 @@ Smaller points about the structure:
 **Suggested fix:** lock the vault when the system says it is going to sleep, on all three systems, and explain in `docs/guides/security-model.md` what the app can't control. Encrypting the whole disk protects against the rest.
 
 **How to test:** send the "going to sleep" event in a test and check that the vault is locked. By hand: put the computer to sleep with an open vault and wake it.
+
+### 67. A key file that couldn't be written completely is left behind
+
+If the drive is full or is removed while a new key file is written, the unfinished file stays there. Nothing else has changed then, and the app doesn't accept a key file of the wrong size. But the next try in the same folder stops, because there already is a key file.
+
+**Why:** `write_owner_only_new` (`src-tauri/src/auth/staging.rs`) creates the file before it writes to it, and doesn't remove it when the writing fails. **Fix:** remove the file if it was created here. **Test:** needs a write that fails after the file is created, so the writing must be split from the creating first.
 
 ## Security and privacy improvements
 

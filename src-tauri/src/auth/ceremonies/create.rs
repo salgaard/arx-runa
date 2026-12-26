@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::OsRng;
 use rand::Rng;
@@ -44,6 +44,22 @@ impl Drop for VaultCleanupGuard {
     }
 }
 
+/// Returns where the new key file goes: `target`, or `arx-runa.key` in it if it is a folder.
+///
+/// Fails if there already is a key file.
+async fn resolve_new_key_file_path(target: &Path) -> Result<PathBuf, AuthenticationError> {
+    let is_directory = tokio::fs::metadata(target)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir());
+    let key_file_path = if is_directory {
+        target.join("arx-runa.key")
+    } else {
+        target.to_path_buf()
+    };
+    refuse_existing_key_file(&key_file_path).await?;
+    Ok(key_file_path)
+}
+
 /// Creates a new vault: derives keys, creates the SQLCipher DB, builds and
 /// uploads the vault header, and installs the resulting session.
 ///
@@ -53,6 +69,8 @@ impl Drop for VaultCleanupGuard {
 /// - [`AuthenticationError::VaultHeaderInvalid`] if the target key file's
 ///   parent directory is missing (Tier 2), the DB file already exists, or
 ///   the cloud upload fails.
+/// - [`AuthenticationError::KeyFileAlreadyExists`] if there already is a key
+///   file at the chosen place. Nothing has been created then.
 /// - [`AuthenticationError::InvalidCredentials`] if key derivation or DB
 ///   creation fails.
 /// - [`AuthenticationError::SessionAlreadyActive`] if a session is already
@@ -65,19 +83,21 @@ pub async fn create_vault(
     validate_new_vault_argon2_defaults(&request.argon2_params)?;
     let install_reservation = session_manager.reserve_session_install().await?;
 
-    match (request.tier, request.target_key_file_path.as_ref()) {
-        (Tier::One, Some(_)) | (Tier::Two, None) => {
-            return Err(AuthenticationError::VaultHeaderInvalid);
-        }
-        _ => {}
-    }
-
     if tokio::fs::try_exists(&request.vault_db_path)
         .await
         .map_err(|_| AuthenticationError::VaultHeaderInvalid)?
     {
         return Err(AuthenticationError::VaultHeaderInvalid);
     }
+
+    // Before anything is created, so a refused key file leaves nothing behind.
+    let new_key_file_path = match (request.tier, request.target_key_file_path.as_deref()) {
+        (Tier::One, None) => None,
+        (Tier::Two, Some(target)) => Some(resolve_new_key_file_path(target).await?),
+        (Tier::One, Some(_)) | (Tier::Two, None) => {
+            return Err(AuthenticationError::VaultHeaderInvalid);
+        }
+    };
 
     ensure_parent_directory_exists(&request.vault_db_path).await?;
 
@@ -87,56 +107,11 @@ pub async fn create_vault(
         key_file_path: None,
     };
 
-    // For Tier 2, validate key-file path and record whether it resolves to a directory.
-    // The result is reused below when resolving the final key-file path — no second I/O.
-    let mut key_file_is_dir = false;
-    if request.tier == Tier::Two {
-        let key_file_path = request
-            .target_key_file_path
-            .as_ref()
-            .ok_or(AuthenticationError::VaultHeaderInvalid)?;
-
-        match tokio::fs::metadata(key_file_path).await {
-            Ok(m) => {
-                if !m.is_dir() {
-                    return Err(AuthenticationError::VaultHeaderInvalid);
-                }
-                key_file_is_dir = true;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let parent = key_file_path
-                    .parent()
-                    .ok_or(AuthenticationError::VaultHeaderInvalid)?;
-                if !tokio::fs::try_exists(parent)
-                    .await
-                    .map_err(|_| AuthenticationError::VaultHeaderInvalid)?
-                {
-                    return Err(AuthenticationError::VaultHeaderInvalid);
-                }
-            }
-            Err(_) => {
-                return Err(AuthenticationError::VaultHeaderInvalid);
-            }
-        };
-    }
-
     let vault_id = VaultId::from_uuid(request.suggested_vault_id.unwrap_or_else(Uuid::new_v4));
 
     let mut key_file_bytes: Option<Zeroizing<[u8; 32]>> = None;
     let mut key_file_blake3_hex: Option<String> = None;
-    if request.tier == Tier::Two {
-        let key_file_path_input = request
-            .target_key_file_path
-            .as_ref()
-            .ok_or(AuthenticationError::VaultHeaderInvalid)?;
-
-        // Reuse the metadata result from validation above — no second I/O call.
-        let key_file_path = if key_file_is_dir {
-            key_file_path_input.join("arx-runa.key")
-        } else {
-            key_file_path_input.clone()
-        };
-
+    if let Some(key_file_path) = new_key_file_path {
         let mut buffer: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
         rand::rng().fill_bytes(buffer.as_mut_slice());
         staging::write_owner_only_new(&key_file_path, buffer.as_slice()).await?;
@@ -480,36 +455,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_create_vault_rejects_existing_tier_two_key_file_path_without_overwrite() {
+    async fn test_create_vault_when_the_key_file_already_exists_creates_nothing() {
         let _lock = ceremony_lock().await;
         let temp = temp_dir();
-        let vault_db_path = temp.path().join("vault.db");
-        let key_file_path = temp.path().join("existing-key.bin");
-        let existing_content = b"keep-existing-content";
-        std::fs::write(&key_file_path, existing_content).expect("seed key file must be written");
+        let vault_directory = temp.path().join("vault");
+        let key_file_directory = temp.path().join("usb-drive");
+        let existing_key_file = key_file_directory.join("arx-runa.key");
+        let existing_content = b"the key file of another vault";
+        std::fs::create_dir(&key_file_directory).unwrap();
+        std::fs::write(&existing_key_file, existing_content).unwrap();
 
-        let cloud = MockCloudTransport::new();
-        let session = test_session_manager();
-        let request = CreateVaultRequest {
-            tier: Tier::Two,
-            password_bytes: TEST_PASSWORD,
-            target_key_file_path: Some(key_file_path.clone()),
-            vault_db_path,
-            argon2_params: Argon2Params::DEFAULT,
-            chunk_size_bytes: CreateVaultRequest::DEFAULT_CHUNK_SIZE_BYTES,
-            epoch_buffer_enabled: CreateVaultRequest::DEFAULT_EPOCH_BUFFER_ENABLED,
-            vault_name: None,
-            suggested_vault_id: None,
-            primary_destination: None,
-        };
+        // The user can choose a folder, or the app can be given the file itself.
+        for target in [&key_file_directory, &existing_key_file] {
+            let request = CreateVaultRequest {
+                tier: Tier::Two,
+                password_bytes: TEST_PASSWORD,
+                target_key_file_path: Some(target.clone()),
+                vault_db_path: vault_directory.join("vault.db"),
+                argon2_params: Argon2Params::DEFAULT,
+                chunk_size_bytes: CreateVaultRequest::DEFAULT_CHUNK_SIZE_BYTES,
+                epoch_buffer_enabled: CreateVaultRequest::DEFAULT_EPOCH_BUFFER_ENABLED,
+                vault_name: None,
+                suggested_vault_id: None,
+                primary_destination: None,
+            };
 
-        let result = create_vault(request, &session, &cloud).await;
-        assert!(matches!(
-            result,
-            Err(AuthenticationError::VaultHeaderInvalid)
-        ));
-        let preserved = std::fs::read(&key_file_path).expect("key file must remain readable");
-        assert_eq!(preserved, existing_content);
+            let result =
+                create_vault(request, &test_session_manager(), &MockCloudTransport::new()).await;
+
+            assert!(
+                !vault_directory.exists(),
+                "no vault folder may be left behind"
+            );
+            assert!(
+                matches!(result, Err(AuthenticationError::KeyFileAlreadyExists)),
+                "got: {result:?}"
+            );
+            assert_eq!(std::fs::read(&existing_key_file).unwrap(), existing_content);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

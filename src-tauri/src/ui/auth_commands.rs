@@ -446,28 +446,9 @@ pub async fn create_vault(
     let vault_uuid = Uuid::new_v4();
     let vault_id_str = vault_uuid.hyphenated().to_string();
     let vault_dir = default_vault_root().join(&vault_id_str);
-    tokio::fs::create_dir_all(&vault_dir).await.map_err(|e| {
-        tracing::error!(?vault_dir, error = %e, "Failed to create vault directory");
-        IpcError::from(e)
-    })?;
     let db_path = vault_dir.join("vault.db");
 
     let tier_enum = if tier == 2 { Tier::Two } else { Tier::One };
-
-    if tier_enum == Tier::Two
-        && let Some(ref dest) = key_file_destination
-    {
-        let key_path = if dest.is_dir() {
-            dest.join("arx-runa.key")
-        } else {
-            dest.clone()
-        };
-        if key_path.exists() {
-            return Err(IpcError::InvalidInput(
-                "A key file already exists at that location. Choose a different directory.".into(),
-            ));
-        }
-    }
 
     let dest_session = destination_from_config(&primary_destination);
     let request = CreateVaultRequest {
@@ -494,7 +475,10 @@ pub async fn create_vault(
     )
     .await
     {
-        if let Err(cleanup_err) = tokio::fs::remove_dir_all(&vault_dir).await {
+        // The folder is only there if the ceremony got far enough to create it.
+        if let Err(cleanup_err) = tokio::fs::remove_dir_all(&vault_dir).await
+            && cleanup_err.kind() != std::io::ErrorKind::NotFound
+        {
             tracing::warn!(
                 ?cleanup_err,
                 "Failed to remove vault directory after ceremony failure"

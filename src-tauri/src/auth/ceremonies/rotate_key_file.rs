@@ -34,6 +34,7 @@ pub async fn rotate_key_file(
     if session_manager.state().await != crate::auth::LifecycleState::Active {
         return Err(AuthenticationError::SessionNotActive);
     }
+    refuse_existing_key_file(&request.target_new_key_file_path).await?;
     check_storage_folder(cloud_transport, vault_header).await?;
 
     let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
@@ -579,7 +580,7 @@ mod tests {
         .await;
         assert!(matches!(
             result,
-            Err(AuthenticationError::VaultHeaderInvalid)
+            Err(AuthenticationError::KeyFileAlreadyExists)
         ));
         let preserved = std::fs::read(&existing_target).expect("target file must remain readable");
         assert_eq!(preserved, existing_content);

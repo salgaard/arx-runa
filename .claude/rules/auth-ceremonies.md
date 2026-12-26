@@ -12,6 +12,7 @@ paths:
 - Give a vault new keys only with `change_vault_keys` (`ceremonies/helpers.rs`): it saves the new header as `vault-header-next.json`, changes the database in one transaction, and then puts the header in place. `unlock_vault` and `recover_with_phrase` try the waiting header when the normal one doesn't fit
 - Replace a saved `vault-header.json` with `auth::local_header::replace_header`, never by writing over it. Read it with `read_current_header` before changing keys or sending it to the cloud: it refuses while a header with other keys is waiting
 - After the keys have changed, a failed upload is not an error: `upload_changed_keys` notes it in the vault, and the next sync repairs the cloud. Until then, never send only the header: it must fit the manifest backup in the cloud (`setup_recovery` returns `SyncNeeded`)
+- A new key file: call `refuse_existing_key_file` before anything changes. When a ceremony fails, remove only what it made itself: `recover_with_phrase` may only remove a database that it downloaded
 - `install_session` and `swap_active_session` accept pre-derived keys; neither re-runs KDF
 - `MANIFEST_BACKUP_BLOB_NAME` is owned by `storage::cloud::manifest_backup` — do not re-declare in `auth::ceremonies`
 - `vault_identity` is written once in `create_vault`, re-wrapped in `change_password`/`rotate_key_file`; sharing code may only read that row (the wrapped private key is needed to open share packages) — never insert, update, or delete it

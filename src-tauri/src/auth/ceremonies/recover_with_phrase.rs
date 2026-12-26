@@ -74,6 +74,20 @@ pub async fn recover_with_phrase(
         return Err(AuthenticationError::NoRecoverySlot);
     }
 
+    // Tier 2 vaults get a new key file; Tier 1 has no key file.
+    let new_key_file_path = match header.tier {
+        1 => None,
+        2 => {
+            let path = request
+                .new_key_file_path
+                .as_deref()
+                .ok_or(AuthenticationError::VaultHeaderInvalid)?;
+            refuse_existing_key_file(path).await?;
+            Some(path)
+        }
+        _ => return Err(AuthenticationError::VaultHeaderInvalid),
+    };
+
     let mut opened = open_recovery_slot(&header, &canonical, &vault_id);
     if db_exists {
         // An interrupted key change can leave the header that fits the database under another name.
@@ -130,23 +144,21 @@ pub async fn recover_with_phrase(
         )?
     };
 
-    // For Tier 2 vaults generate a new key file; Tier 1 has no key file.
-    let new_key_file_bytes: Option<Zeroizing<[u8; 32]>> = match header.tier {
-        1 => None,
-        2 => {
-            let target = request
-                .new_key_file_path
-                .as_ref()
-                .ok_or(AuthenticationError::VaultHeaderInvalid)?;
+    let new_key_file_bytes: Option<Zeroizing<[u8; 32]>> = match new_key_file_path {
+        None => None,
+        Some(path) => {
             let mut key_file: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
             rand::rng().fill_bytes(key_file.as_mut_slice());
-            if let Err(e) = staging::write_owner_only_new(target, key_file.as_slice()).await {
-                let _ = tokio::fs::remove_file(&request.vault_db_path).await;
-                return Err(e);
+            if let Err(error) = staging::write_owner_only_new(path, key_file.as_slice()).await {
+                // Only a database that this recovery downloaded: another one may have files that
+                // are nowhere else.
+                if !db_exists {
+                    remove_file_if_exists(&request.vault_db_path).await;
+                }
+                return Err(error);
             }
             Some(key_file)
         }
-        _ => return Err(AuthenticationError::VaultHeaderInvalid),
     };
 
     let mut new_salt: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
@@ -193,10 +205,9 @@ pub async fn recover_with_phrase(
     .await
     {
         if failure.nothing_changed
-            && let Some(key_file_path) = request.new_key_file_path.as_ref()
-            && new_key_file_bytes.is_some()
+            && let Some(path) = new_key_file_path
         {
-            remove_file_if_exists(key_file_path).await;
+            remove_file_if_exists(path).await;
         }
         return Err(failure.into());
     }

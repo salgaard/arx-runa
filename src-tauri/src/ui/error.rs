@@ -94,6 +94,9 @@ impl From<crate::auth::AuthenticationError> for IpcError {
                  Sync the vault first, and then set up the recovery phrase."
                     .into(),
             ),
+            A::KeyFileAlreadyExists => IpcError::InvalidInput(
+                "A key file already exists at that location. Choose a different directory.".into(),
+            ),
         }
     }
 }
@@ -450,6 +453,17 @@ mod tests {
         let err = IpcError::from(crate::auth::AuthenticationError::InvalidRecoveryPhrase);
         let value = serde_json::to_value(&err).expect("serialisation must succeed");
         assert_eq!(value["kind"], "invalidInput");
+    }
+
+    #[test]
+    fn test_from_auth_error_key_file_already_exists_tells_the_user_what_to_do() {
+        let err = IpcError::from(crate::auth::AuthenticationError::KeyFileAlreadyExists);
+        let value = serde_json::to_value(&err).expect("serialisation must succeed");
+        assert_eq!(value["kind"], "invalidInput");
+        assert_eq!(
+            value["message"],
+            "A key file already exists at that location. Choose a different directory."
+        );
     }
 
     /// Verifies that `From<StorageError::NotFound>` emits notFound.
