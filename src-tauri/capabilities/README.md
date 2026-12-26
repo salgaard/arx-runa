@@ -14,27 +14,31 @@ where it could be read by other applications or persisted by clipboard managers.
 
 ### Outbound HTTP
 
-`tauri-plugin-http` is **not** declared. All cloud storage operations are
-proxied through the bundled `rclone` sidecar process (`tauri-plugin-shell`
-with a `shell:allow-execute` permission scoped to `rclone` only). The
-frontend never makes direct HTTP requests.
+`tauri-plugin-http` is **not** declared. The backend starts the bundled
+`rclone` program for all cloud storage operations. The frontend never makes
+direct HTTP requests.
 
-### Shell (general)
+### Programs
 
-`tauri-plugin-shell` is permitted **only** with
-`shell:allow-execute` targeting the bundled `rclone` sidecar. General shell
-execution is not enabled.
+`tauri-plugin-shell` is **not** declared, so the window can't start any
+program, not even `rclone`. Only the backend does that.
+
+### Files and links
+
+The window has no file system permissions, and can't open links with
+`tauri-plugin-opener` directly. It uses the app's own commands, which check
+the input first, for example `open_url`.
 
 ## What is permitted
 
 | Permission                | Scope                              | Reason                                  |
 |---------------------------|------------------------------------|-----------------------------------------|
-| `shell:allow-execute`     | `rclone` sidecar only              | Cloud storage transport                 |
+| `core:default`            | Tauri's default set                | Window and events                       |
+| `allow-<command>`         | The app's own commands, one by one | Everything the window asks the backend  |
 | `dialog:allow-open`       | Native file picker (read)          | Vault selection, key-file selection     |
 | `dialog:allow-save`       | Native file picker (write)         | Export destinations only                |
-| `opener:allow-open-url`   | `https://` scheme only             | OAuth browser launch                    |
-| `fs:allow-read-file`      | `$APPDATA`, `$DOCUMENT`            | Vault metadata and staged chunks        |
-| `fs:allow-write-file`     | `$APPDATA`, `$DOCUMENT`            | Vault metadata and staged chunks        |
+
+A test in `src/ui/security_audit.rs` fails if a permission of another kind is added.
 
 ## Design reference
 

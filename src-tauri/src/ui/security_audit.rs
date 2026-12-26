@@ -324,6 +324,49 @@ mod security_audit {
         );
     }
 
+    /// Verifies that the window may only call the app's own commands and open file dialogs.
+    ///
+    /// Any other permission would also be open to code that someone manages to run in the
+    /// window. The backend starts rclone itself, so the window doesn't need a permission for it.
+    #[test]
+    fn test_capabilities_allow_only_own_commands_and_file_dialogs() {
+        let capabilities_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let mut checked_files = 0;
+
+        for entry in fs::read_dir(&capabilities_dir)
+            .expect("capabilities folder must be readable")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let content = fs::read_to_string(&path).expect("capability file must be readable");
+            let capability: serde_json::Value =
+                serde_json::from_str(&content).expect("capability file must be valid JSON");
+            let permissions = capability["permissions"]
+                .as_array()
+                .expect("capability must have a list of permissions");
+
+            for permission in permissions {
+                // A permission with a scope is an object, so it isn't one of the allowed ones.
+                let is_allowed = permission.as_str().is_some_and(|name| {
+                    name.starts_with("allow-")
+                        || ["core:default", "dialog:allow-open", "dialog:allow-save"]
+                            .contains(&name)
+                });
+                assert!(
+                    is_allowed,
+                    "{} gives the window a permission it must not have: {permission}",
+                    path.display(),
+                );
+            }
+            checked_files += 1;
+        }
+
+        assert!(checked_files > 0, "no capability files were checked");
+    }
+
     /// Verifies that the `tempfile` crate is not used inside the decrypt pipeline.
     ///
     /// The decrypt pipeline must never write plaintext to OS temp directories.
