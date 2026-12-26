@@ -71,16 +71,6 @@
     "allow-prefetch-video",
     "allow-check-cloud-configured",
     "allow-configure-cloud",
-    "allow-select-oauth-drive",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "rclone",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    }
+    "allow-select-oauth-drive"
   ]
 }
