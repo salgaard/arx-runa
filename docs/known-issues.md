@@ -2,11 +2,11 @@
 
 This is a list of everything known to be wrong or worth improving in Arx Runa. It was collected on 25 December 2026 from the project's own reviews, the exam preparation and a new check of the code. Nothing on it has been fixed yet unless the text says so.
 
-Every point was checked against `master` with pull request #51 included. Line numbers are from that version, so search for the function name if they have moved. Issues 53-64 were added on 26 December 2026 from a review of the code structure, and checked against `master` with pull request #65.
+Every point was checked against `master` with pull request #51 included. Line numbers are from that version, so search for the function name if they have moved. Issues 53-66 were added on 26 December 2026 from a review of the code structure, and checked against `master` with pull request #65.
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 65.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 67.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -64,9 +64,11 @@ The most important issues are first, both the groups and the issues in each grou
 | 64 | Revoked and expired shares can stay open | Read | Medium |
 | 15 | Three points that aren't described here | Read | Medium |
 | 59 | Removing the USB drive doesn't lock the vault | Read | Small |
+| 66 | Sleep doesn't lock the vault, and memory can end up on disk | Read | Medium |
 | 60 | Cloud logins can stay on disk after a crash | Read | Medium |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
 | 23 | An old copy in the cloud isn't noticed | Read | Medium |
+| 65 | You can't see who a shared file is from | Read | Medium |
 | 19 | Contact fingerprints are short and can't be marked as verified | Read | Medium |
 | 24 | Videos, HEIC and TIFF files keep their metadata | Read | Medium |
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
@@ -260,6 +262,7 @@ None of these change how the app works.
 - `src/sharing/cloud.rs:1-7` says files are copied and never decrypted, but they are encrypted again with a new key.
 - `src/storage/cloud/rclone.rs:248`: `cleanup_session_artifacts` promises to clean up and does nothing. The real clean-up is in `destination_session.rs`.
 - `src/ui/sync_commands.rs:1186`: the "Phase 6.5 note" says missing blobs aren't fetched, but they are fetched from the primary destination.
+- `src/ui/sync_commands.rs:728`: the comment on `pull_and_reconcile` says that it fetches missing blobs, but it only fetches the manifest.
 - `src/ui/video_stream.rs:6` says only one chunk is in memory at a time.
 - `benches/crypto_benchmarks.rs:5` says "Bilag C" and means D. Lines 71-93 also copy the data inside the timed part, so the results are slightly too slow.
 
@@ -570,6 +573,26 @@ Smaller points about the structure:
 **Suggested fix:** put all of it in one function in `sharing`: delete the files, remove the login, and mark the share as revoked last. If a step fails, the share stays active, so it can be tried again. Use the function for expired shares too, call it after every sync, and show errors in the window.
 
 **How to test:** share a file with two contacts, let the removal of the login fail in the mock cloud and revoke one. The share must still be active, and an error must be returned. Let a share expire and run a normal sync: its login must be removed.
+
+### 65. You can't see who a shared file is from
+
+**What happens:** the window has a line that says "From:" and the name of the contact, but it is never shown. The package doesn't prove who made it either. Anyone who has your public key can make a package for you and put another person's public key in it as the sender.
+
+**Why:** `import_share_package` (`src-tauri/src/sharing/packages.rs:146`) always saves the sender as `None`. The packages use the Base mode of HPKE, which hides the contents but doesn't say who sent them. `docs/research/file-sharing-cryptography.md` left this open under "HPKE sender authentication".
+
+**Suggested fix:** do both parts together. Use the Auth mode of HPKE, where the sender's private key is part of the encryption, and then find the contact by that key. If only the name is added, anyone can pretend to be one of your contacts. This changes the format of the packages, so it fits well with issue 20. Correct `docs/guides/security-model.md` too: it says that only people you gave your public key to can make packages for you, but the key can be passed on.
+
+**How to test:** a package from a contact must show the contact's name. A package with a contact's public key, but made without their private key, must be refused.
+
+### 66. Sleep doesn't lock the vault, and memory can end up on disk
+
+**What happens:** the vault stays open when the computer goes to sleep. If the computer hibernates, everything in memory is saved to disk, also the keys. Decrypted files can be saved to disk without that, because the system may move memory to the disk when it runs low. The app doesn't write any of this itself.
+
+**Why:** nothing in the app listens for sleep. Only the keys are locked in memory (`src-tauri/src/memory/secure_buffer.rs`), and that lock doesn't cover hibernation. Large files can't be locked the same way, because systems limit how much memory a program may lock.
+
+**Suggested fix:** lock the vault when the system says it is going to sleep, on all three systems, and explain in `docs/guides/security-model.md` what the app can't control. Encrypting the whole disk protects against the rest.
+
+**How to test:** send the "going to sleep" event in a test and check that the vault is locked. By hand: put the computer to sleep with an open vault and wake it.
 
 ## Security and privacy improvements
 
