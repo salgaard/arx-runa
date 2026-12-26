@@ -1,8 +1,8 @@
 ---
 paths:
-  - "docs/architecture/designs/**/diagrams/**"
-  - "docs/architecture/diagrams/**"
-  - "docs/report/**"
+  - "docs/how-it-works/**"
+  - "docs/use-cases/**"
+  - "docs/guides/**"
 ---
 
 # Mermaid Diagrams
@@ -18,9 +18,7 @@ paths:
 | `stateDiagram-v2` | Session lifecycle, vault state machine |
 | `graph TD` | Information flows |
 
-Stick to these six types only. Experimental types (`architecture-beta`, `C4`, `timeline`) not used for core docs.
-
-see https://mermaid.js.org/syntax/examples.html for multiple types and how to use. there are many subpages in https://mermaid.js.org/syntax/ like https://mermaid.js.org/syntax/architecture.html.
+Use only these six types. The experimental ones (`architecture-beta`, `C4`, `timeline`) can change or fail to show.
 
 ## Critical Syntax Constraints
 
@@ -28,7 +26,7 @@ see https://mermaid.js.org/syntax/examples.html for multiple types and how to us
 - Line breaks: `<br/>` — never `\n`
 - Arrows: `#45;#62;` — never `->` or `-&gt;` (cause empty squares in v11)
 - Pipe char: `#124;` for `|`, `#124;#124;` for `||` — never literal (parsed as edge-label delimiter)
-- Unicode/emoji: ASCII only — `>=` not `≥`, no emoji in labels
+- Characters like `→` and `≥` only inside quoted labels (`["a → b"]`); no emoji
 - Reserved word: never use `end` as node ID; use `END` or `["end"]`
 - Node IDs: never start with `o-` or `x-` (creates special edges)
 - Edge labels: `-->|text|` only — never `-->|"quoted text"|`
@@ -46,6 +44,8 @@ see https://mermaid.js.org/syntax/examples.html for multiple types and how to us
 - Descriptive node IDs (`AUTH`, `CRYPTO`) — never `a`, `b`, `c`; label every edge; intermediate nodes must be explicit
 
 ## Color Palette
+
+For new diagrams. When you change an existing one, keep the colours it has.
 
 ```
 classDef secret   fill:#dc2626,stroke:#991b1b,color:#fff
