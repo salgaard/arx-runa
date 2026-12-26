@@ -36,7 +36,7 @@ paths:
 
 ## EXIF stripping
 - Always done before encryption for `image/jpeg`, `image/png` (magic bytes, not extension); strips metadata in RAM — disk file never modified; MP4/QuickTime and TIFF excluded; unsupported containers pass through
-- JPEG: drops comments and every APP block except JFIF, ICC profile and Adobe. PNG: drops `eXIf`, text, `tIME` and `caBX`; unknown chunks stay, because programs save their own work in them
+- Drops only what is known to be metadata (`is_jpeg_metadata`, and the chunk names in `strip_png_metadata`). Unknown blocks and chunks stay, because they can hold data the user needs, such as the temperatures from a thermal camera. The exceptions are APP1, APP2, APP12 and APP13 in a JPEG, where metadata normally is: there, only known data stays
 - Keeps the rotation, as a new EXIF block with nothing else
 - Never loses the picture: if a photo can't be read up to its picture data, `strip_exif` returns the original bytes with `metadata_kept`, and the window names the photo (only while that vault is open)
 
