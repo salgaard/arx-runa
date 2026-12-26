@@ -1214,14 +1214,14 @@ pub fn VaultBrowser() -> impl IntoView {
 
     view! {
         <div class="flex flex-col gap-4 h-full">
-            <div class="flex items-center justify-between">
-                <Breadcrumbs path=current_path />
-                <div class="flex items-center gap-4">
-                    <p class="text-text-secondary text-xs" data-testid="photo-metadata-note">
-                        "Location and camera data is removed from JPEG and PNG photos."
-                    </p>
+            <div class="flex flex-col gap-2">
+                <div class="flex items-center justify-between">
+                    <Breadcrumbs path=current_path />
                     <UploadButton />
                 </div>
+                <p class="text-text-secondary text-xs text-right" data-testid="photo-metadata-note">
+                    "Location and camera data is removed from JPEG and PNG photos."
+                </p>
             </div>
 
             {move || vault.read().error.clone().map(|e| view! {

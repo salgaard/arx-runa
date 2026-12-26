@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 74.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 77.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -45,7 +45,9 @@ The most important issues are first, both the groups and the issues in each grou
 | 52 | A fetched vault doesn't use the storage you chose | Read | Medium |
 | 72 | A backup to a drive that isn't mounted lands on the computer's own disk | Partly tested | Small |
 | 39 | A vault can be created without choosing a folder | Tested | Small |
+| 76 | Inside a folder, the path shows an ID instead of the folder's name | Tested | Small |
 | 68 | The upload window can stay open after an upload | Read | Small |
+| 74 | HDR photos lose their HDR effect | Read | Medium |
 | 41 | Starting the app twice removes the first one's cloud login | Read | Small |
 | 44 | OneDrive still depends on rclone's shared login | Read | Medium |
 | 63 | The "click here to authorize" link does nothing | Partly tested | Small |
@@ -71,6 +73,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 19 | Contact fingerprints are short and can't be marked as verified | Read | Medium |
 | 24 | Videos, HEIC and TIFF files keep their metadata | Read | Medium |
 | 69 | Data after the picture in a photo is kept | Read | Small |
+| 75 | Some damaged JPEG files keep their metadata without a warning | Read | Small |
 | 71 | File names can show on the lock screen after "Pull & Sync" | Read | Small |
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
 | 18 | `rclone.conf` is on disk while the vault is open | Read | Large |
@@ -567,6 +570,26 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **Suggested fix:** stop the timer once more in `lock`, after the wait. **How to test:** `test_activity_does_not_stop_a_waiting_lock` has the same setup. Check there that no timer is left.
 
+### 74. HDR photos lose their HDR effect
+
+**What happens:** many newer phones save photos with a brighter version for HDR screens. After an upload, such a JPEG probably looks like a normal photo. The normal picture isn't damaged. The app doesn't say that anything is lost.
+
+**Why:** the brightness data is a second picture after the first one, and stays in the file. But the blocks that tell a viewer where it is and how to use it are in the XMP data (`APP1`) and in `APP2`, and `strip_jpeg_metadata` (`src-tauri/src/storage/pipeline/exif.rs`) removes both.
+
+**Suggested fix:** write new blocks with only what the HDR effect needs, as is done for the rotation. Do it together with issue 69, because the second picture can have location data of its own.
+
+**How to test:** upload an HDR photo from a phone that has location data, and look at the downloaded file on an HDR screen. The effect must be there and the location must be gone, also in the second picture.
+
+### 76. Inside a folder, the path shows an ID instead of the folder's name
+
+**What happens:** when you open a folder, the path above the files shows a long ID, such as `c182051b-17e1-45b9-90a1-6e042f0374de`, instead of the name. In a folder inside another folder, only the innermost one is shown, so you can only go back to the top, not one level up.
+
+**Why:** the window uses the folder's ID as its path, and `split_path_segments` (`src/vault.rs`) shows that path as it is.
+
+**Tested:** seen in the app, in a folder two levels down.
+
+**Suggested fix:** keep a list of the opened folders with both ID and name in the vault state, and show the names. The list must be cleared when the vault is locked. **How to test:** a unit test for the list, and open a folder in a folder with `run-app`.
+
 ## Security and privacy improvements
 
 None of these is known to have exposed anyone's files. Some are limits of the design that can be made smaller.
@@ -650,6 +673,12 @@ Some phones and cameras store more after the picture in a JPEG, for example a se
 If the vault is locked while "Pull & Sync" is running and some files got a new name because of a conflict, a message with their names is shown for four seconds, also when the vault is locked.
 
 **Why:** `pull_and_reconcile_then_sync` (`src/state/sync_context.rs`) doesn't check that the vault is still open. **Fix:** leave out the names if it isn't, as `warn_about_kept_metadata` (`src/vault.rs`) does. **Test:** lock the vault before the answer arrives, and check the message.
+
+### 75. Some damaged JPEG files keep their metadata without a warning
+
+A JPEG with stray bytes right after its first two (`FF D8`) is saved unchanged, with its location data, and the app doesn't say so. Many programs skip such bytes and still show the photo, so it isn't clear that anything is wrong with it. It is rare.
+
+**Why:** `is_image_magic` (`src-tauri/src/storage/pipeline/exif.rs`) only takes a file for a JPEG if it starts with `FF D8 FF`. That keeps the warning away from other files that happen to start with `FF D8`. **Fix:** treat a file that starts with `FF D8` as a photo that can't be read if its name also ends in `.jpg` or `.jpeg`. **Test:** a photo with stray bytes there must give the warning, and another kind of file with the same two bytes must not.
 
 ## Ideas for later
 

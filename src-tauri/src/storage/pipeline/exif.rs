@@ -11,12 +11,29 @@ const JPEG_START: &[u8] = &[0xFF, 0xD8, 0xFF];
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// What an APP1 block with EXIF data starts with.
 const EXIF_PREFIX: &[u8] = b"Exif\0\0";
-/// The APP blocks that change how a JPEG looks, and what they start with: the pixel shape, the
-/// colour profile and how the colours are stored.
-const PICTURE_APP_PREFIXES: &[(u8, &[u8])] = &[
-    (0xE0, b"JFIF\0"),
-    (0xE2, b"ICC_PROFILE\0"),
-    (0xEE, b"Adobe"),
+/// What an APP0 block with the pixel shape starts with.
+const JFIF_PREFIX: &[u8] = b"JFIF\0";
+/// The length of EXIF data that has a rotation and nothing else.
+const ROTATION_ONLY_LENGTH: usize = 26;
+/// APP blocks with metadata, and what they start with. The names are from ExifTool's list:
+/// <https://exiftool.org/TagNames/JPEG.html>
+const METADATA_PREFIXES: &[(u8, &[u8])] = &[
+    (0xE0, b"JFXX\0"), // a preview
+    (0xE3, b"Meta\0\0"),
+    (0xE3, b"META\0\0"),
+    (0xE3, b"Exif\0\0"),
+    (0xE5, b"RMETA\0"),
+    (0xE6, b"GoPro\0"),
+    (0xE7, b"PENTAX \0"),
+    (0xE7, b"RICOH\0"),
+    (0xE7, b"HUAWEI\0\0"),
+    (0xE7, b"\x1AQualcomm Camera Attributes"),
+    (0xE7, b"DJI-DBG\0"),
+    (0xE8, b"SEAL\0"), // who made the photo
+    (0xE9, b"SEAL\0"),
+    (0xE9, b"Media Jukebox\0"),
+    (0xEA, b"UNICODE\0"), // a comment
+    (0xEB, b"JP"),        // who made the photo, and how (C2PA)
 ];
 
 /// A photo that is ready to be encrypted.
@@ -59,13 +76,32 @@ pub(crate) fn strip_exif(bytes: Zeroizing<Vec<u8>>) -> StrippedImage {
     }
 }
 
-/// Copies a JPEG without comments and APP blocks, which is where programs and cameras put extra
-/// data. Only the rotation and the APP blocks that change how the picture looks are kept.
+/// Returns `true` if a JPEG block has location, camera or text data, or a preview.
+///
+/// Unknown blocks don't count, because some cameras and programs save data in them that the user
+/// needs. In the blocks where metadata normally is, they do count.
+fn is_jpeg_metadata(marker: u8, contents: &[u8]) -> bool {
+    match marker {
+        // Canon's oldest camera data.
+        0xE0 if contents.get(6..14) == Some(b"HEAPJPGM") => true,
+        // EXIF, XMP and others. FLIR and Parrot save temperatures here.
+        0xE1 => !contents.starts_with(b"FLIR\0") && !contents.starts_with(b"PARROT\0"),
+        // Previews and more pictures. InfiRay marks photos with temperatures here.
+        0xE2 => !contents.starts_with(b"ICC_PROFILE\0") && contents.get(4..10) != Some(b"IJPEG\0"),
+        // Picture info, IPTC and comments.
+        0xEC | 0xED | 0xFE => true,
+        _ => METADATA_PREFIXES
+            .iter()
+            .any(|&(app, prefix)| marker == app && contents.starts_with(prefix)),
+    }
+}
+
+/// Copies a JPEG without its metadata, except for the rotation.
 ///
 /// Everything from the picture data on is copied unchanged. Returns `None` if the blocks before
 /// it can't be read.
 fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    let mut stripped = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    let mut stripped = reserve_for_stripped(bytes);
     stripped.extend_from_slice(bytes.get(..2)?);
     let mut position = 2;
     let mut has_rotation = false;
@@ -105,16 +141,13 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
             return Some(stripped);
         }
 
-        let belongs_to_picture = match marker {
-            // Every APP block, from APP0 to APP15.
-            0xE0..=0xEF => PICTURE_APP_PREFIXES
-                .iter()
-                .any(|&(app, prefix)| marker == app && contents.starts_with(prefix)),
-            // A comment.
-            0xFE => false,
-            _ => true,
-        };
-        if belongs_to_picture {
+        if marker == 0xE0 && contents.starts_with(JFIF_PREFIX) && contents.len() > 14 {
+            // The first 12 bytes are the pixel shape. Then come the width and height of a preview,
+            // and the preview.
+            stripped.extend_from_slice(&[0xFF, marker, 0, 16]);
+            stripped.extend_from_slice(&contents[..12]);
+            stripped.extend_from_slice(&[0, 0]);
+        } else if !is_jpeg_metadata(marker, contents) {
             stripped.extend_from_slice(&[0xFF, marker]);
             stripped.extend_from_slice(&bytes[position..segment_end]);
         } else if marker == 0xE1
@@ -137,7 +170,7 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 ///
 /// Returns `None` if the chunks can't be read all the way to the last one.
 fn strip_png_metadata(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    let mut stripped = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    let mut stripped = reserve_for_stripped(bytes);
     stripped.extend_from_slice(PNG_SIGNATURE);
     let mut position = PNG_SIGNATURE.len();
     let mut has_rotation = false;
@@ -177,6 +210,12 @@ fn strip_png_metadata(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         }
         position = chunk_end;
     }
+}
+
+/// Reserves enough space for a photo without metadata, so it is never moved in memory: the old
+/// copy wouldn't be wiped. The new EXIF block can be larger than the one it replaces.
+fn reserve_for_stripped(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(Vec::with_capacity(bytes.len() + ROTATION_ONLY_LENGTH))
 }
 
 /// Finds the rotation in EXIF data: a number from 1 to 8.
@@ -223,7 +262,7 @@ fn read_rotation(exif: &[u8]) -> Option<u8> {
 }
 
 /// Writes EXIF data that has a rotation and nothing else.
-fn rotation_only_exif(rotation: u8) -> [u8; 26] {
+fn rotation_only_exif(rotation: u8) -> [u8; ROTATION_ONLY_LENGTH] {
     let mut exif = *b"MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0";
     exif[19] = rotation;
     exif
@@ -271,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_exif_jpeg_removes_everything_but_the_picture_blocks() {
+    fn test_strip_exif_jpeg_removes_known_metadata() {
         let picture_blocks = [
             jfif_segment(),
             jpeg_segment(0xEE, b"Adobe\0\x64\0\0\0\0\x01"),
@@ -279,15 +318,21 @@ mod tests {
         ];
         let mut segments = picture_blocks.to_vec();
         for (marker, contents) in [
-            (0xE0, &b"HEAPJPGMcamera"[..]),
+            (0xE0, &b"JFXX\0\x10thumbnail"[..]),
+            (0xE0, b"II\x1A\0\0\0HEAPJPGMcamera"),
             (0xE1, b"Exif\0\0location"),
             (0xE1, b"http://ns.adobe.com/xap/1.0/\0location"),
+            (0xE1, b"unknown location"),
             (0xE2, b"MPF\0other"),
+            (0xE3, b"Meta\0\0camera"),
+            (0xE5, b"RMETA\0location"),
             (0xE6, b"GoPro\0location"),
-            (0xEB, b"JP\0location"),
+            (0xE7, b"PENTAX \0camera"),
+            (0xE9, b"Media Jukebox\0places"),
+            (0xEA, b"UNICODE\0comment"),
+            (0xEB, b"JP\0\x01location"),
             (0xEC, b"[picture info]camera"),
             (0xED, b"Photoshop 3.0\0location"),
-            (0xEE, b"camera"),
             (0xFE, b"location"),
         ] {
             segments.insert(1, jpeg_segment(marker, contents));
@@ -297,6 +342,51 @@ mod tests {
 
         assert_eq!(bytes, jpeg_with_segments(&picture_blocks));
         assert!(!metadata_kept);
+    }
+
+    /// Thermal cameras save the temperatures in blocks of their own. Without them, only the
+    /// picture of the temperatures is left.
+    #[test]
+    fn test_strip_exif_jpeg_keeps_thermal_data_and_unknown_blocks() {
+        let photo = jpeg_with_segments(&[
+            jpeg_segment(0xE1, b"FLIR\0temperatures"),
+            jpeg_segment(0xE1, b"PARROT\0II\x2A\0temperatures"),
+            jpeg_segment(0xE2, b"\x01\x02\x03\x04IJPEG\0version"),
+            jpeg_segment(0xE3, &[0x55; 5000]),
+            jpeg_segment(0xE4, b"\xAA\x55\x12\x06settings"),
+            jpeg_segment(0xE5, b"calibration"),
+            jpeg_segment(0xEF, b"unknown"),
+        ]);
+
+        let (bytes, metadata_kept) = strip(photo.clone());
+
+        assert_eq!(bytes, photo);
+        assert!(!metadata_kept);
+    }
+
+    /// The small preview can show what was cropped away in the photo itself.
+    #[test]
+    fn test_strip_exif_jpeg_removes_the_preview_in_the_jfif_block() {
+        let with_preview = b"JFIF\0\x01\x01\0\0\x01\0\x01\x02\x01preview";
+        let photo = jpeg_with_segments(&[jpeg_segment(0xE0, with_preview)]);
+
+        assert_eq!(strip(photo).0, jpeg_with_segments(&[jfif_segment()]));
+    }
+
+    /// When a list of bytes grows past its reserved space, it is moved and the old copy isn't
+    /// wiped. It then gets twice the space.
+    #[test]
+    fn test_strip_exif_never_moves_the_photo_in_memory() {
+        // Without the number of the next list, which some programs leave out.
+        let smallest_exif = &rotation_only_exif(6)[..22];
+        for photo in [
+            jpeg_with_segments(&[jpeg_exif(smallest_exif)]),
+            png_with_chunks(&[png_chunk(b"eXIf", smallest_exif)]),
+        ] {
+            let result = super::strip_exif(photo.clone().into());
+            assert!(result.bytes.len() > photo.len());
+            assert!(result.bytes.capacity() < 2 * photo.len());
+        }
     }
 
     #[test]

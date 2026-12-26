@@ -5,7 +5,7 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::use_location;
 
-use crate::components::{Spinner, StaleManifestBanner, SyncConflictDialog};
+use crate::components::{Spinner, StaleManifestBanner, SyncConflictDialog, use_toast};
 use crate::invoke::invoke_command;
 use crate::state::{
     use_session, use_session_actions, use_sync, use_sync_actions, use_vault_actions,
@@ -145,8 +145,8 @@ pub fn format_countdown_seconds(remaining: u64) -> String {
 
 /// Footer status bar showing the session countdown, last-synced timestamp, and a lock button.
 ///
-/// The lock button clears Vault and Sync state immediately (those hold sensitive file-list
-/// data) then awaits `lock_session` IPC before clearing Session state. This ordering
+/// The lock button clears Vault and Sync state and the file names in messages immediately
+/// (those hold sensitive file-list data) then awaits `lock_session` IPC before clearing Session state. This ordering
 /// ensures the backend session is fully locked before the VaultPicker re-renders,
 /// preventing a race where `authenticate` arrives at the backend while a session is
 /// still active. Session state (`vault_id`, `timeout_seconds`) contains no key material,
@@ -162,6 +162,7 @@ pub fn SessionStatusBar() -> impl IntoView {
     let on_lock = move |_| {
         vault_actions.clear();
         sync_actions.clear();
+        use_toast().hide_file_names();
         leptos::task::spawn_local(async move {
             let _ = invoke_command::<(), ()>("lock_session", &()).await;
             session_actions.clear();
