@@ -17,7 +17,7 @@ paths:
 - `SessionEvent` must never contain secret material
 - Auth backoff: delay = min(30s, 2^(attempts-1) s) before returning `InvalidCredentials`; counts consecutive failures after KDF derivation; resets on successful session installation
 - Key accessor methods invoke closures under session read lock — no key buffer may escape the closure
-- Errors: `InvalidCredentials` (wrong password or key file — caller cannot distinguish); `KeyFileNotFound` (no 32-byte file matches vault header BLAKE3 hash — does not reveal password status); other: `MemoryLockFailed`, `VaultHeaderInvalid`, `InvalidRecoveryPhrase`, `NoRecoverySlot`, `SessionAlreadyActive`
+- Errors: `InvalidCredentials` (wrong password or key file — caller cannot distinguish); `KeyFileNotFound` (no 32-byte file matches vault header BLAKE3 hash — does not reveal password status); other: `MemoryLockFailed`, `VaultHeaderInvalid`, `InvalidRecoveryPhrase`, `NoRecoverySlot`, `SessionAlreadyActive`, `KeyChangeUnfinished` (a header with other keys is waiting; unlocking finishes the change), `SyncNeeded` (the cloud may still have the old keys)
 - Never log key file contents or derived keys
 - Traits: `KeySource`: `read_key() -> Result<Zeroizing<[u8; 32]>, KeySourceError>`; `DeviceMonitor`: `watch() -> Pin<Box<dyn Stream<Item = DeviceEvent> + Send>>`
 - Ceremony and recovery slot rules: see auth-ceremonies.md (loads automatically on src-tauri/src/auth/ceremonies/**)

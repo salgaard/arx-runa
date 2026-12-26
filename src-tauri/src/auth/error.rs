@@ -55,6 +55,14 @@ pub enum AuthenticationError {
     #[error("the storage could not be reached")]
     StorageUnreachable,
 
+    /// A password or key file change isn't finished, so the saved header may not fit the database.
+    #[error("a key change is not finished")]
+    KeyChangeUnfinished,
+
+    /// The cloud may still have the old keys, so a new header alone would not fit the rest there.
+    #[error("the cloud must be synced first")]
+    SyncNeeded,
+
     /// A key-source operation failed.
     #[error(transparent)]
     KeySource(#[from] KeySourceError),
@@ -82,6 +90,8 @@ impl AuthenticationError {
             Self::NoRecoverySlot => "NoRecoverySlot",
             Self::FolderHasAnotherVault => "FolderHasAnotherVault",
             Self::StorageUnreachable => "StorageUnreachable",
+            Self::KeyChangeUnfinished => "KeyChangeUnfinished",
+            Self::SyncNeeded => "SyncNeeded",
             Self::KeySource(_) => "KeySource",
             _ => "Unknown",
         }

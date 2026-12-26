@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use bip39::{Language, Mnemonic};
 use rand::Rng;
 use zeroize::Zeroizing;
@@ -8,7 +10,7 @@ use crate::auth::TransportProvider;
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::derive_master_key_into;
 use crate::auth::session::{SessionKeys, SessionManager};
-use crate::auth::staging;
+use crate::auth::{local_header, staging};
 use crate::crypto::{FileId, SqlcipherKey, VaultId, wrap_master_key_for_recovery};
 use crate::storage::cloud::upload_vault_header;
 use crate::storage::cloud::vault_header::{RecoverySlot, VaultHeader};
@@ -22,6 +24,9 @@ use super::VAULT_HEADER_BLOB_NAME;
 /// The caller **must** display the phrase, require user acknowledgement,
 /// then drop the `Zeroizing<String>`. The phrase is never persisted, never
 /// logged, and never returned again.
+///
+/// It is only returned when the new slot is saved, both in the cloud and on this computer. Without
+/// the slot, the phrase would never work.
 pub async fn setup_recovery(
     request: SetupRecoveryRequest<'_>,
     session_manager: &SessionManager,
@@ -35,6 +40,10 @@ pub async fn setup_recovery(
         return Err(AuthenticationError::SessionNotActive);
     }
     check_storage_folder(cloud_transport, vault_header).await?;
+    // Only the header is sent here. It must fit the manifest backup that is already in the cloud.
+    if cloud_transport.is_configured() && cloud_may_have_old_keys(session_manager).await {
+        return Err(AuthenticationError::SyncNeeded);
+    }
 
     let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
     let current_params = argon2_parameters_from_json(&vault_header.argon2_params);
@@ -108,15 +117,30 @@ pub async fn setup_recovery(
     };
     vault_header.recovery_slots.push(slot);
 
-    let staging_dir = staging::staging_directory().await?;
-    let upload_result = upload_vault_header(vault_header, cloud_transport, &staging_dir).await;
-    if let Err(error) = upload_result {
+    if let Err(error) = save_new_slot(vault_header, &request.vault_db_path, cloud_transport).await {
         vault_header.recovery_slots.pop();
-        return Err(map_vault_header_sync_error(error));
+        return Err(error);
     }
 
     drop(recovery_salt);
     Ok(phrase_string)
+}
+
+/// Saves the header with the new slot in the cloud, and then on this computer.
+///
+/// If the second step fails, the cloud has a slot that nobody knows the phrase for. That does no
+/// harm, and the next sync removes it.
+async fn save_new_slot(
+    vault_header: &VaultHeader,
+    vault_db_path: &Path,
+    cloud_transport: &dyn TransportProvider,
+) -> Result<(), AuthenticationError> {
+    let staging_dir = staging::staging_directory().await?;
+    upload_vault_header(vault_header, cloud_transport, &staging_dir)
+        .await
+        .map_err(map_vault_header_sync_error)?;
+    let header_path = local_header::header_path_for(vault_db_path)?;
+    local_header::replace_header(&header_path, vault_header).await
 }
 
 #[cfg(test)]

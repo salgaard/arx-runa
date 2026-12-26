@@ -14,8 +14,8 @@ use super::types::Argon2MigrationIntent;
 use crate::auth::TransportProvider;
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::{Argon2Params, derive_master_key_into};
-use crate::auth::session::SessionKeys;
-use crate::auth::staging;
+use crate::auth::session::{SessionKeys, SessionManager};
+use crate::auth::{local_header, staging};
 use crate::crypto::{
     FileId, FileKey, KeyEncryptionKey, MasterKey, RecoveryKey, SqlcipherKey, VaultId,
     WrappedFileKey, WrappedMasterKey, unwrap_file_key, unwrap_master_key_from_recovery,
@@ -23,7 +23,11 @@ use crate::crypto::{
 };
 use crate::storage::cloud::sync::refuse_another_vaults_folder;
 use crate::storage::cloud::vault_header::{Argon2ParametersJson, VaultHeader};
-use crate::storage::cloud::{SyncError, VaultHeaderSyncError};
+use crate::storage::cloud::{
+    PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, VaultHeaderSyncError, upload_manifest_backup,
+    upload_vault_header,
+};
+use crate::storage::metadata_store::MetadataStore;
 
 /// Fails if the storage folder holds another vault, or if that can't be checked.
 ///
@@ -396,13 +400,219 @@ pub(super) fn resolve_recovery_slot_action(
     }
 }
 
-/// Re-wraps all file keys and the identity key inside an open SQLCipher connection,
-/// then commits and rekeys the database.  Called from inside `spawn_blocking`.
-pub(super) fn rekey_vault_db(
+/// A key change that failed.
+pub(super) struct KeyChangeFailure {
+    error: AuthenticationError,
+    /// The database certainly has its old keys, so what was made for the new ones can be removed.
+    pub(super) nothing_changed: bool,
+}
+
+impl From<KeyChangeFailure> for AuthenticationError {
+    fn from(failure: KeyChangeFailure) -> Self {
+        failure.error
+    }
+}
+
+impl From<AuthenticationError> for KeyChangeFailure {
+    /// For errors from before the database is touched.
+    fn from(error: AuthenticationError) -> Self {
+        Self {
+            error,
+            nothing_changed: true,
+        }
+    }
+}
+
+/// Gives the vault its new keys: the database and the header saved on this computer.
+///
+/// The vault can be opened wherever this stops, see [`local_header`].
+pub(super) async fn change_vault_keys(
+    vault_db_path: &Path,
+    current_keys: &SessionKeys,
+    new_keys: &SessionKeys,
+    new_header: &VaultHeader,
+    vault_id: &VaultId,
+) -> Result<(), KeyChangeFailure> {
+    // Checked before the new header is saved: if the current header doesn't fit the database, the
+    // one that does may be waiting from an earlier change, and saving would replace it.
+    if !database_opens_with(vault_db_path, current_keys).await {
+        return Err(AuthenticationError::InvalidCredentials.into());
+    }
+    let header_path = local_header::header_path_for(vault_db_path)?;
+    local_header::save_next_header(&header_path, new_header).await?;
+
+    let current_kek = key_encryption_key_from_array(current_keys.key_encryption_key.expose());
+    let current_sqlcipher = SqlcipherKey::from_slice(current_keys.sqlcipher_key.expose());
+    let new_kek = key_encryption_key_from_array(new_keys.key_encryption_key.expose());
+    let new_sqlcipher = SqlcipherKey::from_slice(new_keys.sqlcipher_key.expose());
+    let vault_id_bytes = *vault_id.as_bytes();
+    let database_path = vault_db_path.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        let result = open_sqlcipher(&database_path, &current_sqlcipher).and_then(|conn| {
+            rekey_vault_db(conn, &current_kek, &new_kek, &new_sqlcipher, vault_id_bytes)
+        });
+        // SQLCipher doesn't report a commit that failed, so only the file itself can tell.
+        if crate::storage::sqlcipher::open_sqlcipher(&database_path, &new_sqlcipher).is_ok() {
+            return Ok(());
+        }
+        Err(KeyChangeFailure {
+            error: result
+                .err()
+                .unwrap_or(AuthenticationError::VaultHeaderInvalid),
+            nothing_changed: crate::storage::sqlcipher::open_sqlcipher(
+                &database_path,
+                &current_sqlcipher,
+            )
+            .is_ok(),
+        })
+    })
+    .await
+    .unwrap_or(Err(KeyChangeFailure {
+        error: AuthenticationError::VaultHeaderInvalid,
+        nothing_changed: false,
+    }));
+
+    match &result {
+        Ok(()) => {
+            if let Err(error) = local_header::use_next_header(&header_path).await {
+                tracing::warn!(
+                    ?error,
+                    "Failed to put the new vault header in place; the next unlock tries again"
+                );
+            }
+        }
+        Err(failure) if failure.nothing_changed => {
+            local_header::remove_other_headers(&header_path, &new_header.vault_id).await;
+        }
+        Err(_) => {}
+    }
+    result
+}
+
+/// Returns whether the vault's database has these keys.
+pub(super) async fn database_opens_with(vault_db_path: &Path, keys: &SessionKeys) -> bool {
+    let vault_db_path = vault_db_path.to_path_buf();
+    let sqlcipher_key = SqlcipherKey::from_slice(keys.sqlcipher_key.expose());
+    tokio::task::spawn_blocking(move || {
+        crate::storage::sqlcipher::open_sqlcipher(&vault_db_path, &sqlcipher_key).is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Sends the header and the manifest backup with the new keys to the cloud.
+///
+/// The keys are already changed on this computer, so a failed upload is not an error. It is noted
+/// in the vault instead, and the next sync repairs the cloud.
+///
+/// Returns whether the cloud has the new keys, so the user can be asked to sync if it doesn't.
+pub(super) async fn upload_changed_keys(
+    vault_header: &VaultHeader,
+    vault_db_path: &Path,
+    session_manager: &SessionManager,
+    cloud_transport: &dyn TransportProvider,
+    vault_id: &VaultId,
+) -> bool {
+    let cloud_has_new_keys = cloud_transport.is_configured()
+        && try_upload_changed_keys(
+            vault_header,
+            vault_db_path,
+            session_manager,
+            cloud_transport,
+            vault_id,
+        )
+        .await;
+    note_cloud_keys(session_manager, cloud_has_new_keys).await;
+    cloud_has_new_keys
+}
+
+/// Uploads the header first and then the manifest backup, and returns whether both worked.
+///
+/// If the header fails, the backup isn't sent. The two in the cloud then still fit each other,
+/// and open with the old password.
+async fn try_upload_changed_keys(
+    vault_header: &VaultHeader,
+    vault_db_path: &Path,
+    session_manager: &SessionManager,
+    cloud_transport: &dyn TransportProvider,
+    vault_id: &VaultId,
+) -> bool {
+    let (Ok(staging_dir), Ok(manifest_key), Ok(sqlcipher_key)) = (
+        staging::staging_directory().await,
+        session_manager
+            .with_manifest_key(|key| Zeroizing::new(*key))
+            .await,
+        session_manager
+            .with_sqlcipher_key(SqlcipherKey::from_slice)
+            .await,
+    ) else {
+        tracing::warn!("Could not prepare the upload of the new keys; next sync will repair");
+        return false;
+    };
+    if let Err(error) = upload_vault_header(vault_header, cloud_transport, &staging_dir).await {
+        tracing::warn!(
+            ?error,
+            "Failed to upload the vault header with the new keys; next sync will repair"
+        );
+        return false;
+    }
+    if let Err(error) = upload_manifest_backup(
+        vault_db_path,
+        &sqlcipher_key,
+        &manifest_key,
+        vault_id,
+        cloud_transport,
+        &staging_dir,
+    )
+    .await
+    {
+        tracing::warn!(
+            ?error,
+            "Failed to upload the manifest backup with the new keys; next sync will repair"
+        );
+        return false;
+    }
+    true
+}
+
+/// Returns whether the vault has noted that the cloud may still have the old keys.
+pub(super) async fn cloud_may_have_old_keys(session_manager: &SessionManager) -> bool {
+    let Some(store) = session_manager.get_metadata_store().await else {
+        return false;
+    };
+    match store.get_meta(PENDING_POST_RECOVERY_PUSH_META_KEY).await {
+        Ok(value) => value.as_deref() == Some("1"),
+        Err(error) => {
+            tracing::warn!(?error, "Failed to read whether the cloud has the new keys");
+            true
+        }
+    }
+}
+
+/// Notes in the vault whether the cloud still needs the new keys.
+pub(super) async fn note_cloud_keys(session_manager: &SessionManager, cloud_has_new_keys: bool) {
+    let Some(store) = session_manager.get_metadata_store().await else {
+        return;
+    };
+    let value = if cloud_has_new_keys { "0" } else { "1" };
+    if let Err(error) = store
+        .set_meta(PENDING_POST_RECOVERY_PUSH_META_KEY, value)
+        .await
+    {
+        tracing::warn!(?error, "Failed to note whether the cloud has the new keys");
+    }
+}
+
+/// Encrypts all file keys and the identity key again and gives the database its new key, as one
+/// change: after a crash the database has either all the old keys or all the new ones.
+///
+/// SQLCipher doesn't report a commit that failed, so check the result by opening the database.
+/// Called from inside `spawn_blocking`.
+fn rekey_vault_db(
     conn: Connection,
     current_kek: &KeyEncryptionKey,
     new_kek: &KeyEncryptionKey,
-    new_sqlcipher: SqlcipherKey,
+    new_sqlcipher: &SqlcipherKey,
     vault_id_bytes: [u8; 16],
 ) -> Result<(), AuthenticationError> {
     conn.execute_batch("BEGIN IMMEDIATE;")
@@ -514,13 +724,8 @@ pub(super) fn rekey_vault_db(
         Ok(())
     })();
     match transaction_result {
-        Ok(()) => {
-            conn.execute_batch("COMMIT;")
-                .map_err(|_| AuthenticationError::InvalidCredentials)?;
-            rekey_sqlcipher(&conn, &new_sqlcipher)?;
-            drop(conn);
-            Ok(())
-        }
+        // `sqlite3_rekey` joins the open transaction and commits it, so there is no `COMMIT` here.
+        Ok(()) => rekey_sqlcipher(&conn, new_sqlcipher),
         Err(error) => {
             if let Err(rb) = conn.execute_batch("ROLLBACK;") {
                 tracing::warn!(
@@ -528,7 +733,6 @@ pub(super) fn rekey_vault_db(
                     "rollback failed during vault rekey; connection will be dropped"
                 );
             }
-            drop(conn);
             Err(error)
         }
     }
