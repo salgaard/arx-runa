@@ -367,7 +367,8 @@ async fn test_b2_backup_round_trip_bytes_survive_upload_and_download() {
         None,
     )
     .await
-    .expect("upload_file must succeed");
+    .expect("upload_file must succeed")
+    .node;
 
     push_vault(
         &vault.vault_db_path,
@@ -546,7 +547,8 @@ async fn test_gdrive_backup_round_trip_bytes_survive_upload_and_download() {
         None,
     )
     .await
-    .expect("upload_file must succeed");
+    .expect("upload_file must succeed")
+    .node;
 
     push_vault(
         &vault.vault_db_path,
@@ -734,7 +736,8 @@ async fn test_onedrive_backup_round_trip_bytes_survive_upload_and_download() {
         None,
     )
     .await
-    .expect("upload_file must succeed");
+    .expect("upload_file must succeed")
+    .node;
 
     push_vault(
         &vault.vault_db_path,

@@ -23,7 +23,9 @@ use crate::ui::commands_common::{
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
-use crate::ui::types::{FileContent, FileEntry, LocalEntry, ProgressUpdate, RemoteFileEntry};
+use crate::ui::types::{
+    FileContent, FileEntry, LocalEntry, ProgressUpdate, RemoteFileEntry, UploadFileResponse,
+};
 use crate::ui::validation::{normalise_vault_path, validate_file_id, validate_vault_path};
 use crate::ui::vault_paths::vault_staging_dir;
 
@@ -199,7 +201,7 @@ pub async fn upload_file(
     vault_path: String,
     progress: Channel<ProgressUpdate>,
     state: State<'_, AppState>,
-) -> Result<FileEntry, IpcError> {
+) -> Result<UploadFileResponse, IpcError> {
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
 
@@ -251,7 +253,7 @@ pub async fn upload_file(
 
     let parent_id = resolve_parent_uuid(vault_path, db).await?;
 
-    let node = vault_upload(
+    let uploaded = vault_upload(
         &source_path,
         node_id,
         Some(parent_id),
@@ -267,7 +269,10 @@ pub async fn upload_file(
     .map_err(IpcError::from)?;
 
     crate::ui::events::emit_sync_status(&state).await;
-    Ok(node_to_file_entry(&node, false))
+    Ok(UploadFileResponse {
+        file: node_to_file_entry(&uploaded.node, false),
+        metadata_kept: uploaded.metadata_kept,
+    })
 }
 
 /// Download and decrypt a file from the vault to a local destination path.

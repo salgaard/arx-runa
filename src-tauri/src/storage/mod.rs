@@ -35,6 +35,6 @@ pub use pipeline::{decrypt_file, encrypt_file};
 pub use sqlcipher::SqlCipherMetadataStore;
 pub use types::{BlobName, ChunkRecord, Node, NodeId, NodeType};
 pub use vault_ops::{
-    RouteDecision, decide, delete_file, download_file, download_file_to_memory,
+    RouteDecision, UploadedFile, decide, delete_file, download_file, download_file_to_memory,
     prepare_vault_storage, upload_file,
 };

@@ -38,7 +38,7 @@ An individual user wants to back up sensitive personal files (documents, photos,
 
 **Steps**:
 1. Arx Runa detects media file types
-2. Arx Runa optionally strips EXIF metadata (GPS, camera model, timestamps) before encryption
+2. Arx Runa strips EXIF metadata (GPS, camera model, timestamps) from JPEG and PNG photos before encryption, and keeps the rotation and the colour profile. A photo that can't be read is stored unchanged, and a message names it
 3. Arx Runa encrypts and uploads as in Main Flow
 4. When user opens a photo: Arx Runa decrypts chunks into RAM and renders in-app (no temp file written to disk)
 5. For large videos: Arx Runa decrypts and streams progressively from cloud chunks

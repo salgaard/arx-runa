@@ -169,6 +169,6 @@ The code breaks this in two places: previews of files from others are written to
 5. **No codes from authenticator apps.** The key is derived from the login, so every factor must give the same value each time. The key file does, and a time-based code doesn't.
 6. **A share is a copy from the moment it was made.** Later changes to the file aren't shared.
 7. **The cloud can see the vault's tier** (password only, or password and key file). Recovery on a new device needs it to ask for the right things.
-8. **Hidden photo data is only removed from JPEG and PNG.** TIFF, HEIC and videos are stored unchanged.
+8. **Hidden photo data is only removed from JPEG and PNG.** The rotation and the colour profile are kept, because the photo looks wrong without them. TIFF, HEIC and videos are stored unchanged. So is a JPEG or PNG that can't be read, because losing it would be worse; the app says so after the upload.
 
 What we want to improve is in [Known Issues](../known-issues.md).

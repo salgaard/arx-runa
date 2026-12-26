@@ -230,7 +230,7 @@ The binding value included in every XChaCha20-Poly1305 encryption call: `file_id
 
 ## EXIF
 
-Exchangeable Image File format metadata embedded in photos and other media files. A photo typically carries GPS coordinates, camera model, lens settings, capture timestamp, and device serial number alongside the image itself. Arx Runa strips EXIF (and the related XMP and IPTC formats) from media files in memory before encryption begins. The original file on disk is never modified; the stripped copy is what enters the encryption pipeline.
+Exchangeable Image File format metadata embedded in photos and other media files. A photo typically carries GPS coordinates, camera model, lens settings, capture timestamp, and device serial number alongside the image itself. Arx Runa strips EXIF (and similar data, such as XMP, IPTC and comments) from JPEG and PNG photos in memory before encryption begins, and keeps only the rotation. The original file on disk is never modified; the stripped copy is what enters the encryption pipeline. A photo that can't be read is stored unchanged, and the app says so.
 
 ---
 

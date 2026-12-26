@@ -15,8 +15,9 @@ use crate::storage::types::{ChunkRecord, NodeId};
 /// Encrypts a source file into fixed-size encrypted chunk blobs in staging.
 ///
 /// JPEG and PNG files are detected by magic bytes and have EXIF, XMP, and
-/// IPTC metadata stripped from RAM before chunking.  The source file on disk
-/// is never modified.  All other formats follow the streaming chunk path.
+/// IPTC metadata stripped from RAM before chunking, if they can be read.  The
+/// source file on disk is never modified.  All other formats follow the
+/// streaming chunk path.
 ///
 /// The optional `progress` callback is invoked after each chunk write with
 /// `(bytes_processed, file_size_total)`.  Pass `None` to suppress progress
@@ -34,7 +35,7 @@ pub async fn encrypt_file(
         let raw_bytes = tokio::fs::read(source)
             .await
             .map_err(|error| StorageError::Io(error.to_string()))?;
-        let stripped = strip_exif(raw_bytes);
+        let stripped = strip_exif(Zeroizing::new(raw_bytes)).bytes;
         return encrypt_bytes(
             stripped,
             file_id,
@@ -176,7 +177,7 @@ async fn write_blob_file(
 /// `chunk_size_bytes` to match the fixed-size invariant.  Returns an empty vec for
 /// empty input.  The callback MUST NOT import or depend on `tauri::`.
 pub async fn encrypt_bytes(
-    source_bytes: Vec<u8>,
+    source_bytes: Zeroizing<Vec<u8>>,
     file_id: Uuid,
     file_key: &FileKey,
     metadata_store: &dyn MetadataStore,
@@ -291,6 +292,7 @@ mod tests {
     use crate::storage::error::StorageError;
     use crate::storage::pipeline::decrypt_file_to_memory;
     use crate::storage::pipeline::exif::strip_exif;
+    use crate::storage::pipeline::test_images::{jpeg_segment, jpeg_with_segments};
     use crate::storage::types::{ChunkRecord, Node};
 
     /// Test metadata store that exposes only `chunk_size_bytes`.
@@ -626,23 +628,6 @@ mod tests {
         }
     }
 
-    /// Builds a minimal JPEG with an APP1 (EXIF) segment for testing.
-    fn build_jpeg_with_exif() -> Vec<u8> {
-        let mut jpeg = Vec::new();
-        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
-
-        // APP1 (EXIF) — must be stripped
-        let app1_data = b"Exif\x00\x00fake_gps_data_here";
-        let app1_len = (app1_data.len() + 2) as u16;
-        jpeg.push(0xFF);
-        jpeg.push(0xE1);
-        jpeg.extend_from_slice(&app1_len.to_be_bytes());
-        jpeg.extend_from_slice(app1_data);
-
-        jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
-        jpeg
-    }
-
     /// Verifies that EXIF metadata is stripped from a JPEG before encryption
     /// and is absent after decryption, while the SOI marker is preserved.
     #[tokio::test]
@@ -654,10 +639,10 @@ mod tests {
             .await
             .expect("staging directory should be created");
 
-        let jpeg_bytes = build_jpeg_with_exif();
+        let jpeg_bytes = jpeg_with_segments(&[jpeg_segment(0xE1, b"Exif\0\0fake_gps_data_here")]);
         write_source_file(&source_path, &jpeg_bytes).await;
 
-        let stripped_preview = strip_exif(jpeg_bytes);
+        let stripped_preview = strip_exif(jpeg_bytes.into()).bytes;
         let expected_file_size = stripped_preview.len() as u64;
 
         let file_id = Uuid::new_v4();

@@ -5,6 +5,8 @@ mod chunk_size;
 mod decrypt_file;
 mod encrypt_file;
 pub(crate) mod exif;
+#[cfg(test)]
+pub(crate) mod test_images;
 
 pub(crate) use assign_node_id::assign_node_id;
 pub(crate) use chunk_size::read_chunk_size_bytes;

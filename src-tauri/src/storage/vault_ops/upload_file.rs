@@ -8,10 +8,19 @@ use crate::storage::MetadataStore;
 use crate::storage::NodeId;
 use crate::storage::error::StorageError;
 use crate::storage::pipeline;
-use crate::storage::pipeline::exif;
+use crate::storage::pipeline::exif::{self, StrippedImage};
 use crate::storage::types::{Node, NodeType};
 use crate::storage::vault_ops::{RouteDecision, decide};
 use tokio::fs;
+
+/// A file that has been encrypted and added to the vault.
+#[derive(Debug)]
+pub struct UploadedFile {
+    /// The file's entry in the vault.
+    pub node: Node,
+    /// The file is a photo that couldn't be read, so its location and camera data is still in it.
+    pub metadata_kept: bool,
+}
 
 /// Reads a file's magic bytes and, if it is a recognised image format, reads the
 /// full contents and strips EXIF/XMP/IPTC metadata in RAM before returning.
@@ -21,7 +30,7 @@ use tokio::fs;
 async fn strip_exif_if_image(
     source: &Path,
     source_len: u64,
-) -> Result<Option<Vec<u8>>, StorageError> {
+) -> Result<Option<StrippedImage>, StorageError> {
     if source_len == 0 {
         return Ok(None);
     }
@@ -40,7 +49,7 @@ async fn strip_exif_if_image(
     let bytes = fs::read(source)
         .await
         .map_err(|e| StorageError::Io(e.to_string()))?;
-    Ok(Some(exif::strip_exif(bytes)))
+    Ok(Some(exif::strip_exif(zeroize::Zeroizing::new(bytes))))
 }
 
 /// Uploads a local file into staged encrypted chunks and persists manifest rows.
@@ -61,13 +70,17 @@ pub async fn upload_file(
     key_encryption_key: &KeyEncryptionKey,
     staging_directory: &Path,
     progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
-) -> Result<Node, StorageError> {
+) -> Result<UploadedFile, StorageError> {
     let source_metadata = fs::metadata(source)
         .await
         .map_err(|error| StorageError::Io(error.to_string()))?;
 
     // Strip EXIF/XMP/IPTC in RAM before routing; returns None for non-image files.
-    let stripped = strip_exif_if_image(source, source_metadata.len()).await?;
+    let (stripped, metadata_kept) = match strip_exif_if_image(source, source_metadata.len()).await?
+    {
+        Some(image) => (Some(image.bytes), image.metadata_kept),
+        None => (None, false),
+    };
 
     let file_size = stripped
         .as_ref()
@@ -79,12 +92,14 @@ pub async fn upload_file(
 
     match route_decision {
         RouteDecision::EpochBuffer => {
-            let plaintext: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(match stripped {
+            let plaintext = match stripped {
                 Some(bytes) => bytes,
-                None => tokio::fs::read(source)
-                    .await
-                    .map_err(|error| StorageError::Io(error.to_string()))?,
-            });
+                None => zeroize::Zeroizing::new(
+                    tokio::fs::read(source)
+                        .await
+                        .map_err(|error| StorageError::Io(error.to_string()))?,
+                ),
+            };
             let file_size = plaintext.len() as u64;
             let sentinel_file_key =
                 FileKey::from_secret_box(secrecy::SecretBox::new(Box::new([0u8; 32])));
@@ -107,7 +122,10 @@ pub async fn upload_file(
             metadata_store
                 .insert_file_node_and_stage_epoch_entry(&node, plaintext)
                 .await?;
-            Ok(node)
+            Ok(UploadedFile {
+                node,
+                metadata_kept,
+            })
         }
         RouteDecision::Immediate => {
             let file_key = generate_file_key();
@@ -153,7 +171,10 @@ pub async fn upload_file(
                 cleanup_staged_blobs(staging_directory, &chunks).await;
                 return Err(error);
             }
-            Ok(node)
+            Ok(UploadedFile {
+                node,
+                metadata_kept,
+            })
         }
     }
 }
@@ -406,7 +427,7 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "epoch upload should succeed");
-        let node = result.expect("node should be returned");
+        let node = result.expect("node should be returned").node;
         assert_eq!(node.size_bytes, 1, "size_bytes should match file size");
 
         let stored_node = store

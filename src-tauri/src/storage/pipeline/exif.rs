@@ -1,149 +1,249 @@
-/// In-RAM EXIF/XMP/IPTC stripping for image formats before encryption.
-///
-/// Detection uses magic bytes, not file extension.
-/// Unsupported containers pass through unchanged.
-/// The source file on disk is never modified.
-///
-/// Supported: JPEG (APP1/APP2/APP13 segment removal), PNG (eXIf/tEXt/iTXt/zTXt chunk removal).
-/// Returns `true` if the byte slice begins with a recognised image magic number.
+//! Removes location, camera and text data (such as EXIF, XMP and IPTC) from photos in memory,
+//! before they are encrypted. The rotation and the colour profile are kept, because the photo
+//! looks wrong without them.
+//!
+//! JPEG and PNG files are recognised by their first bytes, not by their name. The file on disk
+//! is never changed.
+
+use zeroize::Zeroizing;
+
+const JPEG_START: &[u8] = &[0xFF, 0xD8, 0xFF];
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// What an APP1 block with EXIF data starts with.
+const EXIF_PREFIX: &[u8] = b"Exif\0\0";
+/// The APP blocks that change how a JPEG looks, and what they start with: the pixel shape, the
+/// colour profile and how the colours are stored.
+const PICTURE_APP_PREFIXES: &[(u8, &[u8])] = &[
+    (0xE0, b"JFIF\0"),
+    (0xE2, b"ICC_PROFILE\0"),
+    (0xEE, b"Adobe"),
+];
+
+/// A photo that is ready to be encrypted.
+pub(crate) struct StrippedImage {
+    /// The photo without metadata, or the original bytes if it couldn't be read.
+    pub(crate) bytes: Zeroizing<Vec<u8>>,
+    /// The photo couldn't be read, so any metadata is still in it.
+    pub(crate) metadata_kept: bool,
+}
+
+/// Returns `true` if the file starts like a JPEG or PNG.
 pub(crate) fn is_image_magic(bytes: &[u8]) -> bool {
-    is_jpeg(bytes) || is_png(bytes)
+    bytes.starts_with(JPEG_START) || bytes.starts_with(PNG_SIGNATURE)
 }
 
-/// Strips EXIF, XMP, and IPTC metadata from image bytes and returns the cleaned bytes.
+/// Removes the metadata from a JPEG or PNG. Other files are returned as they are.
 ///
-/// If the format is not recognised, the original `bytes` are returned as-is.
-pub(crate) fn strip_exif(bytes: Vec<u8>) -> Vec<u8> {
-    if is_jpeg(&bytes) {
-        strip_jpeg_metadata(bytes)
-    } else if is_png(&bytes) {
-        strip_png_metadata(bytes)
+/// A photo that can't be read all the way to its picture data is also returned as it is, with
+/// `metadata_kept` set. Losing the photo would be worse than keeping its metadata.
+pub(crate) fn strip_exif(bytes: Zeroizing<Vec<u8>>) -> StrippedImage {
+    let stripped = if bytes.starts_with(JPEG_START) {
+        strip_jpeg_metadata(&bytes)
+    } else if bytes.starts_with(PNG_SIGNATURE) {
+        strip_png_metadata(&bytes)
     } else {
-        bytes
+        return StrippedImage {
+            bytes,
+            metadata_kept: false,
+        };
+    };
+    match stripped {
+        Some(stripped) => StrippedImage {
+            bytes: stripped,
+            metadata_kept: false,
+        },
+        None => StrippedImage {
+            bytes,
+            metadata_kept: true,
+        },
     }
 }
 
-fn is_jpeg(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0xFF, 0xD8])
-}
-
-fn is_png(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-}
-
-/// Rewrites the JPEG segment stream, dropping APP1 (EXIF/XMP), APP2 (XMP/ICC), and APP13 (IPTC).
+/// Copies a JPEG without comments and APP blocks, which is where programs and cameras put extra
+/// data. Only the rotation and the APP blocks that change how the picture looks are kept.
 ///
-/// APP0 (JFIF) and all image-data segments are preserved so the output remains
-/// a valid JPEG.  After the SOS marker the compressed bitstream is copied verbatim.
-fn strip_jpeg_metadata(bytes: Vec<u8>) -> Vec<u8> {
-    if bytes.len() < 4 {
-        return bytes;
-    }
+/// Everything from the picture data on is copied unchanged. Returns `None` if the blocks before
+/// it can't be read.
+fn strip_jpeg_metadata(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let mut stripped = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    stripped.extend_from_slice(bytes.get(..2)?);
+    let mut position = 2;
+    let mut has_rotation = false;
 
-    let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(&bytes[0..2]); // SOI (FF D8)
-
-    let mut pos = 2;
-    while pos + 1 < bytes.len() {
-        if bytes[pos] != 0xFF {
-            // Sync error — pass remainder through unchanged
-            out.extend_from_slice(&bytes[pos..]);
-            break;
+    loop {
+        if *bytes.get(position)? != 0xFF {
+            return None;
         }
-        let marker = bytes[pos + 1];
-
-        // Fill bytes between markers
-        if marker == 0x00 {
-            pos += 1;
-            continue;
+        // The format allows any number of extra FF bytes before a marker.
+        while *bytes.get(position)? == 0xFF {
+            position += 1;
         }
+        let marker = bytes[position];
+        position += 1;
 
-        // SOI (duplicate) or EOI — no length field
-        if marker == 0xD8 || marker == 0xD9 {
-            out.push(0xFF);
-            out.push(marker);
-            pos += 2;
-            if marker == 0xD9 {
-                break;
+        match marker {
+            // Not a marker, or the end of the file before there was a picture.
+            0x00 | 0xD9 => return None,
+            // These have no length and no contents.
+            0x01 | 0xD0..=0xD8 => {
+                stripped.extend_from_slice(&[0xFF, marker]);
+                continue;
             }
-            continue;
+            _ => {}
         }
 
-        // RST0-RST7 — no length field
-        if (0xD0..=0xD7).contains(&marker) {
-            out.push(0xFF);
-            out.push(marker);
-            pos += 2;
-            continue;
-        }
+        // The length includes its own two bytes.
+        let length = u16::from_be_bytes(bytes.get(position..position + 2)?.try_into().ok()?);
+        let segment_end = position + usize::from(length);
+        let contents = bytes.get(position + 2..segment_end)?;
 
-        // All remaining segments carry a 2-byte length (includes the length bytes)
-        if pos + 3 >= bytes.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
-        let seg_end = pos + 2 + seg_len;
-        if seg_end > bytes.len() {
-            break;
-        }
-
-        // Drop APP1 (0xE1 — EXIF/XMP), APP2 (0xE2 — XMP extended/FlashPix/ICC), APP13 (0xED — IPTC)
-        let should_drop = marker == 0xE1 || marker == 0xE2 || marker == 0xED;
-        if !should_drop {
-            out.extend_from_slice(&bytes[pos..seg_end]);
-        }
-
-        pos = seg_end;
-
-        // After SOS header, the compressed bitstream follows without segment framing
+        // The picture data comes right after this segment.
         if marker == 0xDA {
-            out.extend_from_slice(&bytes[pos..]);
-            break;
+            bytes.get(segment_end)?;
+            stripped.extend_from_slice(&[0xFF, marker]);
+            stripped.extend_from_slice(&bytes[position..]);
+            return Some(stripped);
         }
-    }
 
-    out
+        let belongs_to_picture = match marker {
+            // Every APP block, from APP0 to APP15.
+            0xE0..=0xEF => PICTURE_APP_PREFIXES
+                .iter()
+                .any(|&(app, prefix)| marker == app && contents.starts_with(prefix)),
+            // A comment.
+            0xFE => false,
+            _ => true,
+        };
+        if belongs_to_picture {
+            stripped.extend_from_slice(&[0xFF, marker]);
+            stripped.extend_from_slice(&bytes[position..segment_end]);
+        } else if marker == 0xE1
+            && !has_rotation
+            && let Some(rotation) = contents.strip_prefix(EXIF_PREFIX).and_then(read_rotation)
+        {
+            let exif = [EXIF_PREFIX, &rotation_only_exif(rotation)].concat();
+            stripped.extend_from_slice(&[0xFF, marker, 0, exif.len() as u8 + 2]);
+            stripped.extend_from_slice(&exif);
+            has_rotation = true;
+        }
+        position = segment_end;
+    }
 }
 
-/// Rewrites the PNG chunk stream, dropping metadata-only chunks.
+/// Copies a PNG without the chunks for EXIF, text, time and origin (`caBX`), except for the
+/// rotation. The colour profile has a chunk of its own.
 ///
-/// Dropped chunk types: `eXIf` (EXIF), `tEXt`, `iTXt`, `zTXt` (text metadata).
-/// All structural and image-data chunks (IHDR, IDAT, PLTE, IEND, etc.) are kept.
-fn strip_png_metadata(bytes: Vec<u8>) -> Vec<u8> {
-    const SIGNATURE_LEN: usize = 8;
-    if bytes.len() < SIGNATURE_LEN + 12 {
-        return bytes;
-    }
+/// Unknown chunks are kept, because some programs save their own work in them.
+///
+/// Returns `None` if the chunks can't be read all the way to the last one.
+fn strip_png_metadata(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let mut stripped = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    stripped.extend_from_slice(PNG_SIGNATURE);
+    let mut position = PNG_SIGNATURE.len();
+    let mut has_rotation = false;
 
-    let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(&bytes[0..SIGNATURE_LEN]); // PNG signature
+    loop {
+        let length = u32::from_be_bytes(bytes.get(position..position + 4)?.try_into().ok()?);
+        let chunk_type = bytes.get(position + 4..position + 8)?;
+        // Length, type and checksum take 4 bytes each.
+        let chunk_end = position.checked_add(length as usize)?.checked_add(12)?;
+        let chunk = bytes.get(position..chunk_end)?;
 
-    let mut pos = SIGNATURE_LEN;
-    while pos + 12 <= bytes.len() {
-        let chunk_data_len =
-            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                as usize;
-        let chunk_type = &bytes[pos + 4..pos + 8];
-        let total_chunk_len = 4 + 4 + chunk_data_len + 4; // length + type + data + CRC
-
-        if pos + total_chunk_len > bytes.len() {
-            break;
+        match chunk_type {
+            b"IEND" => {
+                stripped.extend_from_slice(&bytes[position..]);
+                return Some(stripped);
+            }
+            b"eXIf" | b"tEXt" | b"iTXt" | b"zTXt" | b"tIME" | b"caBX" => {
+                // If the length is wrong, there can be picture data in the chunk.
+                let (length_type_contents, checksum) = chunk.split_at(chunk.len() - 4);
+                if crc32fast::hash(&length_type_contents[4..]).to_be_bytes() != checksum {
+                    return None;
+                }
+                if chunk_type == b"eXIf"
+                    && !has_rotation
+                    && let Some(rotation) = read_rotation(&length_type_contents[8..])
+                {
+                    let exif = rotation_only_exif(rotation);
+                    let type_and_contents = [chunk_type, &exif].concat();
+                    let checksum = crc32fast::hash(&type_and_contents);
+                    stripped.extend_from_slice(&(exif.len() as u32).to_be_bytes());
+                    stripped.extend_from_slice(&type_and_contents);
+                    stripped.extend_from_slice(&checksum.to_be_bytes());
+                    has_rotation = true;
+                }
+            }
+            _ => stripped.extend_from_slice(chunk),
         }
-
-        let should_drop = matches!(chunk_type, b"eXIf" | b"tEXt" | b"iTXt" | b"zTXt");
-        if !should_drop {
-            out.extend_from_slice(&bytes[pos..pos + total_chunk_len]);
-        }
-
-        pos += total_chunk_len;
+        position = chunk_end;
     }
+}
 
-    out
+/// Finds the rotation in EXIF data: a number from 1 to 8.
+fn read_rotation(exif: &[u8]) -> Option<u8> {
+    const ROTATION_FIELD: u16 = 0x0112;
+    const SHORT_NUMBER: u16 = 3;
+    const FIELD_LENGTH: usize = 12;
+
+    let is_big_endian = match exif.get(..4)? {
+        b"MM\0\x2A" => true,
+        b"II\x2A\0" => false,
+        _ => return None,
+    };
+    let read_short = |offset: usize| {
+        let bytes = exif.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+        Some(if is_big_endian {
+            u16::from_be_bytes(bytes)
+        } else {
+            u16::from_le_bytes(bytes)
+        })
+    };
+    let read_long = |offset: usize| {
+        let bytes = exif.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+        Some(if is_big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        })
+    };
+
+    let field_count_start = read_long(4)? as usize;
+    let field_count = usize::from(read_short(field_count_start)?);
+    // Reading the count worked, so its end is inside the data.
+    let fields = exif[field_count_start + 2..].len() / FIELD_LENGTH;
+    (0..field_count.min(fields))
+        .map(|index| field_count_start + 2 + index * FIELD_LENGTH)
+        .find(|&field| {
+            read_short(field) == Some(ROTATION_FIELD)
+                && read_short(field + 2) == Some(SHORT_NUMBER)
+                && read_long(field + 4) == Some(1)
+        })
+        .and_then(|field| u8::try_from(read_short(field + 8)?).ok())
+        .filter(|rotation| (1..=8).contains(rotation))
+}
+
+/// Writes EXIF data that has a rotation and nothing else.
+fn rotation_only_exif(rotation: u8) -> [u8; 26] {
+    let mut exif = *b"MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0";
+    exif[19] = rotation;
+    exif
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use proptest::prelude::*;
+
+    use super::{PNG_SIGNATURE, is_image_magic};
+    use crate::storage::pipeline::test_images::{
+        camera_exif, jfif_segment, jpeg_segment, jpeg_with_segments, png_chunk, png_with_chunks,
+        rotation_only_exif,
+    };
+
+    /// Returns the photo after `strip_exif`, and whether its metadata was kept.
+    fn strip(photo: Vec<u8>) -> (Vec<u8>, bool) {
+        let result = super::strip_exif(photo.into());
+        (result.bytes.to_vec(), result.metadata_kept)
+    }
 
     #[test]
     fn test_is_image_magic_detects_jpeg() {
@@ -158,84 +258,199 @@ mod tests {
     }
 
     #[test]
-    fn test_is_image_magic_rejects_text() {
+    fn test_is_image_magic_rejects_other_files() {
         assert!(!is_image_magic(b"hello world"));
+        assert!(!is_image_magic(&[0xFF, 0xD8, 0x00, 0x00]));
     }
 
     #[test]
     fn test_strip_exif_passthrough_for_unknown_format() {
-        let bytes = b"not an image".to_vec();
-        assert_eq!(strip_exif(bytes.clone()), bytes);
+        let (bytes, metadata_kept) = strip(b"not an image".to_vec());
+        assert_eq!(bytes, b"not an image");
+        assert!(!metadata_kept);
     }
 
     #[test]
-    fn test_strip_jpeg_metadata_removes_app1_preserves_other_segments() {
-        // Minimal JPEG: SOI + APP0 + APP1(EXIF) + EOI
-        let mut jpeg = Vec::new();
-        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+    fn test_strip_exif_jpeg_removes_everything_but_the_picture_blocks() {
+        let picture_blocks = [
+            jfif_segment(),
+            jpeg_segment(0xEE, b"Adobe\0\x64\0\0\0\0\x01"),
+            jpeg_segment(0xDB, &[1; 65]),
+        ];
+        let mut segments = picture_blocks.to_vec();
+        for (marker, contents) in [
+            (0xE0, &b"HEAPJPGMcamera"[..]),
+            (0xE1, b"Exif\0\0location"),
+            (0xE1, b"http://ns.adobe.com/xap/1.0/\0location"),
+            (0xE2, b"MPF\0other"),
+            (0xE6, b"GoPro\0location"),
+            (0xEB, b"JP\0location"),
+            (0xEC, b"[picture info]camera"),
+            (0xED, b"Photoshop 3.0\0location"),
+            (0xEE, b"camera"),
+            (0xFE, b"location"),
+        ] {
+            segments.insert(1, jpeg_segment(marker, contents));
+        }
 
-        // APP0 (JFIF) — keep
-        let app0_data = b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
-        let app0_len = (app0_data.len() + 2) as u16;
-        jpeg.push(0xFF);
-        jpeg.push(0xE0);
-        jpeg.extend_from_slice(&app0_len.to_be_bytes());
-        jpeg.extend_from_slice(app0_data);
+        let (bytes, metadata_kept) = strip(jpeg_with_segments(&segments));
 
-        // APP1 (EXIF) — should be dropped
-        let app1_data = b"Exif\x00\x00fake_exif_data";
-        let app1_len = (app1_data.len() + 2) as u16;
-        jpeg.push(0xFF);
-        jpeg.push(0xE1);
-        jpeg.extend_from_slice(&app1_len.to_be_bytes());
-        jpeg.extend_from_slice(app1_data);
-
-        // EOI
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
-
-        let stripped = strip_exif(jpeg);
-
-        // APP0 should be present
-        assert!(stripped.windows(2).any(|w| w == [0xFF, 0xE0]));
-        // APP1 should be absent
-        assert!(!stripped.windows(2).any(|w| w == [0xFF, 0xE1]));
-        // SOI and EOI preserved
-        assert_eq!(&stripped[0..2], &[0xFF, 0xD8]);
-        assert_eq!(&stripped[stripped.len() - 2..], &[0xFF, 0xD9]);
+        assert_eq!(bytes, jpeg_with_segments(&picture_blocks));
+        assert!(!metadata_kept);
     }
 
     #[test]
-    fn test_strip_png_metadata_removes_exif_chunk_preserves_ihdr() {
-        let mut png = Vec::new();
-        // PNG signature
-        png.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    fn test_strip_exif_png_removes_metadata_and_keeps_other_chunks() {
+        let other_chunks = [
+            png_chunk(b"gAMA", &[0, 0, 0xB1, 0x8F]),
+            // Some programs save their own work in chunks like this one.
+            png_chunk(b"mkTS", b"layers"),
+        ];
+        let mut chunks = other_chunks.to_vec();
+        for chunk_type in [b"eXIf", b"tEXt", b"iTXt", b"zTXt", b"tIME", b"caBX"] {
+            chunks.insert(1, png_chunk(chunk_type, b"location"));
+        }
 
-        // IHDR chunk — keep
-        let ihdr_data = [0u8; 13];
-        png.extend_from_slice(&(13u32).to_be_bytes()); // length
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&ihdr_data);
-        png.extend_from_slice(&[0u8; 4]); // CRC (dummy)
+        let (bytes, metadata_kept) = strip(png_with_chunks(&chunks));
 
-        // eXIf chunk — drop
-        let exif_data = b"fake_exif";
-        png.extend_from_slice(&(exif_data.len() as u32).to_be_bytes());
-        png.extend_from_slice(b"eXIf");
-        png.extend_from_slice(exif_data);
-        png.extend_from_slice(&[0u8; 4]); // CRC (dummy)
+        assert_eq!(bytes, png_with_chunks(&other_chunks));
+        assert!(!metadata_kept);
+    }
 
-        // IEND chunk — keep
-        png.extend_from_slice(&0u32.to_be_bytes()); // length = 0
-        png.extend_from_slice(b"IEND");
-        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]); // CRC
+    fn jpeg_exif(exif: &[u8]) -> Vec<u8> {
+        jpeg_segment(0xE1, &[b"Exif\0\0", exif].concat())
+    }
 
-        let stripped = strip_exif(png);
+    #[test]
+    fn test_strip_exif_keeps_every_rotation_in_both_byte_orders() {
+        for rotation in 1..=8u8 {
+            for is_big_endian in [true, false] {
+                let exif = camera_exif(rotation.into(), is_big_endian);
+                let kept = rotation_only_exif(rotation);
 
-        // IHDR present
-        assert!(stripped.windows(4).any(|w| w == *b"IHDR"));
-        // eXIf absent
-        assert!(!stripped.windows(4).any(|w| w == *b"eXIf"));
-        // IEND present
-        assert!(stripped.windows(4).any(|w| w == *b"IEND"));
+                let (jpeg, _) = strip(jpeg_with_segments(&[jpeg_exif(&exif)]));
+                assert_eq!(jpeg, jpeg_with_segments(&[jpeg_exif(&kept)]));
+
+                let (png, _) = strip(png_with_chunks(&[png_chunk(b"eXIf", &exif)]));
+                assert_eq!(png, png_with_chunks(&[png_chunk(b"eXIf", &kept)]));
+            }
+        }
+    }
+
+    #[test]
+    fn test_strip_exif_uses_only_the_first_rotation() {
+        let photo = jpeg_with_segments(&[
+            jpeg_exif(&camera_exif(6, true)),
+            jpeg_exif(&camera_exif(3, true)),
+        ]);
+        assert_eq!(
+            strip(photo).0,
+            jpeg_with_segments(&[jpeg_exif(&rotation_only_exif(6))])
+        );
+    }
+
+    #[test]
+    fn test_strip_exif_drops_exif_without_a_usable_rotation() {
+        let valid = camera_exif(6, true);
+        for exif in [
+            camera_exif(0, true),
+            camera_exif(9, true),
+            valid[..30].to_vec(),
+            [b"MM\0\x2A", &[0xFF; 20][..]].concat(),
+            b"location".to_vec(),
+        ] {
+            let (bytes, metadata_kept) = strip(jpeg_with_segments(&[jpeg_exif(&exif)]));
+            assert_eq!(bytes, jpeg_with_segments(&[]));
+            assert!(!metadata_kept);
+        }
+    }
+
+    #[test]
+    fn test_strip_exif_keeps_only_the_colour_profile_of_app2() {
+        let profile = jpeg_segment(0xE2, b"ICC_PROFILE\0\x01\x01profile");
+        let photo = jpeg_with_segments(&[jpeg_segment(0xE2, b"MPF\0other"), profile.clone()]);
+        assert_eq!(strip(photo).0, jpeg_with_segments(&[profile]));
+    }
+
+    #[test]
+    fn test_strip_exif_keeps_data_after_the_picture() {
+        for photo in [jpeg_with_segments(&[]), png_with_chunks(&[])] {
+            let with_more = [photo, b"more".to_vec()].concat();
+            assert_eq!(strip(with_more.clone()).0, with_more);
+        }
+    }
+
+    #[test]
+    fn test_strip_exif_unreadable_photo_keeps_original_bytes() {
+        let location = || jpeg_segment(0xE1, b"Exif\0\0location");
+        let only_metadata = [vec![0xFF, 0xD8], location(), vec![0xFF, 0xD9]].concat();
+        let mut chunk_too_long = png_with_chunks(&[png_chunk(b"tEXt", b"location")]);
+        chunk_too_long[33..37].copy_from_slice(&[0xFF; 4]);
+        // The text chunk is 20 bytes and the picture chunk after it is 20 bytes.
+        let mut chunk_over_picture = png_with_chunks(&[png_chunk(b"tEXt", b"location")]);
+        chunk_over_picture[33..37].copy_from_slice(&28u32.to_be_bytes());
+        let mut cut_before_picture_data = jpeg_with_segments(&[location()]);
+        cut_before_picture_data.truncate(cut_before_picture_data.len() - 10);
+
+        for (problem, photo) in [
+            ("no picture", only_metadata),
+            ("only the first bytes", vec![0xFF, 0xD8, 0xFF]),
+            ("only fill bytes", [&[0xFF, 0xD8][..], &[0xFF; 9]].concat()),
+            (
+                "bytes between two blocks",
+                jpeg_with_segments(&[location(), vec![0x00, 0x00]]),
+            ),
+            (
+                "a block shorter than its own length",
+                jpeg_with_segments(&[vec![0xFF, 0xE1, 0x00, 0x01], location()]),
+            ),
+            ("only a PNG signature", PNG_SIGNATURE.to_vec()),
+            ("a PNG chunk that is too long", chunk_too_long),
+            ("a PNG chunk that covers the picture", chunk_over_picture),
+            ("cut off before the picture data", cut_before_picture_data),
+        ] {
+            let (bytes, metadata_kept) = strip(photo.clone());
+            assert_eq!(bytes, photo, "{problem}");
+            assert!(metadata_kept, "{problem}");
+        }
+    }
+
+    proptest! {
+        /// However a photo is damaged, it comes back unchanged or with its picture intact.
+        #[test]
+        fn prop_strip_exif_never_loses_the_picture(
+            is_png in any::<bool>(),
+            location in proptest::collection::vec(any::<u8>(), 0..64),
+            changes in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..4),
+            cut in any::<prop::sample::Index>(),
+            is_cut in any::<bool>(),
+        ) {
+            let mut photo = if is_png {
+                png_with_chunks(&[png_chunk(b"eXIf", &camera_exif(6, true)), png_chunk(b"tEXt", &location)])
+            } else {
+                jpeg_with_segments(&[jpeg_exif(&camera_exif(6, true)), jpeg_segment(0xE1, &location)])
+            };
+            let picture_length = if is_png {
+                png_with_chunks(&[]).len() - png_with_chunks(&[]).windows(4).position(|name| name == b"IDAT").unwrap() + 4
+            } else {
+                jpeg_with_segments(&[]).len() - 2
+            };
+            let picture_start = photo.len() - picture_length;
+            for (index, value) in changes {
+                photo[index.index(picture_start)] = value;
+            }
+            if is_cut {
+                photo.truncate(cut.index(photo.len()));
+            }
+
+            let (bytes, metadata_kept) = strip(photo.clone());
+
+            if metadata_kept {
+                prop_assert_eq!(bytes, photo);
+            } else {
+                let picture = &photo[picture_start.min(photo.len())..];
+                prop_assert!(bytes.ends_with(picture));
+            }
+        }
     }
 }

@@ -3,7 +3,9 @@ use leptos_router::StaticSegment;
 use leptos_router::components::{Route, Router, Routes};
 
 use crate::auth::{LoginPage, RecoverWithPhrasePage, VaultCreationPage, VaultRecoveryPage};
-use crate::components::{DemoBanner, DemoWarningModal, ToastProvider, inject_toast_styles};
+use crate::components::{
+    DemoBanner, DemoWarningModal, ToastProvider, inject_toast_styles, use_toast,
+};
 use crate::contacts::ContactList;
 use crate::destinations::DestinationList;
 use crate::ipc_types::VaultSummary;
@@ -54,8 +56,8 @@ pub fn App() -> impl IntoView {
 /// `VaultCreationPage` (create flow). Unlocked state: `AppShell` with inner Router.
 ///
 /// An `Effect` observes `session.is_unlocked` and fans out `vault_actions.clear()` /
-/// `sync_actions.clear()` / `session_actions.clear()` on the `true → false` transition —
-/// Zero-Trace compliance hook.
+/// `sync_actions.clear()` / `session_actions.clear()` on the `true → false` transition, and
+/// takes file names out of the messages on screen — Zero-Trace compliance hook.
 #[component]
 fn AppRouter() -> impl IntoView {
     let session = use_session();
@@ -79,6 +81,7 @@ fn AppRouter() -> impl IntoView {
             vault_actions.clear();
             sync_actions.clear();
             session_actions.clear();
+            use_toast().hide_file_names();
             // Return to VaultPicker after lock.
             selected_vault.set(None);
             create_vault_intent.set(false);
