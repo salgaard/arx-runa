@@ -34,7 +34,7 @@ pub async fn setup_recovery(
     vault_header: &mut VaultHeader,
     vault_id: &VaultId,
 ) -> Result<Zeroizing<String>, AuthenticationError> {
-    let _operation_guard = session_manager.begin_operation();
+    let _operation_guard = session_manager.begin_operation()?;
 
     if session_manager.state().await != crate::auth::LifecycleState::Active {
         return Err(AuthenticationError::SessionNotActive);

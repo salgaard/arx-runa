@@ -7,7 +7,9 @@ argument-hint: "<scenario>"
 
 Add a scenario-level integration test for: $ARGUMENTS
 
-Scenario tests live in `src-tauri/src/tests/` and compose real library calls using `MockCloudTransport` and vault ceremony fixtures — no Tauri runtime, no UI, no external cloud.
+Scenario tests live in `src-tauri/src/tests/` and compose real library calls using `MockCloudTransport` and vault ceremony fixtures — no UI, no external cloud.
+
+Test the backend function, not the command. If the bug is in the command itself, `tauri::test::mock_app()` gives the `State` that it needs: see `test_pull_and_change_of_primary_wait_for_a_running_sync`. Commands that start rclone or need the real window can't be tested this way.
 
 ---
 

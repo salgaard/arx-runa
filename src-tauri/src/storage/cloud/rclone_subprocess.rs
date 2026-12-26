@@ -11,6 +11,8 @@ use super::CloudTransportError;
 use super::stderr_sanitiser::sanitise_stderr;
 
 /// Executes the rclone sidecar with typed arguments and timeout handling.
+///
+/// Dropping the future stops rclone.
 pub(crate) async fn run_rclone(
     binary_path: &Path,
     args: Vec<OsString>,
@@ -20,6 +22,7 @@ pub(crate) async fn run_rclone(
     let mut command = tokio::process::Command::new(binary_path);
     command
         .args(args)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -309,5 +312,24 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(CloudTransportError::Timeout)));
+    }
+
+    /// Otherwise rclone would go on after the vault is locked, and it writes its config file
+    /// again when it renews a login.
+    #[tokio::test]
+    async fn test_run_rclone_stops_when_the_caller_stops_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let written_later = directory.path().join("written-later");
+        let binary = fixture_binary();
+        let run = run_rclone(
+            &binary,
+            vec![OsString::from("write-later"), written_later.clone().into()],
+            Duration::from_secs(10),
+        );
+        let stopped = tokio::time::timeout(Duration::from_millis(300), run).await;
+        assert!(stopped.is_err(), "rclone must still be running here");
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!written_later.exists());
     }
 }

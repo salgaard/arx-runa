@@ -367,40 +367,31 @@ pub(crate) async fn sync_to_destination(
     Ok(counts)
 }
 
-/// Returns the vault's blobs that are only in the cloud.
+/// Counts the files that would be lost if this backup became the primary storage and the old
+/// one was emptied.
 ///
-/// The others still wait on this computer, and the next sync uploads them to whatever the
-/// primary storage is then.
-pub(crate) async fn list_blobs_only_in_cloud(
+/// Files that still wait on this computer don't count, because the next sync uploads them to
+/// whatever the primary storage is then.
+pub(crate) async fn count_files_missing_from_backup(
     metadata_store: &SqlCipherMetadataStore,
     staging_dir: &Path,
-) -> Result<HashSet<String>, SyncError> {
-    let mut blob_names = HashSet::new();
+    backup_transport: &dyn CloudTransport,
+) -> Result<u32, SyncError> {
+    let mut missing = HashSet::new();
     for blob in metadata_store.list_sync_chunks().await? {
         if !tokio::fs::try_exists(&pending_blob_path(staging_dir, &blob.blob_name)).await? {
-            blob_names.insert(blob.blob_name);
+            missing.insert(blob.blob_name);
         }
     }
-    Ok(blob_names)
-}
-
-/// Returns the blobs in `blob_names` that aren't in the backup.
-///
-/// Doesn't need the database, because it can take minutes and the database may be replaced or
-/// closed meanwhile.
-pub(crate) async fn find_blobs_missing_from_backup(
-    mut blob_names: HashSet<String>,
-    backup_transport: &dyn CloudTransport,
-) -> Result<HashSet<String>, CloudTransportError> {
-    if blob_names.is_empty() {
-        return Ok(blob_names);
+    if missing.is_empty() {
+        return Ok(0);
     }
     let paths_in_backup = match backup_transport.list_blobs(BLOB_FOLDER).await {
         Err(CloudTransportError::NotFound) => Vec::new(),
         result => result?,
     };
     for blob_name in paths_in_backup.iter().filter_map(|path| blob_name_at(path)) {
-        blob_names.remove(blob_name);
+        missing.remove(blob_name);
     }
-    Ok(blob_names)
+    Ok(metadata_store.count_files_with_blobs(missing).await?)
 }

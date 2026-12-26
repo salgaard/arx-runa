@@ -4,16 +4,21 @@
 //! using two independent MockCloudTransport instances driven in sequence.
 
 use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
 
 use uuid::Uuid;
 
+use crate::auth::AuthenticationError;
 use crate::auth::ceremonies::test_support::*;
 use crate::crypto::{KeyEncryptionKey, ManifestKey, SqlcipherKey};
 use crate::storage::cloud::backup::{
-    BackupCounts, blob_remote_path, find_blobs_missing_from_backup, list_blobs_only_in_cloud,
-    sync_to_destination,
+    BackupCounts, blob_remote_path, count_files_missing_from_backup, sync_to_destination,
 };
-use crate::storage::cloud::destination_session::{DestinationSession, insert_destination_session};
+use crate::storage::cloud::destination_session::{
+    DestinationSession, TemporaryRcloneConfig, create_session_rclone_dir,
+    insert_destination_session,
+};
 use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport};
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
@@ -711,11 +716,7 @@ async fn test_files_missing_from_backup_are_counted_once_and_without_waiting_fil
     let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     let missing = async || {
-        let blob_names = list_blobs_only_in_cloud(&vault.store, vault.staging.path())
-            .await
-            .unwrap();
-        let missing = find_blobs_missing_from_backup(blob_names, &vault.backup).await?;
-        Ok::<_, CloudTransportError>(vault.store.count_files_with_blobs(missing).await.unwrap())
+        count_files_missing_from_backup(&vault.store, vault.staging.path(), &vault.backup).await
     };
 
     let small = vault.add_file().await;
@@ -750,7 +751,107 @@ async fn test_files_missing_from_backup_are_counted_once_and_without_waiting_fil
         .inject_failure("vault/", CloudTransportErrorKind::Timeout)
         .await;
     assert!(
-        matches!(missing().await, Err(CloudTransportError::Timeout)),
+        matches!(missing().await, Err(SyncError::Transport { .. })),
         "a backup that can't be checked must not count as complete"
     );
+}
+
+/// A cloud that never answers when it is asked for its files.
+#[derive(Default)]
+struct SilentCloud {
+    asked: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl CloudTransport for SilentCloud {
+    async fn upload_blob(&self, _: &Path, _: &str) -> Result<(), CloudTransportError> {
+        unreachable!("the check only lists files")
+    }
+
+    async fn download_blob(&self, _: &str, _: &Path) -> Result<(), CloudTransportError> {
+        unreachable!("the check only lists files")
+    }
+
+    async fn delete_blob(&self, _: &str) -> Result<(), CloudTransportError> {
+        unreachable!("the check only lists files")
+    }
+
+    async fn list_blobs(&self, _: &str) -> Result<Vec<String>, CloudTransportError> {
+        self.asked.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Checking a slow backup can take minutes. The lock must not wait for it, and the login that
+/// the check needs must be gone from the disk afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_lock_stops_the_check_of_a_backup_and_removes_its_login() {
+    let _lock = ceremony_lock().await;
+    let vault = VaultWithBackup::create().await;
+    vault.add_file().await;
+    vault.push().await.unwrap();
+    let session = &vault.vault.session;
+
+    let config = TemporaryRcloneConfig::create().await.unwrap();
+    let config_path = config.path();
+    tokio::fs::write(&config_path, "token = a login")
+        .await
+        .unwrap();
+
+    let backup = SilentCloud::default();
+    let check = session.run_until_locked(async {
+        let _config = config;
+        count_files_missing_from_backup(&vault.store, vault.staging.path(), &backup).await
+    });
+    let lock = async {
+        backup.asked.notified().await;
+        session.lock().await;
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(check, lock) })
+            .await
+            .expect("the check must stop when the vault locks");
+
+    assert!(matches!(result, Err(AuthenticationError::SessionNotActive)));
+    assert!(!config_path.exists(), "the login must be gone");
+}
+
+/// A new primary storage gets its login written to disk, and only the lock removes it. So that
+/// must finish before the lock does, and must not start after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_login_is_not_written_for_a_vault_that_is_locked() {
+    let _lock = ceremony_lock().await;
+    let vault = create_tier_one_vault().await;
+    let session = &vault.session;
+    let vault_id = vault.vault_id.to_uuid().to_string();
+    let another_vault_id = Uuid::new_v4().to_string();
+    assert!(
+        session
+            .begin_vault_operation(&another_vault_id)
+            .await
+            .is_err()
+    );
+
+    let operation = session.begin_vault_operation(&vault_id).await.unwrap();
+    let mut lock = std::pin::pin!(session.lock());
+    let waited = tokio::time::timeout(Duration::from_millis(100), &mut lock).await;
+    assert!(waited.is_err(), "the lock must wait for what has started");
+    assert!(
+        session.begin_vault_operation(&vault_id).await.is_err(),
+        "nothing new may start once the vault is locking"
+    );
+
+    let config_path = create_session_rclone_dir()
+        .await
+        .unwrap()
+        .join("rclone.conf");
+    tokio::fs::write(&config_path, "token = a login")
+        .await
+        .unwrap();
+    session.set_rclone_conf_path(config_path.clone()).await;
+    drop(operation);
+    lock.await;
+
+    assert!(!config_path.exists(), "the login must be gone");
+    assert!(session.begin_vault_operation(&vault_id).await.is_err());
 }

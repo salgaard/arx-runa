@@ -32,7 +32,7 @@ use crate::storage::metadata_store::MetadataStore;
 use crate::storage::staging::write_owner_only;
 use crate::storage::types::{ChunkRecord, EpochBlobRecord, Node, NodeId, NodeType};
 use crate::ui::commands_common::{
-    ProgressChannel, extract_kek, rclone_binary_path, require_active_session,
+    ProgressChannel, extract_kek, lock_out_sync, rclone_binary_path, require_active_session,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
@@ -714,6 +714,9 @@ pub async fn pull_and_reconcile(
 ) -> Result<ReconcileResult, IpcError> {
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
+
+    // This replaces the database, so what others write to it meanwhile would be lost.
+    let _sync_guard = lock_out_sync(&state)?;
 
     let vault_id = state
         .session_manager

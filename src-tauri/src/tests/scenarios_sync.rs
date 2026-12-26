@@ -2,10 +2,18 @@
 //!
 //! Tests snapshot_counter conflict detection and conflict-copy renaming.
 
+use std::sync::Arc;
+
+use tauri::Manager as _;
+use tauri::ipc::Channel;
+
 use crate::auth::ceremonies::test_support::*;
 use crate::crypto::{ManifestKey, SqlcipherKey};
 use crate::storage::{SqlCipherMetadataStore, SyncConfig, SyncError, push_vault};
-use crate::ui::sync_commands::conflict_name;
+use crate::ui::destination_commands::set_primary_destination;
+use crate::ui::error::IpcError;
+use crate::ui::state::AppState;
+use crate::ui::sync_commands::{conflict_name, pull_and_reconcile};
 
 /// Conflict copy name appends the expected suffix before the file extension.
 #[test]
@@ -116,5 +124,33 @@ async fn test_push_detects_stale_manifest_snapshot_counter_returns_conflict() {
     assert!(
         matches!(result, Err(SyncError::Conflict(_))),
         "second push from device A must return SyncError::Conflict, got: {result:?}"
+    );
+}
+
+/// "Pull latest" replaces the whole database, so what a sync or a change of primary storage
+/// writes at the same time would be lost without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pull_and_change_of_primary_wait_for_a_running_sync() {
+    let _lock = ceremony_lock().await;
+    let vault = create_tier_one_vault().await;
+    let mut state = AppState::construct_default();
+    state.session_manager = Arc::new(vault.session);
+    let app = tauri::test::mock_app();
+    app.manage(state);
+    let state = app.state::<AppState>();
+
+    let running_sync = state.sync_mutex.lock().await;
+    let pull = pull_and_reconcile(Channel::new(|_| Ok(())), app.state()).await;
+    let change = set_primary_destination("backup".to_owned(), true, app.state()).await;
+    drop(running_sync);
+
+    let expected = "A sync is running. Try again when it is done.";
+    assert!(
+        matches!(&pull, Err(IpcError::InvalidInput(message)) if message == expected),
+        "{pull:?}"
+    );
+    assert!(
+        matches!(&change, Err(IpcError::InvalidInput(message)) if message == expected),
+        "{change:?}"
     );
 }

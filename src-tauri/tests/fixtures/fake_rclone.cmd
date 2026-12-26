@@ -42,5 +42,11 @@ if /I "%command%"=="sleep" (
   exit /B 0
 )
 
+if /I "%command%"=="write-later" (
+  ping -n 2 127.0.0.1 >nul
+  echo done>"%~2"
+  exit /B 0
+)
+
 >&2 echo unknown command
 exit /B 2
