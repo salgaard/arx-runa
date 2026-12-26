@@ -11,10 +11,10 @@ paths:
 - Borrowed signatures: `&[u8]` not `&Vec<u8>`, `&str` not `&String`
 - Trait boundaries: `CloudTransport`, `KeySource`, `MetadataStore`
 - The app's own folders come from `platform::application_directories`, never from `dirs` directly, so tests stay out of the real ones
-- No `unwrap()`/`expect()` in production — use `?`; errors are `thiserror` enums
+- Errors are `thiserror` enums, passed on with `?`. No `unwrap()` in production; `expect("why it can't fail")` only where failure is impossible, such as a fixed regex
 - `///` on public items, and on private ones where something isn't obvious; `//` in function bodies only to explain why, never what
 - Stream via `BufReader`/`BufWriter`; all I/O async (`tokio::io`) — never block Tauri thread
 - `unsafe` requires `// SAFETY:` comment explaining soundness and invariants
-- Test naming: `test_<unit>_<scenario>_<expected_outcome>`; `unwrap()`/`expect()` allowed only in `#[cfg(test)]`
-- Every `thiserror` variant must have a test that triggers it
+- Test naming: `test_<unit>_<scenario>_<expected_outcome>`; tests may use `unwrap()` and `expect()` freely
+- Test the errors that a user can meet or that the code reacts to, not every variant
 - `cargo fmt --all` + `cargo clippy --workspace --all-targets --all-features -- -D warnings` before commit

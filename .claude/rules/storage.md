@@ -21,7 +21,7 @@ paths:
 - Plaintext buffers must be `Zeroizing<Vec<u8>>`; decrypt flow: `verify_checksum` before `decrypt_chunk` (`VerifiedBlob` enforces this — skipping is compile error)
 - Decrypted content must never be written to temp files, OS caches, or thumbnails — RAM only; no exceptions for previews or intermediate processing steps
 - Hybrid routing decision: `storage::vault_ops::routing::decide`
-- `upload_file`/`download_file`: `progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>` (bytes_processed, bytes_total); `push_vault`/`pull_vault`: `progress: Option<&(dyn Fn(u32, u32, Option<&str>) + Send + Sync)>` (files_processed, files_total, current_file_name); storage must never depend on `tauri::` — `Channel<T>` is wrapped into `dyn Fn` at IPC layer
+- Storage must never depend on `tauri::`: it reports progress through a callback, and the command in `ui` sends it on with a `Channel<T>`
 
 ## Cloud backup
 - Manifest encrypted with `manifest_key`; singleton blob; AAD = `vault_id.as_bytes()` (16 bytes); vault header stays plaintext JSON at cloud root
@@ -37,8 +37,9 @@ paths:
 
 ## Deletion & Staging
 - Transaction order: read blob names → enqueue `pending_deletions` → delete node (CASCADE removes chunks) → commit → delete local staging blobs
-- Orphan blobs cleaned on startup; `storage::vault_ops::delete_file` is the orchestration entry point
-- Staging path: `dirs::data_dir().join("arx-runa").join("staging")`; orphan cleanup runs at vault open only
+- `storage::vault_ops::delete_file` is the orchestration entry point
+- Staging path: `vaults/<vault_id>/staging` from `ui::vault_paths::vault_staging_dir`, with `pending/` (waiting for upload) and `cache/` (downloaded). Only the two recovery ceremonies use `staging::default_staging_directory`
+- Orphan cleanup runs when a vault is opened, not when the app starts
 - `cleanup_orphaned_blobs`: delete only files where extension=`.blob`, stem=UUID v4, stem absent from `chunks.blob_name`; `ErrorKind::NotFound` on delete = success
 - `list_all_blob_names`: SQLCipher-specific, must not be added to `MetadataStore`
 

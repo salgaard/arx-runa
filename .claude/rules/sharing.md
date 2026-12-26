@@ -10,7 +10,7 @@ paths:
 
 - `SharingStore` is the sharing storage boundary in `sharing::store`; never extend `MetadataStore` with sharing-specific methods
 - `sharing::` treats `vault_identity` as read-only; identity generation stays in `auth::ceremonies::create::create_vault`
-- Fingerprint: first 8 bytes of `SHA-256(public_key)`, rendered as 16 lowercase hex chars
+- Contact fingerprints are made only in `sharing::identity`. They are 8 bytes today, which is too short: see issue 19 in `docs/known-issues.md`
 - Never log X25519 public-key bytes; `Debug` must not print raw public-key bytes
 - All HPKE open failures (KEM decap, CTX commitment mismatch, stream decrypt) emit `SharingError::AuthenticationFailed` with no source context; error text must not include `enc`, ciphertext, or CTX tag bytes
 - `SharingError::AuthenticationFailed` → `IpcError::AuthenticationFailed` with fixed user-safe string; `ipc` adapters must never include KEM/CTX context bytes
