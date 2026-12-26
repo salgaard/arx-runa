@@ -57,6 +57,8 @@ One file in the cloud is intentionally readable before you authenticate: `vault-
 
 Storing the header in the cloud is what makes new-device recovery possible without any server on Arx Runa's side. See [Recovery: If You Lose Your Key](recovery.md) for the full flow.
 
+If the upload fails while you change your password or key file, the change still counts on this computer, and the app asks you to sync to update the cloud. Until then, you can't fetch the vault on another device with the new password or key file.
+
 ## Sync sequence
 
 The diagram below shows a complete push and pull cycle, including conflict detection. All blob uploads are randomised in order and parallelised; the manifest backup is uploaded last, after all chunks are confirmed.

@@ -84,6 +84,16 @@ impl From<crate::auth::AuthenticationError> for IpcError {
                  Check your connection and try again."
                     .into(),
             ),
+            A::KeyChangeUnfinished => IpcError::InvalidInput(
+                "The last password or key file change isn't finished. \
+                 Lock the vault, unlock it and try again."
+                    .into(),
+            ),
+            A::SyncNeeded => IpcError::InvalidInput(
+                "The cloud may still have your old password or key file. \
+                 Sync the vault first, and then set up the recovery phrase."
+                    .into(),
+            ),
         }
     }
 }

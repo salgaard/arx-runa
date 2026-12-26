@@ -10,7 +10,57 @@ use crate::invoke::invoke_command;
 use crate::ipc_types::{
     ChangePasswordRequest, DeleteVaultRequest, RotateKeyFileRequest, SetupRecoveryRequest,
 };
-use crate::state::{use_session, use_session_actions, use_sync_actions, use_vault_actions};
+use crate::state::{
+    use_session, use_session_actions, use_sync, use_sync_actions, use_vault_actions,
+};
+
+// ─── KeyChangeMessage ───────────────────────────────────────────────────────
+
+/// Says that the password or key file has changed, and asks for a sync if the cloud isn't updated.
+///
+/// `cloud_updated` is `None` until something has changed. The request to sync goes away when a
+/// sync has worked.
+#[component]
+fn KeyChangeMessage(
+    /// What has changed, for example "Password changed".
+    change: &'static str,
+    cloud_updated: RwSignal<Option<bool>>,
+) -> impl IntoView {
+    let sync_state = use_sync();
+    Effect::new(move |previous: Option<Option<String>>| {
+        let last_synced_at = sync_state.with(|state| state.last_synced_at.clone());
+        if previous.is_some_and(|previous| previous != last_synced_at)
+            && cloud_updated.get_untracked() == Some(false)
+        {
+            cloud_updated.set(None);
+        }
+        last_synced_at
+    });
+
+    move || {
+        cloud_updated.get().map(|cloud_updated| {
+            let colours = if cloud_updated {
+                "mb-4 p-3 bg-success/20 text-success-text rounded"
+            } else {
+                "mb-4 p-3 bg-warning/20 text-warning rounded"
+            };
+            view! {
+                <div class=colours data-testid="key-change-message">
+                    {key_change_message(change, cloud_updated)}
+                </div>
+            }
+        })
+    }
+}
+
+/// Returns the text for [`KeyChangeMessage`].
+fn key_change_message(change: &str, cloud_updated: bool) -> String {
+    if cloud_updated {
+        format!("{change} successfully")
+    } else {
+        format!("{change} on this computer. Sync to update the cloud.")
+    }
+}
 
 // ─── ChangePasswordForm ─────────────────────────────────────────────────────
 
@@ -29,12 +79,12 @@ fn ChangePasswordForm() -> impl IntoView {
     let recovery_phrase = RwSignal::new(String::new());
     let key_file_path = RwSignal::new(Option::<String>::None);
     let error = RwSignal::new(Option::<String>::None);
-    let success = RwSignal::new(false);
+    let cloud_updated = RwSignal::new(Option::<bool>::None);
     let loading = RwSignal::new(false);
 
     let on_submit = move |_| {
         error.set(None);
-        success.set(false);
+        cloud_updated.set(None);
 
         let mut current = current_pw.get();
         let mut new = new_pw.get();
@@ -81,9 +131,9 @@ fn ChangePasswordForm() -> impl IntoView {
             confirm_pw.update(|s| s.zeroize());
             recovery_phrase.update(|s| s.zeroize());
 
-            match invoke_command::<ChangePasswordRequest, ()>("change_password", &request).await {
-                Ok(()) => {
-                    success.set(true);
+            match invoke_command::<ChangePasswordRequest, bool>("change_password", &request).await {
+                Ok(updated) => {
+                    cloud_updated.set(Some(updated));
                     session_actions.apply_status(
                         invoke_command::<(), crate::ipc_types::SessionStatus>(
                             "get_session_status",
@@ -105,18 +155,7 @@ fn ChangePasswordForm() -> impl IntoView {
         <div class="p-6 bg-stone border border-steel rounded-lg shadow-sm">
             <h3 class="text-lg font-semibold text-bone mb-4">"Change Password"</h3>
 
-            {move || {
-                if success.get() {
-                    view! {
-                        <div class="mb-4 p-3 bg-success/20 text-success-text rounded">
-                            "Password changed successfully"
-                        </div>
-                    }
-                    .into_any()
-                } else {
-                    ().into_any()
-                }
-            }}
+            <KeyChangeMessage change="Password changed" cloud_updated=cloud_updated />
 
             {move || {
                 error.get().map(|e| {
@@ -261,7 +300,7 @@ fn ChangePasswordForm() -> impl IntoView {
 fn RotateKeyFileForm() -> impl IntoView {
     let session = use_session();
     let error = RwSignal::new(Option::<String>::None);
-    let success = RwSignal::new(false);
+    let cloud_updated = RwSignal::new(Option::<bool>::None);
     let loading = RwSignal::new(false);
     let current_password = RwSignal::new(String::new());
     let current_key_file = RwSignal::new(Option::<String>::None);
@@ -306,7 +345,7 @@ fn RotateKeyFileForm() -> impl IntoView {
         };
 
         error.set(None);
-        success.set(false);
+        cloud_updated.set(None);
         loading.set(true);
 
         let mut rp = recovery_phrase.get();
@@ -324,11 +363,11 @@ fn RotateKeyFileForm() -> impl IntoView {
             current_password.update(|s| s.zeroize());
             recovery_phrase.update(|s| s.zeroize());
 
-            match invoke_command::<RotateKeyFileRequest, ()>("rotate_key_file", &request).await {
-                Ok(()) => {
+            match invoke_command::<RotateKeyFileRequest, bool>("rotate_key_file", &request).await {
+                Ok(updated) => {
                     current_key_file.set(None);
                     selected_path.set(None);
-                    success.set(true);
+                    cloud_updated.set(Some(updated));
                 }
                 Err(err) => {
                     error.set(Some(err.to_string()));
@@ -347,18 +386,7 @@ fn RotateKeyFileForm() -> impl IntoView {
                     <div class="p-6 bg-stone border border-steel rounded-lg shadow-sm">
                         <h3 class="text-lg font-semibold text-bone mb-4">"Rotate Key File"</h3>
 
-                        {move || {
-                            if success.get() {
-                                view! {
-                                    <div class="mb-4 p-3 bg-success/20 text-success-text rounded">
-                                        "Key file rotated successfully"
-                                    </div>
-                                }
-                                .into_any()
-                            } else {
-                                ().into_any()
-                            }
-                        }}
+                        <KeyChangeMessage change="Key file rotated" cloud_updated=cloud_updated />
 
                         {move || {
                             error.get().map(|e| {
@@ -783,6 +811,23 @@ pub fn SettingsPage() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
+    use super::key_change_message;
+
+    #[test]
+    fn test_key_change_message_with_updated_cloud_only_reports_success() {
+        assert_eq!(
+            key_change_message("Password changed", true),
+            "Password changed successfully"
+        );
+    }
+
+    #[test]
+    fn test_key_change_message_without_updated_cloud_asks_for_a_sync() {
+        assert_eq!(
+            key_change_message("Key file rotated", false),
+            "Key file rotated on this computer. Sync to update the cloud."
+        );
+    }
 
     #[test]
     fn test_change_password_form_rejects_mismatched_passwords() {

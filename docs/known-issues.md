@@ -19,7 +19,6 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 1 | A failed upload while the password is changed locks you out of the vault | Tested | Medium |
 | 2 | A device with the old password overwrites the vault in the cloud | Tested | Medium |
 | 3 | Some JPEG files are destroyed on upload | Tested | Small |
 | 4 | Shared files stop working after a new password, new key file or recovery | Tested | Medium |
@@ -52,40 +51,15 @@ Every point was checked against `master` with pull request #51 included. Line nu
 | 44 | OneDrive still depends on rclone's shared login | Read | Medium |
 | 45 | A vault header that can't be read is replaced | Read | Small |
 | 46 | Three cloud steps haven't been tried on a real cloud | Not tried | Small |
+| 47 | Recovery deletes the vault's database if the key file already exists | Tested | Small |
+| 48 | A password change during a sync can leave the wrong files in the cloud | Read | Small |
+| 49 | Backup copies keep the old password until the next sync | Read | Medium |
 
-Suggested order: 1 and 2 together, because they share a fix, then 3 and 4.
+Suggested order: 47 first, because it can lose files and is a small fix, then 48 and 2, which protect the copy in the cloud, and then 3 and 4.
 
 ---
 
 ## Bugs
-
-### 1. A failed upload while the password is changed locks you out of the vault
-
-**What happens:** if a cloud is set up and the upload fails while the password is changed, the vault can't be opened again after it is locked. The old password, the new password and the recovery phrase are all rejected. Versions 0.1.7 to 0.1.10 all have the same code.
-
-After 0.1.10, the app first checks that the storage can be reached, and changes nothing if it can't. So changing the password without internet is safe there. The problem is still there if the upload fails after that check, for example because the connection drops or the storage is full. It is also still there for an external drive that isn't plugged in, because the check can't tell that from an empty folder.
-
-**Why:** the vault header holds the salt that turns the password into a key. The change happens in this order:
-
-1. The database is re-encrypted with the new key.
-2. The new header is uploaded. If that fails, `change_password` returns an error (`src-tauri/src/auth/ceremonies/change_password.rs:146-149`).
-3. The new header is saved on the computer, but only if step 2 worked (`src-tauri/src/ui/auth_commands.rs:561-573`).
-
-So the database needs the new salt, while the header on the computer still has the old one. A crash or power cut between steps 1 and 3 would do the same.
-
-`rotate_key_file` has the same order (`rotate_key_file.rs:161-165`, `auth_commands.rs:645-657`). That one was only read, not tested. `recover_with_phrase` does it right: it logs a warning and continues.
-
-**Tested:** the password was changed with a cloud where every upload fails. The saved header then opened the vault with neither the old nor the new password, and the recovery phrase gave `InvalidCredentials`.
-
-**If it has happened to you:** don't start another password change or sync. The new header is usually still in `pending-vault-header.json` in the app's config folder (`%APPDATA%\arx-runa` on Windows). Make a backup of the vault folder, then replace the contents of the vault's `vault-header.json` with that file. In the test, that header opened the vault with the new password. For a key file vault, the fingerprint used to find the key file automatically is missing from it, so the file has to be picked by hand.
-
-**Suggested fix:**
-
-- Save the new header next to the old one before the database is re-encrypted, and make unlock try it if the normal header fails.
-- Treat a failed upload as a warning, like recovery does, and set the flag from issue 2 so the next sync uploads the header.
-- `check_pending_vault_operations` and `retry_pending_vault_operation` were meant for this, but the window never calls them, and they expect another file format than the one left behind. Remove them, or make them work.
-
-**How to test:** change the password with a cloud that fails, lock, and unlock from the files on disk with the new password. Do the same for the key file. Stop between each step to cover a crash. The tests `test_change_password_upload_failure_keeps_new_local_keys_and_returns_vault_header_invalid` and the matching one for the key file expect today's behaviour and have to change.
 
 ### 2. A device with the old password overwrites the vault in the cloud
 
@@ -93,16 +67,52 @@ So the database needs the new salt, while the header on the computer still has t
 
 A new key file or a recovery should give the same result, because they also change the keys. Only the password change was tested.
 
-**Why:** normally B is stopped with a conflict, because the cloud has a newer snapshot counter. After the password change, B can't decrypt the cloud's manifest. `push_vault` treats that as "nothing in the cloud yet" (`CloudManifestUnreadable`, `src-tauri/src/storage/cloud/sync.rs:530-536`) and uploads its own manifest and header. That rule exists so a device can repair the cloud after a recovery, but it applies to every device.
+**Why:** normally B is stopped with a conflict, because the cloud has a newer snapshot counter. After the password change, B can't decrypt the cloud's manifest. `push_vault` treats that as "nothing in the cloud yet" (`CloudManifestUnreadable`, `src-tauri/src/storage/cloud/sync.rs:536`) and uploads its own manifest and header. That rule exists so a device can repair the cloud after a recovery, but it applies to every device.
 
 **Tested:** without a password change, B gets a conflict as it should. After the change, B's sync succeeds, the cloud's backup opens with the old password and not the new one, and A's new file is gone from the list.
 
 **Suggested fix:**
 
-- Only allow the overwrite when this device has a repair waiting. The flag exists (`PENDING_POST_RECOVERY_PUSH_META_KEY`), but only recovery sets it. `change_password` and `rotate_key_file` only log "next sync will repair", so they must set it too.
+- Only allow the overwrite when this device has a repair waiting. The flag exists (`PENDING_POST_RECOVERY_PUSH_META_KEY`), and all three ways of changing the keys set it when the upload fails. So does unlocking, when it finishes a change that was interrupted. But the flag is saved in the database, and a sync uploads the database before it clears the flag. A device that fetches the vault then gets the flag too, so it must be cleared there.
 - Otherwise compare the salt in the cloud's header with the local one. If they differ, stop and say "The password was changed on another device", and let the user enter the new one and fetch the vault.
 
 **How to test:** two devices with one shared test cloud, for all three ways of changing the keys. B must be stopped, and the cloud must be unchanged. The test `test_push_vault_treats_stale_manifest_from_rekey_as_first_push_and_succeeds` expects today's behaviour and has to change.
+
+### 47. Recovery deletes the vault's database if the key file already exists
+
+**What happens:** you recover a vault with a key file on a computer that has the vault, and choose a folder that already has an `arx-runa.key`. The recovery fails, and the vault's database on the computer is deleted. Files that haven't been synced are lost, and a vault that was never synced is lost completely.
+
+**Why:** `recover_with_phrase` (`src-tauri/src/auth/ceremonies/recover_with_phrase.rs`) never replaces a key file, so it stops when there is one. It then removes the database, to clean up after a download. But it also does that when the database was there before the recovery.
+
+**Tested:** the recovery returned an error, and `vault.db` was gone.
+
+**Until it's fixed:** choose a folder without a key file.
+
+**Suggested fix:** only remove the database if this recovery downloaded it (`db_exists` is false). Also check for the key file before anything else, and tell the user that it is already there.
+
+**How to test:** recover a vault that is on the computer, with a key file that already exists. The database must still be there and open with the old password and key file.
+
+### 48. A password change during a sync can leave the wrong files in the cloud
+
+**What happens:** you change the password or key file while a sync is running. The sync started with the old keys, and can finish by putting the old vault header back in the cloud. The old password then works there again, or the header no longer fits the list of files (the manifest backup). In that case the vault can't be fetched on another device at all. The app thinks that the cloud is up to date. The next sync repairs it, but if the computer is lost before that, so is the vault.
+
+**Why:** `sync_to_cloud` and `sync_backup` hold `sync_mutex`, so only one of them runs at a time. `change_password` and `rotate_key_file` (`src-tauri/src/ui/auth_commands.rs`) don't take it.
+
+The header and the manifest backup are also two files. If the connection drops after the first one, they don't fit each other until the next sync.
+
+**Suggested fix:** hold `sync_mutex` during both commands, and say that a sync is running if it is taken. For the two files: keep the old pair in the cloud until both new ones are there.
+
+**How to test:** start a sync against a slow simulated cloud, change the password, and let both finish. The copy in the cloud must open with the new password.
+
+### 49. Backup copies keep the old password until the next sync
+
+**What happens:** a new password or key file is only sent to the primary storage. Backup destinations still open with the old password until you click Sync, and the app doesn't say so. If you change the password because someone knows it, they can still open a backup copy that they have access to.
+
+**Why:** `upload_changed_keys` (`src-tauri/src/auth/ceremonies/helpers.rs`) only gets the primary storage. Backup destinations are only updated by `sync_backup`.
+
+**Suggested fix:** update the backup destinations after a key change too, or say which ones need a sync.
+
+**How to test:** use a vault with a backup destination and change the password. The copy there must open with the new password, or the app must say that it doesn't yet.
 
 ### 3. Some JPEG files are destroyed on upload
 
@@ -131,7 +141,7 @@ A new key file or a recovery should give the same result, because they also chan
 
 People who already have a share package from you aren't affected.
 
-**Why:** each file key is encrypted with the vault's own key, which changes in all three cases. `rekey_vault_db` (`src-tauri/src/auth/ceremonies/helpers.rs:375`) re-encrypts the keys in `nodes`, `epoch_blobs` and `vault_identity`, but forgets two places:
+**Why:** each file key is encrypted with the vault's own key, which changes in all three cases. `rekey_vault_db` (`src-tauri/src/auth/ceremonies/helpers.rs:608`) re-encrypts the keys in `nodes`, `epoch_blobs` and `vault_identity`, but forgets two places:
 
 - `received_shares.file_key_wrapped`, used in `src-tauri/src/ui/sharing_commands.rs:901` and `:1086`
 - `file_shares.share_file_key_wrapped`, used in `src-tauri/src/sharing/cloud.rs:97`
@@ -156,7 +166,7 @@ People who already have a share package from you aren't affected.
 - Deleted files come back, and revoked shares show as active again.
 - With small-file packing turned on (it is off by default), small files that are waiting are lost if you use the "Pull latest" banner. The normal sync saves them first.
 
-**Why:** `pull_and_reconcile` (`src-tauri/src/ui/sync_commands.rs:735`) swaps the database, and `collect_pending_local_state` (`:239`) only picks files with blobs in `pending/`.
+**Why:** `pull_and_reconcile` (`src-tauri/src/ui/sync_commands.rs:733`) swaps the database, and `collect_pending_local_state` (`:242`) only picks files with blobs in `pending/`.
 
 Three smaller problems in the same place:
 
@@ -226,7 +236,7 @@ Three smaller problems in the same place:
 
 **What happens:** the app reads the counter in the cloud and uploads afterwards. If two devices do this at the same moment, both see the old counter, and the last one wins without a conflict.
 
-**Where:** `push_vault` (`src-tauri/src/storage/cloud/sync.rs:516-548`).
+**Where:** `push_vault` (`src-tauri/src/storage/cloud/sync.rs:517-549`).
 
 **Suggested fix:** read the cloud's manifest again after the upload and warn if it isn't the one just sent. A real lock is hard, because the cloud services work differently.
 
@@ -252,13 +262,15 @@ None of these change how the app works.
 - `src/storage/cloud/manifest_backup.rs:44` says "SQLCipher plaintext export failed", but the export is encrypted.
 - `src/sharing/cloud.rs:1-7` says files are copied and never decrypted, but they are encrypted again with a new key.
 - `src/storage/cloud/rclone.rs:248`: `cleanup_session_artifacts` promises to clean up and does nothing. The real clean-up is in `destination_session.rs`.
-- `src/ui/sync_commands.rs:1167`: the "Phase 6.5 note" says missing blobs aren't fetched, but they are fetched from the primary destination.
+- `src/ui/sync_commands.rs:1186`: the "Phase 6.5 note" says missing blobs aren't fetched, but they are fetched from the primary destination.
 - `src/ui/video_stream.rs:6` says only one chunk is in memory at a time.
 - `benches/crypto_benchmarks.rs:5` says "Bilag C" and means D. Lines 71-93 also copy the data inside the timed part, so the results are slightly too slow.
 
 **Docs:**
 
 - `docs/research/file-sharing-cryptography.md` credits CMT-1 and CMT-4 to the wrong paper. The names are from Bellare and Hoang (2022), not Chan and Rogaway.
+- `docs/guides/glossary.md` describes a file called `local-vault-params.json`, but the app has no such file.
+- `docs/how-it-works/cloud-sync.md` says the vault header in the cloud holds the key file's fingerprint, but it is removed before the upload.
 
 **Leftover code:** 30 `allow(dead_code)`, unused parameters in `pull_vault`, and the command `recover_from_cloud`, which the window never calls.
 
@@ -266,7 +278,7 @@ None of these change how the app works.
 
 **What happens:** the form for a new vault starts with "Local Filesystem" and no folder, and it lets you continue like that. The vault opens, but nothing can be saved outside it. Sync only says "Manifest backup error", and setting up a recovery phrase in Settings only says "Vault configuration error".
 
-**Why:** `validate_vault_creation_form` (`src/auth.rs:268`) checks the name, password and key file, but not the storage. The backend saves the empty folder too, and only writes "path is empty" to the log when it tries to use it (`src-tauri/src/ui/auth_commands.rs:253`).
+**Why:** `validate_vault_creation_form` (`src/auth.rs:268`) checks the name, password and key file, but not the storage. The backend saves the empty folder too, and only writes "path is empty" to the log when it tries to use it (`src-tauri/src/ui/auth_commands.rs:267`).
 
 **Suggested fix:** require a folder, or the matching fields for the other storage types, both in the form and in `create_vault`. The two messages should also say what is wrong.
 
@@ -338,7 +350,7 @@ When you open a file, its contents are sent to the window as base64 text in a no
 
 ### 17. Some copies of keys aren't wiped from memory
 
-Most keys are wiped as soon as they have been used. These copies are plain arrays that aren't: `recover_with_phrase.rs:273`, `sync_commands.rs:666, 685, 773, 815, 991, 1297` and `manifest_backup.rs:268`. It only matters if someone can read the computer's memory.
+Most keys are wiped as soon as they have been used. These copies are plain arrays that aren't: `recover_with_phrase.rs:247`, `sync_commands.rs:664, 683, 768, 813, 1076, 1332` and `manifest_backup.rs:268`. It only matters if someone can read the computer's memory.
 
 **Fix:** put them in `Zeroizing`. **Test:** the existing tests must still pass. The change itself is checked by reading.
 
@@ -374,7 +386,7 @@ The setting `p=4` is part of the calculation, but the `argon2` 0.5.3 package run
 
 ### 23. An old copy in the cloud isn't noticed
 
-A sync only stops when the counter in the cloud is higher than the local one (`src-tauri/src/storage/cloud/sync.rs:538-548`). If the cloud has an older copy than last time, for example after a restore at the provider, it is overwritten without a message.
+A sync only stops when the counter in the cloud is higher than the local one (`src-tauri/src/storage/cloud/sync.rs:548`). If the cloud has an older copy than last time, for example after a restore at the provider, it is overwritten without a message.
 
 **Fix:** save the last counter seen in the cloud and tell the user if it has gone down. **Test:** put an old manifest back in a test cloud and sync.
 
@@ -428,7 +440,7 @@ On a new device, the Argon2id settings come from `vault-header.json` in the clou
 So nobody has to check these again:
 
 - **"The backup writes an unencrypted database to disk":** wrong. The file has no SQLite header and no readable table names, and it only opens with the vault's key. Tested.
-- **"`pull_vault` is dead code":** wrong. It is called from `src-tauri/src/ui/sync_commands.rs:703`, but nothing in the window starts it.
+- **"`pull_vault` is dead code":** wrong. It is called from `src-tauri/src/ui/sync_commands.rs:701`, but nothing in the window starts it.
 - **"A backup destination can't get files that are no longer on the computer":** wrong. They are fetched from the primary destination.
 - **"Folders can't be deleted" and "Files aren't private to the user on Windows":** both are in place.
 - **The security reviews from May 2026** (kept outside the repo):

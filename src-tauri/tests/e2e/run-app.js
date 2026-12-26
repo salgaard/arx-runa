@@ -4,7 +4,7 @@
 //
 // Without steps it takes one screenshot of every page. A steps file gets the same helpers:
 //
-//   module.exports = async ({ browser, screenshot, openPage }) => {
+//   module.exports = async ({ browser, screenshot, openPage, answerFileDialog }) => {
 //     await openPage("/settings");
 //     await screenshot("settings");
 //   };
@@ -77,6 +77,13 @@ async function main() {
     // Lists load after the page is shown.
     await browser.pause(700);
   };
+  // The operating system's dialogs can't be clicked from here, so they are replaced in the window.
+  const answerFileDialog = async (chosenPath) => {
+    await browser.execute((answer) => {
+      const choose = async () => answer;
+      window.__TAURI_PLUGIN_DIALOG__ = { ...window.__TAURI_PLUGIN_DIALOG__, open: choose, save: choose };
+    }, chosenPath);
+  };
 
   try {
     await waitForPort(DRIVER_PORT);
@@ -97,7 +104,7 @@ async function main() {
 
     if (steps) {
       try {
-        await steps({ browser, screenshot, openPage });
+        await steps({ browser, screenshot, openPage, answerFileDialog });
       } catch (error) {
         await screenshot("failed");
         throw error;

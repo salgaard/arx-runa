@@ -13,16 +13,16 @@ use std::sync::Arc;
 
 use crate::auth::LifecycleState;
 use crate::auth::ceremonies::{
-    Argon2MigrationIntent, ChangePasswordRequest, CreateVaultRequest, PendingOperation,
-    PendingVaultHeader, RecoverVaultRequest, RecoverWithPhraseRequest, RotateKeyFileRequest,
-    SetupRecoveryRequest, Tier, change_password as ceremony_change_password,
-    create_vault as ceremony_create_vault, recover_vault as ceremony_recover_vault,
-    recover_with_phrase as ceremony_recover_with_phrase,
+    Argon2MigrationIntent, ChangePasswordRequest, CreateVaultRequest, RecoverVaultRequest,
+    RecoverWithPhraseRequest, RotateKeyFileRequest, SetupRecoveryRequest, Tier,
+    change_password as ceremony_change_password, create_vault as ceremony_create_vault,
+    recover_vault as ceremony_recover_vault, recover_with_phrase as ceremony_recover_with_phrase,
     rotate_key_file as ceremony_rotate_key_file, setup_recovery as ceremony_setup_recovery,
     unlock_vault as ceremony_unlock_vault,
 };
 use crate::auth::kdf::Argon2Params;
 use crate::auth::key_source::FileKeySource;
+use crate::auth::local_header::read_current_header;
 use crate::crypto::VaultId;
 use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::{
@@ -33,12 +33,10 @@ use crate::storage::cloud::{
         build_session_rclone_conf, create_session_rclone_dir, destroy_session_rclone_conf,
         get_primary_destination, insert_destination_session,
     },
-    sync::refuse_another_vaults_folder,
-    upload_vault_header, validate_single_remote_stanza,
+    validate_single_remote_stanza,
     vault_header::VaultHeader,
 };
 use secrecy::SecretBox;
-use tauri::Emitter as _;
 use tauri::State;
 use tauri::ipc::Channel;
 use uuid::Uuid;
@@ -536,7 +534,7 @@ pub async fn create_vault(
     })
 }
 
-/// Change the vault password.
+/// Change the vault password. Returns whether the cloud has the new keys too, or needs a sync.
 ///
 /// Requires an active session. Phase 6.5 supports Tier 1 only; Tier 2 requires
 /// a current key file which is not yet exposed in this IPC signature.
@@ -547,7 +545,7 @@ pub async fn change_password(
     recovery_phrase: Option<String>,
     current_key_file_path: Option<PathBuf>,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<bool, IpcError> {
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
 
@@ -564,11 +562,7 @@ pub async fn change_password(
             .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
         resolve_vault_by_id(&vault_id)?
     };
-    let header_json = tokio::fs::read_to_string(&header_path)
-        .await
-        .map_err(|_| IpcError::InternalError("Failed to read vault header".into()))?;
-    let mut header: VaultHeader = serde_json::from_str(&header_json)
-        .map_err(|_| IpcError::InternalError("Vault header corrupted".into()))?;
+    let mut header = read_current_header(&header_path).await?;
 
     let vault_id_uuid = Uuid::parse_str(&header.vault_id)
         .map_err(|_| IpcError::InternalError("Vault header corrupted".into()))?;
@@ -599,23 +593,13 @@ pub async fn change_password(
         &vault_id_crypto,
     )
     .await
-    .map_err(IpcError::from)?;
-
-    if let Ok(json) = serde_json::to_string_pretty(&header)
-        && let Err(error) = tokio::fs::write(&header_path, json).await
-    {
-        tracing::warn!(
-            ?error,
-            "Failed to persist updated vault-header.json after password change"
-        );
-    }
-
-    Ok(())
+    .map_err(IpcError::from)
 }
 
 /// Rotate the USB key file (Tier 2 only).
 ///
-/// Generates a new 32-byte key file at `new_key_file_destination`.
+/// Generates a new 32-byte key file at `new_key_file_destination`. Returns whether the cloud has the
+/// new keys too, or needs a sync.
 /// Requires the current vault password and the current key file path.
 #[tauri::command]
 pub async fn rotate_key_file(
@@ -624,7 +608,7 @@ pub async fn rotate_key_file(
     new_key_file_destination: PathBuf,
     recovery_phrase: Option<String>,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<bool, IpcError> {
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
 
@@ -639,11 +623,7 @@ pub async fn rotate_key_file(
         resolve_vault_by_id(&vault_id)?
     };
 
-    let header_json = tokio::fs::read_to_string(&header_path)
-        .await
-        .map_err(|_| IpcError::InternalError("Failed to read vault header".into()))?;
-    let mut header: VaultHeader = serde_json::from_str(&header_json)
-        .map_err(|_| IpcError::InternalError("Vault header corrupted".into()))?;
+    let mut header = read_current_header(&header_path).await?;
 
     if header.tier != 2 {
         return Err(IpcError::InvalidInput(
@@ -683,18 +663,7 @@ pub async fn rotate_key_file(
         &vault_id_crypto,
     )
     .await
-    .map_err(IpcError::from)?;
-
-    if let Ok(json) = serde_json::to_string_pretty(&header)
-        && let Err(error) = tokio::fs::write(&header_path, json).await
-    {
-        tracing::warn!(
-            ?error,
-            "Failed to persist updated vault-header.json after key rotation"
-        );
-    }
-
-    Ok(())
+    .map_err(IpcError::from)
 }
 
 /// Configure a BIP-39 recovery phrase for the active vault.
@@ -721,11 +690,7 @@ pub async fn setup_recovery(
             .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
         resolve_vault_by_id(&vault_id)?
     };
-    let header_json = tokio::fs::read_to_string(&header_path)
-        .await
-        .map_err(|_| IpcError::InternalError("Failed to read vault header".into()))?;
-    let mut header: VaultHeader = serde_json::from_str(&header_json)
-        .map_err(|_| IpcError::InternalError("Vault header corrupted".into()))?;
+    let mut header = read_current_header(&header_path).await?;
 
     let vault_id_uuid = Uuid::parse_str(&header.vault_id)
         .map_err(|_| IpcError::InternalError("Vault header corrupted".into()))?;
@@ -753,15 +718,6 @@ pub async fn setup_recovery(
     )
     .await
     .map_err(IpcError::from)?;
-
-    if let Ok(json) = serde_json::to_string_pretty(&header)
-        && let Err(error) = tokio::fs::write(&header_path, json).await
-    {
-        tracing::warn!(
-            ?error,
-            "Failed to persist updated vault-header.json after setup_recovery"
-        );
-    }
 
     // has_recovery_slot changed — invalidate and repopulate the session cache.
     cache_session_vault_info(&state, &header_path).await;
@@ -843,15 +799,6 @@ pub async fn recover_vault_with_phrase(
     .map_err(IpcError::from)?;
 
     let vault_id_str = recovered_vault_id.to_uuid().to_string();
-
-    if let Ok(json) = serde_json::to_string_pretty(&updated_header)
-        && let Err(error) = tokio::fs::write(&header_path, json).await
-    {
-        tracing::warn!(
-            ?error,
-            "Failed to persist updated vault-header.json after phrase recovery"
-        );
-    }
 
     if let Some(db) = state.session_manager.get_metadata_store().await {
         try_build_and_swap_rclone_transport(&state, &db).await;
@@ -1080,134 +1027,6 @@ pub async fn get_session_status(state: State<'_, AppState>) -> Result<SessionSta
         vault_tier,
         has_recovery_slot,
     })
-}
-
-/// Check for incomplete pending vault operations on startup.
-///
-/// Returns `true` if a pending operation artifact is found, `false` otherwise.
-/// If found, emits a `vault_operation_recovery_needed` event to the frontend
-/// with the pending operation details.
-#[tauri::command]
-pub async fn check_pending_vault_operations(state: State<'_, AppState>) -> Result<bool, IpcError> {
-    let config_dir = crate::platform::application_directories::config_directory()
-        .ok_or_else(|| IpcError::InternalError("Could not determine config directory".into()))?;
-
-    let pending_path = config_dir.join("pending-vault-header.json");
-
-    if !pending_path.exists() {
-        return Ok(false);
-    }
-
-    match tokio::fs::read_to_string(&pending_path).await {
-        Ok(json_content) => match serde_json::from_str::<PendingVaultHeader>(&json_content) {
-            Ok(pending) => {
-                tracing::info!(
-                    vault_id = %pending.vault_id,
-                    operation = ?pending.operation,
-                    "Detected pending vault operation on startup"
-                );
-                if let Some(handle) = state.app_handle.get() {
-                    let _ = handle.emit("vault_operation_recovery_needed", &pending);
-                }
-                Ok(true)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    "Pending vault artifact exists but is malformed; will be skipped"
-                );
-                Ok(false)
-            }
-        },
-        Err(error) => {
-            tracing::warn!(?error, "Failed to read pending vault artifact");
-            Ok(false)
-        }
-    }
-}
-
-/// Retry a pending vault operation that was interrupted before cloud upload.
-///
-/// After a `change_password` or `rotate_key_file` that failed during the vault-header
-/// upload step, the new header is written to `pending-vault-header.json`. This command
-/// retries the upload and writes the updated header to local disk on success.
-///
-/// The session must already be active with the new credentials (the local DB was
-/// re-keyed during the interrupted ceremony). Credentials are accepted at the IPC
-/// boundary for future re-verification paths; the current implementation only re-uploads.
-#[tauri::command]
-pub async fn retry_pending_vault_operation(
-    mut password: String,
-    key_file_path: Option<PathBuf>,
-    state: State<'_, AppState>,
-) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-    let _password_bytes = sanitise_password(&mut password);
-    let _ = key_file_path; // accepted at IPC boundary; not consumed in upload-retry path
-    require_active_session(&state).await?;
-
-    let pending_dir = crate::platform::application_directories::config_directory()
-        .ok_or_else(|| IpcError::InternalError("Could not determine config directory".into()))?;
-
-    let pending_path = pending_dir.join("pending-vault-header.json");
-
-    let pending_json = tokio::fs::read_to_string(&pending_path)
-        .await
-        .map_err(|_| IpcError::InternalError("Pending vault artifact not found".into()))?;
-
-    let pending: PendingVaultHeader = serde_json::from_str(&pending_json)
-        .map_err(|_| IpcError::InternalError("Pending vault artifact is malformed".into()))?;
-
-    let (_vault_id, _db_path, header_path) = resolve_vault_by_id(&pending.vault_id)?;
-
-    let vault_header: VaultHeader = serde_json::from_str(&pending.vault_header_json)
-        .map_err(|_| IpcError::InternalError("Pending vault header is malformed".into()))?;
-
-    let cloud_transport_arc = state.cloud_transport.read().await.clone();
-
-    let staging_dir = crate::auth::staging::staging_directory()
-        .await
-        .map_err(|_| IpcError::InternalError("Failed to resolve staging directory".into()))?;
-
-    let operation_label = match pending.operation {
-        PendingOperation::ChangePassword => "password change",
-        PendingOperation::RotateKeyFile => "key file rotation",
-    };
-
-    tracing::info!(
-        vault_id = %pending.vault_id,
-        operation = operation_label,
-        "Retrying vault header upload for interrupted operation"
-    );
-
-    refuse_another_vaults_folder(
-        cloud_transport_arc.as_ref(),
-        &staging_dir,
-        &vault_header.vault_id,
-    )
-    .await
-    .map_err(IpcError::from)?;
-    upload_vault_header(&vault_header, cloud_transport_arc.as_ref(), &staging_dir)
-        .await
-        .map_err(|_| IpcError::InternalError("Failed to upload vault header".into()))?;
-
-    if let Ok(json) = serde_json::to_string_pretty(&vault_header)
-        && let Err(error) = tokio::fs::write(&header_path, json).await
-    {
-        tracing::warn!(
-            ?error,
-            "Failed to persist updated vault header to disk after retry"
-        );
-    }
-
-    if let Err(error) = tokio::fs::remove_file(&pending_path).await {
-        tracing::warn!(
-            ?error,
-            "Failed to delete pending vault artifact after recovery; may re-prompt on next startup"
-        );
-    }
-
-    Ok(())
 }
 
 /// Returns `true` if a primary cloud endpoint has been saved to `cloud-config.json`.
@@ -1798,34 +1617,6 @@ mod tests {
             "rclone"
         };
         assert!(!expected_name.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_pending_vault_header_serialization() {
-        let pending = PendingVaultHeader {
-            vault_id: "test-vault-123".to_string(),
-            operation: PendingOperation::ChangePassword,
-            vault_header_json: "{}".to_string(),
-            created_at: std::time::SystemTime::now(),
-        };
-
-        let json = serde_json::to_string(&pending).expect("serialize");
-        let deserialized: PendingVaultHeader = serde_json::from_str(&json).expect("deserialize");
-
-        assert_eq!(deserialized.vault_id, "test-vault-123");
-        assert_eq!(deserialized.operation, PendingOperation::ChangePassword);
-    }
-
-    #[test]
-    fn test_pending_operation_enum() {
-        let password_change = PendingOperation::ChangePassword;
-        let key_rotate = PendingOperation::RotateKeyFile;
-
-        let json1 = serde_json::to_string(&password_change).unwrap();
-        let json2 = serde_json::to_string(&key_rotate).unwrap();
-
-        assert!(!json1.is_empty());
-        assert!(!json2.is_empty());
     }
 
     // ── scan_for_key_file ──────────────────────────────────────────────────

@@ -30,6 +30,6 @@ node src-tauri/tests/e2e/run-app.js <scratchpad>/screenshots <scratchpad>/steps.
 - `browser` is WebdriverIO: `browser.$('[data-testid="..."]')`, `.click()`, `.setValue()`, `.getText()`.
 - If a step fails, `failed.png` shows the window at that moment.
 - `E2E_SKIP_BUILD=1` reuses the last build. Only use it when nothing has changed since the last run of this program or the e2e tests: a plain `cargo build` gives an empty window.
-- File dialogs belong to the operating system and can't be used from here. Say so if a change needs one.
+- File dialogs belong to the operating system and can't be clicked from here. Call `await answerFileDialog("C:\\folder\\arx-runa.key")` before the click that opens one: every dialog then returns that path, or acts as cancelled with `null`. Call it again after `browser.refresh()`. If a change touches the dialog itself, ask the user to try it.
 
 Read the pictures and look for what the change should have done, and for anything that is cut off, overlapping or unreadable.

@@ -8,7 +8,7 @@ use crate::auth::TransportProvider;
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::derive_master_key_into;
 use crate::auth::session::{SessionKeys, SessionManager};
-use crate::auth::staging;
+use crate::auth::{local_header, staging};
 use crate::crypto::{
     RecoveryKey, SqlcipherKey, VaultId, WrappedMasterKey, unwrap_master_key_from_recovery,
     wrap_master_key_for_recovery,
@@ -31,7 +31,7 @@ use super::VAULT_HEADER_BLOB_NAME;
 /// new credentials, uploads the updated vault header, and installs the session.
 ///
 /// The returned [`VaultHeader`] reflects the post-rekey state (new argon2 salt,
-/// new params, updated recovery slot). Callers must persist it locally.
+/// new params, updated recovery slot). It is already saved next to the database.
 pub async fn recover_with_phrase(
     request: RecoverWithPhraseRequest<'_>,
     session_manager: &SessionManager,
@@ -74,49 +74,27 @@ pub async fn recover_with_phrase(
         return Err(AuthenticationError::NoRecoverySlot);
     }
 
-    let mut recovered_master_key: Option<Zeroizing<[u8; 32]>> = None;
-    let mut recovered_recovery_key: Option<RecoveryKey> = None;
-    let mut has_supported_recovery_slot = false;
-    for slot in header.recovery_slots.iter() {
-        if slot.method != "bip39" {
-            continue;
-        }
-        has_supported_recovery_slot = true;
-        let slot_salt = decode_base64_32(&slot.argon2_salt)?;
-        let slot_params = argon2_parameters_from_json(&slot.argon2_params);
-        let wrapped_bytes = decode_base64_72(&slot.wrapped_master_key)?;
-        let wrapped = WrappedMasterKey::new(wrapped_bytes);
-
-        let mut recovery_key_bytes: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-        derive_recovery_key_into(
-            canonical.as_bytes(),
-            &slot_salt,
-            &slot_params,
-            &mut recovery_key_bytes,
-        )?;
-        let recovery_key = recovery_key_from_array(&recovery_key_bytes);
-        drop(recovery_key_bytes);
-        match unwrap_master_key_from_recovery(&wrapped, &recovery_key, &vault_id) {
-            Ok(master_key_typed) => {
-                let mut bytes: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-                master_key_typed.with_exposed(|exposed| bytes.copy_from_slice(exposed));
-                drop(master_key_typed);
-                recovered_master_key = Some(bytes);
-                recovered_recovery_key = Some(recovery_key);
-                break;
-            }
-            Err(_) => {
-                drop(recovery_key);
+    let mut opened = open_recovery_slot(&header, &canonical, &vault_id);
+    if db_exists {
+        // An interrupted key change can leave the header that fits the database under another name.
+        let header_path = local_header::header_path_for(&request.vault_db_path)?;
+        let others = local_header::find_other_headers(&header_path, &header).await;
+        if !others.is_empty() && !fits_database(&opened, &request.vault_db_path).await {
+            for other in others {
+                let other_opened = open_recovery_slot(&other.header, &canonical, &vault_id);
+                if fits_database(&other_opened, &request.vault_db_path).await {
+                    local_header::adopt_header(&header_path, &other).await?;
+                    header = other.header;
+                    opened = other_opened;
+                    break;
+                }
             }
         }
     }
-
-    if !has_supported_recovery_slot {
-        return Err(AuthenticationError::NoRecoverySlot);
-    }
-    let master_key = recovered_master_key.ok_or(AuthenticationError::InvalidCredentials)?;
-
-    let original_session_keys = SessionKeys::from_master_key_bytes(&master_key)?;
+    let OpenedRecoverySlot {
+        session_keys: original_session_keys,
+        recovery_key,
+    } = opened?;
     let manifest_key_bytes = Zeroizing::new(*original_session_keys.manifest_key.expose());
     let original_sqlcipher_key =
         SqlcipherKey::from_slice(original_session_keys.sqlcipher_key.expose());
@@ -183,23 +161,6 @@ pub async fn recover_with_phrase(
     )?;
     let new_session_keys = SessionKeys::from_master_key_bytes(&new_master_key)?;
 
-    let current_kek =
-        key_encryption_key_from_array(original_session_keys.key_encryption_key.expose());
-    let current_sqlcipher = SqlcipherKey::from_slice(original_session_keys.sqlcipher_key.expose());
-    drop(original_session_keys);
-    drop(master_key);
-    let new_kek = key_encryption_key_from_array(new_session_keys.key_encryption_key.expose());
-    let new_sqlcipher = SqlcipherKey::from_slice(new_session_keys.sqlcipher_key.expose());
-
-    let vault_id_bytes = *vault_id.as_bytes();
-    let vault_db_path = request.vault_db_path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), AuthenticationError> {
-        let conn = open_sqlcipher(&vault_db_path, &current_sqlcipher)?;
-        rekey_vault_db(conn, &current_kek, &new_kek, new_sqlcipher, vault_id_bytes)
-    })
-    .await
-    .map_err(|_| AuthenticationError::VaultHeaderInvalid)??;
-
     // Update vault header with new credentials.
     header.argon2_salt = encode_base64(new_salt.as_slice());
     header.argon2_params = argon2_parameters_to_json(&resolved_argon2_params);
@@ -208,11 +169,8 @@ pub async fn recover_with_phrase(
     }
 
     // Re-wrap recovery slot under new master key so the phrase stays valid.
-    let recovery_key = recovered_recovery_key
-        .as_ref()
-        .ok_or(AuthenticationError::InvalidCredentials)?;
     let new_master_key_typed = master_key_from_array(&new_master_key);
-    let rewrapped = wrap_master_key_for_recovery(&new_master_key_typed, recovery_key, &vault_id)
+    let rewrapped = wrap_master_key_for_recovery(&new_master_key_typed, &recovery_key, &vault_id)
         .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
     drop(new_master_key_typed);
     if let Some(slot) = header
@@ -222,12 +180,30 @@ pub async fn recover_with_phrase(
     {
         slot.wrapped_master_key = encode_base64(rewrapped.as_bytes());
     }
-    drop(recovered_recovery_key);
+    drop(recovery_key);
     drop(new_master_key);
 
+    if let Err(failure) = change_vault_keys(
+        &request.vault_db_path,
+        &original_session_keys,
+        &new_session_keys,
+        &header,
+        &vault_id,
+    )
+    .await
+    {
+        if failure.nothing_changed
+            && let Some(key_file_path) = request.new_key_file_path.as_ref()
+            && new_key_file_bytes.is_some()
+        {
+            remove_file_if_exists(key_file_path).await;
+        }
+        return Err(failure.into());
+    }
+    drop(original_session_keys);
+
     // Best-effort cloud upload: when transport is unavailable (e.g. NoOp during
-    // local recovery), warn and continue. The caller must persist the returned
-    // header locally; the next sync will push it to cloud.
+    // local recovery), warn and continue. The next sync will push it to cloud.
     let mut cloud_repair_complete = true;
     if let Err(error) = upload_vault_header(&header, cloud_transport, &staging_dir).await {
         tracing::warn!(
@@ -302,6 +278,66 @@ pub async fn recover_with_phrase(
     drop(new_key_file_bytes);
 
     Ok((vault_id, header))
+}
+
+/// What a recovery phrase gives access to.
+struct OpenedRecoverySlot {
+    /// The keys from before the recovery.
+    session_keys: SessionKeys,
+    /// Encrypts the new master key, so the phrase keeps working.
+    recovery_key: RecoveryKey,
+}
+
+/// Opens the header's recovery slot with the phrase.
+fn open_recovery_slot(
+    header: &VaultHeader,
+    canonical_phrase: &str,
+    vault_id: &VaultId,
+) -> Result<OpenedRecoverySlot, AuthenticationError> {
+    let mut has_supported_recovery_slot = false;
+    for slot in header.recovery_slots.iter() {
+        if slot.method != "bip39" {
+            continue;
+        }
+        has_supported_recovery_slot = true;
+        let slot_salt = decode_base64_32(&slot.argon2_salt)?;
+        let slot_params = argon2_parameters_from_json(&slot.argon2_params);
+        let wrapped = WrappedMasterKey::new(decode_base64_72(&slot.wrapped_master_key)?);
+
+        let mut recovery_key_bytes: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+        derive_recovery_key_into(
+            canonical_phrase.as_bytes(),
+            &slot_salt,
+            &slot_params,
+            &mut recovery_key_bytes,
+        )?;
+        let recovery_key = recovery_key_from_array(&recovery_key_bytes);
+        drop(recovery_key_bytes);
+        if let Ok(master_key) = unwrap_master_key_from_recovery(&wrapped, &recovery_key, vault_id) {
+            let mut master_key_bytes: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+            master_key.with_exposed(|exposed| master_key_bytes.copy_from_slice(exposed));
+            return Ok(OpenedRecoverySlot {
+                session_keys: SessionKeys::from_master_key_bytes(&master_key_bytes)?,
+                recovery_key,
+            });
+        }
+    }
+    if has_supported_recovery_slot {
+        Err(AuthenticationError::InvalidCredentials)
+    } else {
+        Err(AuthenticationError::NoRecoverySlot)
+    }
+}
+
+/// Returns whether the phrase opened the slot, and its keys open the database.
+async fn fits_database(
+    opened: &Result<OpenedRecoverySlot, AuthenticationError>,
+    vault_db_path: &std::path::Path,
+) -> bool {
+    match opened {
+        Ok(slot) => database_opens_with(vault_db_path, &slot.session_keys).await,
+        Err(_) => false,
+    }
 }
 
 /// Maps manifest-backup sync failures into ceremony-visible auth errors.
