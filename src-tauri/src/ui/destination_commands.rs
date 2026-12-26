@@ -7,11 +7,11 @@ use zeroize::{Zeroize, Zeroizing};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::storage::MetadataStore;
+use crate::storage::cloud::backup::{find_blobs_missing_from_backup, list_blobs_only_in_cloud};
 use crate::storage::cloud::destination_session::{
-    BackupSyncMode, DestinationSession, DestinationType, create_session_rclone_dir,
-    delete_destination_session, destroy_session_rclone_conf, get_primary_destination,
-    insert_destination_session, list_destination_sessions,
+    BackupSyncMode, DestinationSession, DestinationType, TemporaryRcloneConfig,
+    create_session_rclone_dir, delete_destination_session, destroy_session_rclone_conf,
+    get_primary_destination, insert_destination_session, list_destination_sessions,
     set_primary_destination as set_primary_destination_in_db, update_destination_login,
 };
 use crate::storage::cloud::stderr_sanitiser::sanitise_stderr;
@@ -21,6 +21,7 @@ use crate::storage::cloud::{
     drive_config_after_browser, read_cloud_vault_id, resume_oauth_with_selected_drive,
 };
 use crate::storage::device_id::get_or_create_device_id;
+use crate::storage::{MetadataStore, SqlCipherMetadataStore};
 
 use crate::ui::commands_common::{rclone_binary_path, require_active_session};
 use crate::ui::error::IpcError;
@@ -28,7 +29,7 @@ use crate::ui::state::{AppState, OAuthSetupHandle, PendingDriveSelection};
 use crate::ui::sync_commands::build_destination_transport;
 use crate::ui::types::{
     BeginOauthSetupResponse, DestinationEntry, DestinationSessionConfig, DriveChoice,
-    OauthPollResponse,
+    OauthPollResponse, SetPrimaryResult,
 };
 use crate::ui::vault_paths::vault_staging_dir;
 
@@ -388,13 +389,17 @@ pub async fn delete_destination(
 
 /// Promote a backup destination to primary, demoting the current primary.
 ///
+/// Changes nothing and says why if files are missing from the backup, unless
+/// `allow_missing_files` is set. The user decides, because the old primary may be gone for good.
+///
 /// Also hot-swaps `AppState.cloud_transport` so subsequent syncs use the new
 /// primary's rclone config without requiring a lock/unlock cycle.
 #[tauri::command]
 pub async fn set_primary_destination(
     destination_id: String,
+    allow_missing_files: bool,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<SetPrimaryResult, IpcError> {
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
 
@@ -404,11 +409,26 @@ pub async fn set_primary_destination(
         ));
     }
 
-    let db_store = state
+    let vault_id = state
         .session_manager
-        .get_metadata_store()
+        .active_vault_id()
         .await
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+
+    // A sync queues files for the backups as they are when it starts.
+    let _sync_guard = state.sync_mutex.try_lock().map_err(|_| {
+        IpcError::InvalidInput("A sync is running. Try again when it is done.".into())
+    })?;
+
+    if !allow_missing_files {
+        match count_files_missing_from(&state, &vault_id, &destination_id).await? {
+            Some(0) => {}
+            Some(count) => return Ok(SetPrimaryResult::FilesMissing { count }),
+            None => return Ok(SetPrimaryResult::NotChecked),
+        }
+    }
+
+    let db_store = open_store_of(&state, &vault_id).await?;
     let db = &*db_store;
 
     set_primary_destination_in_db(db, &destination_id)
@@ -420,7 +440,57 @@ pub async fn set_primary_destination(
         .map_err(IpcError::from)?
         .ok_or_else(|| IpcError::InternalError("Primary destination missing after swap".into()))?;
 
-    connect_primary_destination(&state, &new_primary).await
+    connect_primary_destination(&state, &new_primary).await?;
+    Ok(SetPrimaryResult::Changed)
+}
+
+/// Returns the open database of this vault.
+///
+/// Fails if the vault was locked, also when another one has been opened since. Get it again
+/// after something slow: writing a login for a locked vault would leave it on disk.
+async fn open_store_of(
+    state: &AppState,
+    vault_id: &str,
+) -> Result<Arc<SqlCipherMetadataStore>, IpcError> {
+    let store = state.session_manager.get_metadata_store().await;
+    let is_open = state.session_manager.active_vault_id().await.as_deref() == Some(vault_id);
+    store
+        .filter(|_| is_open)
+        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))
+}
+
+/// Counts the files that would be lost if this backup became the primary storage and the old
+/// one was emptied. Returns `None` if the backup can't be checked.
+async fn count_files_missing_from(
+    state: &AppState,
+    vault_id: &str,
+    destination_id: &str,
+) -> Result<Option<u32>, IpcError> {
+    // Not kept open during the check, because "Pull latest" can replace the database meanwhile.
+    let (destination, blob_names) = {
+        let db = open_store_of(state, vault_id).await?;
+        let destination = list_destination_sessions(&db)
+            .await?
+            .into_iter()
+            .find(|session| session.destination_id == destination_id)
+            .ok_or_else(|| IpcError::NotFound("Destination not found".into()))?;
+        let blob_names = list_blobs_only_in_cloud(&db, &vault_staging_dir(vault_id)).await?;
+        (destination, blob_names)
+    };
+
+    let config = TemporaryRcloneConfig::create().await?;
+    let binary_path = rclone_binary_path(state.app_handle.get());
+    let transport = build_destination_transport(binary_path, &config.path(), &destination).await?;
+    let missing = match find_blobs_missing_from_backup(blob_names, &transport).await {
+        Ok(missing) => missing,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not check the new primary destination");
+            return Ok(None);
+        }
+    };
+
+    let db = open_store_of(state, vault_id).await?;
+    Ok(Some(db.count_files_with_blobs(missing).await?))
 }
 
 /// Makes `primary` the storage this session syncs with, using its saved login.

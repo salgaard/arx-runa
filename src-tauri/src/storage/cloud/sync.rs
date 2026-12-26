@@ -15,6 +15,7 @@ use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
+use super::backup::queue_for_backups;
 use super::manifest_backup::{
     MANIFEST_BACKUP_BLOB_NAME, ManifestBackupSyncError, download_manifest_backup,
     upload_manifest_backup,
@@ -76,8 +77,6 @@ pub struct SyncConflict {
 pub struct PushReport {
     /// Number of uploaded blob staging files.
     pub blobs_uploaded: usize,
-    /// Names of all blobs successfully uploaded in this push (used to seed mirror queues).
-    pub uploaded_blob_names: Vec<String>,
     /// Local snapshot counter after successful push.
     pub snapshot_counter_after: u64,
     /// Total push duration in seconds.
@@ -490,6 +489,8 @@ pub(crate) async fn fetch_missing_file_blobs(
 
 /// Pushes staged vault blobs, then uploads manifest backup and vault header.
 ///
+/// The blobs are also queued for every backup destination, before the first one is uploaded.
+///
 /// The optional `progress` callback is invoked with
 /// `(blobs_done, blobs_total, None)` immediately before blob uploads begin
 /// (with `blobs_done = 0`) and again after all uploads complete
@@ -566,6 +567,7 @@ pub async fn push_vault(
         }
     }
 
+    queue_for_backups(metadata_store, &upload_blobs).await?;
     fisher_yates_shuffle_with_system_rng(&mut upload_blobs)?;
     let total_upload_blobs = upload_blobs.len();
     if !upload_blobs.is_empty() {
@@ -634,7 +636,6 @@ pub async fn push_vault(
 
     Ok(PushReport {
         blobs_uploaded: successful_uploads.len(),
-        uploaded_blob_names: successful_uploads,
         snapshot_counter_after: new_counter,
         duration_seconds: started.elapsed().as_secs_f64(),
     })
@@ -776,7 +777,7 @@ pub async fn delete_vault_from_cloud(
 }
 
 /// Returns the path for a locally-encrypted blob awaiting upload.
-fn pending_blob_path(staging_dir: &Path, blob_name: &str) -> PathBuf {
+pub(super) fn pending_blob_path(staging_dir: &Path, blob_name: &str) -> PathBuf {
     staging_dir
         .join("pending")
         .join(format!("{blob_name}.blob"))

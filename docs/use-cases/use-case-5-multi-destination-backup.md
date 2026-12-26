@@ -23,7 +23,7 @@ A user wants their encrypted vault backed up to more than one cloud provider sim
 5. User triggers sync
 6. Arx Runa encrypts and uploads all pending chunks to every active destination
 7. Both destinations now hold an identical set of encrypted blobs
-8. If either destination is unreachable, Arx Runa records the backup failure and completes the upload to the reachable destination
+8. If the backup can't be reached, Arx Runa shows the backup failure and tries again at the next sync. If the primary can't be reached, the sync stops there, and the next one continues with both
 
 ## Alternate Flows
 
@@ -45,7 +45,7 @@ A user wants their encrypted vault backed up to more than one cloud provider sim
 1. User adds the new provider as a destination with backup mode "Mirror"
 2. User syncs — Arx Runa uploads all encrypted blobs to the new destination (UUID names and content unchanged; no re-encryption needed)
 3. User verifies the new destination is healthy (no backup failures shown)
-4. User clicks "Set as Primary" on the new destination — Arx Runa promotes it and demotes the old primary
+4. User clicks "Set as Primary" on the new destination — Arx Runa checks that no files are missing from it, promotes it and demotes the old primary. If files are missing, or the destination can't be checked, it says so first. The user can sync and try again, or go on anyway if the old storage is gone
 5. User deletes the old destination once confident the migration is complete
 6. No re-encryption required at any step — the same opaque blobs work across providers
 
@@ -54,10 +54,11 @@ A user wants their encrypted vault backed up to more than one cloud provider sim
 **Trigger**: A destination becomes unreachable during or after a sync
 
 **Steps**:
-1. After a failed sync to a destination, Arx Runa displays a "N backup failures" badge on that destination in the list
+1. After a failed sync to a destination, Arx Runa displays a "N backup failures" badge on that destination in the list. It counts everything that the backup needs: the files, the list of files (the manifest), the vault header, and the check of the folder itself
 2. User resolves the connectivity or credential issue (e.g., re-configures the Rclone backend)
 3. User triggers sync — Arx Runa retries the failed destination alongside the others
-4. On success, the failure badge clears
+4. Arx Runa also compares the backup with the vault and copies files that are missing from it
+5. On success, the failure badge clears
 
 ### Delete a Destination
 

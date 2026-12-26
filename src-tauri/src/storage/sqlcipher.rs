@@ -202,6 +202,38 @@ impl SqlCipherMetadataStore {
         .await
     }
 
+    /// Counts the files that need at least one of these blobs.
+    ///
+    /// Intentionally SQLCipher-specific; this method is not exposed on [`MetadataStore`].
+    pub(crate) async fn count_files_with_blobs(
+        &self,
+        blob_names: HashSet<String>,
+    ) -> Result<u32, StorageError> {
+        self.with_connection_blocking(move |conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT c.node_id, COALESCE(c.blob_name, eb.blob_name)
+                     FROM chunks c
+                     LEFT JOIN epoch_blobs eb ON c.epoch_blob_id = eb.epoch_blob_id",
+                )
+                .map_err(StorageError::from_rusqlite)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(StorageError::from_rusqlite)?;
+            let mut files = HashSet::new();
+            for row in rows {
+                let (node_id, blob_name) = row.map_err(StorageError::from_rusqlite)?;
+                if blob_names.contains(&blob_name) {
+                    files.insert(node_id);
+                }
+            }
+            Ok(files.len() as u32)
+        })
+        .await
+    }
+
     /// Retrieves a standalone chunk record by its blob name.
     ///
     /// Returns `None` when no standalone chunk has this blob name (the blob may

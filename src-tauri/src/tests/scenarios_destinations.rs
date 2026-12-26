@@ -3,13 +3,25 @@
 //! Tests mirror vs accumulating destination semantics at the storage layer,
 //! using two independent MockCloudTransport instances driven in sequence.
 
+use std::collections::HashSet;
+
 use uuid::Uuid;
 
 use crate::auth::ceremonies::test_support::*;
 use crate::crypto::{KeyEncryptionKey, ManifestKey, SqlcipherKey};
+use crate::storage::cloud::backup::{
+    BackupCounts, blob_remote_path, find_blobs_missing_from_backup, list_blobs_only_in_cloud,
+    sync_to_destination,
+};
+use crate::storage::cloud::destination_session::{DestinationSession, insert_destination_session};
 use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport};
-use crate::storage::cloud::{CloudTransport, MANIFEST_BACKUP_BLOB_NAME};
-use crate::storage::{MetadataStore, SqlCipherMetadataStore, SyncConfig, push_vault, upload_file};
+use crate::storage::cloud::{
+    CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
+};
+use crate::storage::{
+    BackupSyncMode, DestinationType, MetadataStore, SqlCipherMetadataStore, SyncConfig, SyncError,
+    push_vault, upload_file,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -338,5 +350,407 @@ async fn test_sync_failure_on_one_destination_does_not_prevent_other_destination
     assert!(
         blobs_b.contains(&MANIFEST_BACKUP_BLOB_NAME.to_owned()),
         "transport B must have the manifest backup blob after successful push"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UC5: every file reaches the backup
+// ---------------------------------------------------------------------------
+
+const BACKUP_ID: &str = "backup-destination";
+
+fn destination(destination_id: &str, is_primary: bool) -> DestinationSession {
+    DestinationSession {
+        destination_id: destination_id.to_owned(),
+        label: destination_id.to_owned(),
+        destination_type: DestinationType::Cloud,
+        rclone_remote_name: destination_id.to_owned(),
+        rclone_config_blob: format!("[{destination_id}]\ntype = s3\n"),
+        bucket: "bucket".to_owned(),
+        path_prefix: "vault".to_owned(),
+        is_primary,
+        backup_mode: (!is_primary).then_some(BackupSyncMode::Mirror),
+        device_id: None,
+    }
+}
+
+/// A vault with a primary storage and one mirror backup.
+struct VaultWithBackup {
+    vault: TierOneVault,
+    store: SqlCipherMetadataStore,
+    sqlcipher_key: SqlcipherKey,
+    manifest_key: ManifestKey,
+    key_encryption_key: KeyEncryptionKey,
+    staging: tempfile::TempDir,
+    primary: MockCloudTransport,
+    backup: MockCloudTransport,
+}
+
+impl VaultWithBackup {
+    async fn create() -> Self {
+        let vault = create_tier_one_vault().await;
+        let derived = derive_vault_keys_tier_one(&vault);
+        let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .unwrap();
+        for (destination_id, is_primary) in [("primary-destination", true), (BACKUP_ID, false)] {
+            insert_destination_session(&store, &destination(destination_id, is_primary))
+                .await
+                .unwrap();
+        }
+        let staging = temp_dir();
+        tokio::fs::create_dir_all(staging.path().join("pending"))
+            .await
+            .unwrap();
+        Self {
+            primary: vault.cloud.clone(),
+            vault,
+            store,
+            sqlcipher_key: SqlcipherKey::from_bytes(derived.sqlcipher_key),
+            manifest_key: ManifestKey::from_bytes(derived.manifest_key),
+            key_encryption_key: KeyEncryptionKey::from_bytes(derived.key_encryption_key),
+            staging,
+            backup: MockCloudTransport::new(),
+        }
+    }
+
+    /// Adds a small file and returns the names of its blobs, which is only one.
+    async fn add_file(&self) -> Vec<String> {
+        self.add_file_of(100).await
+    }
+
+    /// Adds a file of this size and returns the names of its blobs.
+    async fn add_file_of(&self, size: usize) -> Vec<String> {
+        let source = temp_dir();
+        let source_path = source.path().join("data.bin");
+        tokio::fs::write(&source_path, vec![7; size]).await.unwrap();
+        let node_id = Uuid::new_v4();
+        upload_file(
+            &source_path,
+            node_id,
+            None,
+            &format!("{node_id}.bin"),
+            1_700_000_000,
+            1_700_000_000,
+            &self.store,
+            &self.key_encryption_key,
+            &self.staging.path().join("pending"),
+            None,
+        )
+        .await
+        .unwrap();
+        let chunks = self.store.get_chunks(node_id).await.unwrap();
+        chunks.into_iter().map(|chunk| chunk.blob_name).collect()
+    }
+
+    async fn push(&self) -> Result<(), SyncError> {
+        push_vault(
+            &self.vault.vault_db_path,
+            &self.sqlcipher_key,
+            &self.manifest_key,
+            &self.store,
+            &self.primary,
+            &self.vault.header,
+            self.staging.path(),
+            &SyncConfig::default(),
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn back_up(&self) -> BackupCounts {
+        let blobs = self.store.list_sync_chunks().await.unwrap();
+        let all_blob_names: HashSet<String> =
+            blobs.into_iter().map(|blob| blob.blob_name).collect();
+        let downloads = temp_dir();
+        sync_to_destination(
+            BACKUP_ID,
+            &all_blob_names,
+            &self.backup,
+            &self.primary,
+            &self.store,
+            &self.vault.vault_db_path,
+            &self.sqlcipher_key,
+            &self.manifest_key,
+            &self.vault.vault_id,
+            &self.vault.header,
+            self.staging.path(),
+            downloads.path(),
+            true,
+            &|_, _, _| {},
+        )
+        .await
+        .expect("the backup must run")
+    }
+
+    async fn queued(&self) -> Vec<String> {
+        self.store.list_pending_backups(BACKUP_ID).await.unwrap()
+    }
+
+    async fn failures(&self) -> u32 {
+        let counts = self.store.get_backup_failure_counts().await.unwrap();
+        counts.iter().map(|(_, count)| count).sum()
+    }
+
+    async fn blobs_in_backup(&self) -> Vec<String> {
+        self.backup.list_blobs("vault/").await.unwrap()
+    }
+}
+
+/// Sorted paths of these blobs in a cloud folder.
+fn paths_of(blob_names: &[&String]) -> Vec<String> {
+    let mut paths: Vec<String> = blob_names
+        .iter()
+        .map(|name| blob_remote_path(name))
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// The files that got through before the connection dropped are no longer waiting on the
+/// computer, so they must be in the queue for the backup before the upload starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_push_interrupted_halfway_still_queues_every_file_for_the_backup() {
+    let _lock = ceremony_lock().await;
+    let vault = VaultWithBackup::create().await;
+    let (first, second) = (
+        vault.add_file().await.remove(0),
+        vault.add_file().await.remove(0),
+    );
+    vault
+        .primary
+        .inject_failure(
+            &blob_remote_path(&second),
+            CloudTransportErrorKind::Other("connection dropped".to_owned()),
+        )
+        .await;
+
+    vault.push().await.expect_err("the first sync must fail");
+    vault.push().await.expect("the next sync must work");
+
+    let mut expected = vec![first.clone(), second.clone()];
+    expected.sort();
+    assert_eq!(vault.queued().await, expected);
+    assert_eq!(vault.back_up().await.uploaded, 2);
+    assert_eq!(vault.blobs_in_backup().await, paths_of(&[&first, &second]));
+    assert!(vault.queued().await.is_empty());
+}
+
+/// A new backup gets every file in its queue, also those that wait for the first sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backup_copies_a_file_that_is_only_on_this_computer() {
+    let _lock = ceremony_lock().await;
+    let vault = VaultWithBackup::create().await;
+    let blob_name = vault.add_file().await.remove(0);
+    vault
+        .store
+        .bulk_insert_pending_backup(std::slice::from_ref(&blob_name), BACKUP_ID)
+        .await
+        .unwrap();
+
+    let counts = vault.back_up().await;
+
+    assert_eq!((counts.uploaded, counts.failed), (1, 0));
+    assert_eq!(vault.blobs_in_backup().await, paths_of(&[&blob_name]));
+    vault
+        .push()
+        .await
+        .expect("the file must still reach the primary storage");
+    assert_eq!(
+        vault.primary.list_blobs("vault/").await.unwrap(),
+        paths_of(&[&blob_name])
+    );
+}
+
+/// Backups that lost files to an interrupted sync have nothing in the queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backup_that_misses_a_file_is_repaired() {
+    let _lock = ceremony_lock().await;
+    let vault = VaultWithBackup::create().await;
+    let (first, second) = (
+        vault.add_file().await.remove(0),
+        vault.add_file().await.remove(0),
+    );
+    vault.push().await.unwrap();
+    vault.back_up().await;
+
+    for lost in [vec![&first], vec![&first, &second]] {
+        for blob_name in &lost {
+            vault
+                .backup
+                .delete_blob(&blob_remote_path(blob_name))
+                .await
+                .unwrap();
+        }
+        assert!(vault.queued().await.is_empty());
+
+        assert_eq!(vault.back_up().await.uploaded, lost.len() as u32);
+        assert_eq!(vault.blobs_in_backup().await, paths_of(&[&first, &second]));
+    }
+}
+
+/// Without anything in it, a backup looks like a drive that isn't connected: rclone finds
+/// neither the header nor the blobs. Only the folder that takes files gets the whole vault.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backup_that_was_emptied_is_filled_but_a_missing_drive_is_not() {
+    let _lock = ceremony_lock().await;
+    let vault = VaultWithBackup::create().await;
+    let blob_name = vault.add_file().await.remove(0);
+    vault.push().await.unwrap();
+    vault.back_up().await;
+    for path in vault.backup.list_blobs("").await.unwrap() {
+        vault.backup.delete_blob(&path).await.unwrap();
+    }
+    let not_found = CloudTransportErrorKind::NotFound;
+
+    // Both the check of the folder and the upload of the header fail.
+    vault
+        .backup
+        .inject_failures(VAULT_HEADER_BLOB_NAME, not_found.clone(), 2)
+        .await;
+    vault
+        .backup
+        .inject_failure("vault/", not_found.clone())
+        .await;
+    let counts = vault.back_up().await;
+    assert_eq!((counts.uploaded, counts.failed), (0, 1));
+    assert!(vault.queued().await.is_empty());
+
+    vault.backup.inject_failure("vault/", not_found).await;
+    let counts = vault.back_up().await;
+    assert_eq!((counts.uploaded, counts.failed), (1, 0));
+    assert_eq!(vault.blobs_in_backup().await, paths_of(&[&blob_name]));
+}
+
+/// The queue is part of the vault in the cloud, so another device gets it too. That device
+/// must not download and upload everything again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backup_skips_queued_files_that_are_already_there() {
+    let _lock = ceremony_lock().await;
+    let vault = VaultWithBackup::create().await;
+    let blob_name = vault.add_file().await.remove(0);
+    vault.push().await.unwrap();
+    vault.back_up().await;
+    vault
+        .store
+        .bulk_insert_pending_backup(std::slice::from_ref(&blob_name), BACKUP_ID)
+        .await
+        .unwrap();
+
+    let counts = vault.back_up().await;
+
+    assert_eq!((counts.uploaded, counts.failed), (0, 0));
+    assert!(vault.queued().await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// UC5: a backup that isn't complete says so
+// ---------------------------------------------------------------------------
+
+/// Without the manifest and the header, the files in the backup can't be recovered.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backup_without_manifest_or_folder_check_counts_as_failed_until_it_works() {
+    let _lock = ceremony_lock().await;
+    let vault = VaultWithBackup::create().await;
+    vault.add_file().await;
+    vault.push().await.unwrap();
+
+    // The header is read first, to check whose folder it is, so that is what fails for it.
+    for path in [MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME, "vault/"] {
+        // Listing the backup is tried three times.
+        let times = if path == "vault/" { 3 } else { 1 };
+        vault
+            .backup
+            .inject_failures(path, CloudTransportErrorKind::AuthenticationFailed, times)
+            .await;
+
+        assert_eq!(vault.back_up().await.failed, 1, "{path} failed");
+        assert_eq!(vault.failures().await, 1, "{path} must show as a failure");
+
+        assert_eq!(vault.back_up().await.failed, 0, "{path} works again");
+        assert_eq!(vault.failures().await, 0, "{path} must not show any more");
+    }
+}
+
+/// The backup can't be completed when the primary storage doesn't give the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backup_of_a_file_the_primary_does_not_give_counts_as_failed_and_is_retried() {
+    let _lock = ceremony_lock().await;
+    for error in [
+        CloudTransportErrorKind::NotFound,
+        CloudTransportErrorKind::AuthenticationFailed,
+    ] {
+        let vault = VaultWithBackup::create().await;
+        let blob_name = vault.add_file().await.remove(0);
+        vault.push().await.unwrap();
+        vault
+            .primary
+            .inject_failure(&blob_remote_path(&blob_name), error.clone())
+            .await;
+
+        let counts = vault.back_up().await;
+        assert_eq!((counts.uploaded, counts.failed), (0, 1), "{error:?}");
+        assert_eq!(vault.failures().await, 1, "{error:?}");
+        assert_eq!(vault.queued().await, [blob_name], "{error:?}");
+
+        let counts = vault.back_up().await;
+        assert_eq!((counts.uploaded, counts.failed), (1, 0), "{error:?}");
+        assert_eq!(vault.failures().await, 0, "{error:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UC5: making a backup the primary storage
+// ---------------------------------------------------------------------------
+
+/// The user is warned about files that only the old primary storage has. Files that still wait
+/// on the computer are uploaded to the new one, so they don't count.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_files_missing_from_backup_are_counted_once_and_without_waiting_files() {
+    let _lock = ceremony_lock().await;
+    let vault = VaultWithBackup::create().await;
+    let missing = async || {
+        let blob_names = list_blobs_only_in_cloud(&vault.store, vault.staging.path())
+            .await
+            .unwrap();
+        let missing = find_blobs_missing_from_backup(blob_names, &vault.backup).await?;
+        Ok::<_, CloudTransportError>(vault.store.count_files_with_blobs(missing).await.unwrap())
+    };
+
+    let small = vault.add_file().await;
+    let large = vault.add_file_of(5 * 1024 * 1024).await;
+    assert_eq!(large.len(), 2, "the large file must have two blobs");
+    assert_eq!(missing().await.unwrap(), 0, "both files still wait here");
+
+    vault.push().await.unwrap();
+    assert_eq!(missing().await.unwrap(), 2, "the backup is empty");
+
+    vault.back_up().await;
+    vault.add_file().await;
+    assert_eq!(missing().await.unwrap(), 0, "the backup has what it needs");
+
+    for blob_name in &large {
+        vault
+            .backup
+            .delete_blob(&blob_remote_path(blob_name))
+            .await
+            .unwrap();
+        assert_eq!(missing().await.unwrap(), 1, "one file isn't complete");
+    }
+    vault
+        .backup
+        .delete_blob(&blob_remote_path(&small[0]))
+        .await
+        .unwrap();
+    assert_eq!(missing().await.unwrap(), 2);
+
+    vault
+        .backup
+        .inject_failure("vault/", CloudTransportErrorKind::Timeout)
+        .await;
+    assert!(
+        matches!(missing().await, Err(CloudTransportError::Timeout)),
+        "a backup that can't be checked must not count as complete"
     );
 }

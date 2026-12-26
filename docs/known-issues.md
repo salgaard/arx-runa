@@ -24,7 +24,6 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 53 | Files from an interrupted sync never reach the backups | Tested | Small |
 | 2 | A device with the old password overwrites the vault in the cloud | Tested | Medium |
 | 48 | A password change during a sync can leave the wrong files in the cloud | Read | Small |
 | 49 | Backup copies keep the old password until the next sync | Read | Medium |
@@ -32,7 +31,6 @@ The most important issues are first, both the groups and the issues in each grou
 | 4 | Shared files stop working after a new password, new key file or recovery | Tested | Medium |
 | 54 | A file added during "Pull & Sync" can disappear | Read | Medium |
 | 51 | Fetching a vault from the cloud can delete files that haven't been synced | Read | Small |
-| 42 | A backup can fail partly without telling you | Read | Small |
 | 11 | Two devices that sync at the same moment can overwrite each other | Read | Large |
 
 ### Doesn't work as it should
@@ -147,6 +145,7 @@ People who already have a share package from you aren't affected.
 - New contacts, received shares, empty folders and backup destinations.
 - New shares. The other person can still download the file, but the share is gone from your list, so you can't revoke it in the app.
 - Deleted files come back, and revoked shares show as active again.
+- Files that an interrupted sync had already uploaded. They no longer wait on the computer, so they aren't kept, and the cloud's list doesn't have them yet. This happens if another device syncs before you try again. (Read.)
 - With small-file packing turned on (it is off by default), small files that are waiting are lost if you use the "Pull latest" banner. The normal sync saves them first.
 
 **Why:** `pull_and_reconcile` (`src-tauri/src/ui/sync_commands.rs:733`) swaps the database, and `collect_pending_local_state` (`:242`) only picks files with blobs in `pending/`.
@@ -233,7 +232,6 @@ None of these change how the app works.
 - `src/storage/cloud/manifest_backup.rs:44` says "SQLCipher plaintext export failed", but the export is encrypted.
 - `src/sharing/cloud.rs:1-7` says files are copied and never decrypted, but they are encrypted again with a new key.
 - `src/storage/cloud/rclone.rs:248`: `cleanup_session_artifacts` promises to clean up and does nothing. The real clean-up is in `destination_session.rs`.
-- `src/ui/sync_commands.rs:1186`: the "Phase 6.5 note" says missing blobs aren't fetched, but they are fetched from the primary destination.
 - `src/ui/sync_commands.rs:728`: the comment on `pull_and_reconcile` says that it fetches missing blobs, but it only fetches the manifest.
 - `src/ui/video_stream.rs:6` says only one chunk is in memory at a time.
 - `benches/crypto_benchmarks.rs:5` says "Bilag C" and means D. Lines 71-93 also copy the data inside the timed part, so the results are slightly too slow.
@@ -250,7 +248,7 @@ None of these change how the app works.
 
 - The numbers of commands in the comments in `src/lib.rs` and `src/ui/mod.rs` are wrong.
 
-**Leftover code:** 30 `allow(dead_code)`, unused parameters in `pull_vault`, the command `recover_from_cloud`, which the window never calls, and `VaultHeaderTrustPolicy::ExistingDevice` and `AuthUserStore`, which only the tests use.
+**Leftover code:** 30 `allow(dead_code)`, unused parameters in `pull_vault`, the commands `recover_from_cloud` and `migrate_vault`, which the window never calls (`migrate_vault` also looks for waiting files in the wrong folder, so it fails while files wait for a sync), and `VaultHeaderTrustPolicy::ExistingDevice` and `AuthUserStore`, which only the tests use.
 
 ### 39. A vault can be created without choosing a folder
 
@@ -273,14 +271,6 @@ The field itself says "leave blank for app default" (`src/components/destination
 **Suggested fix:** let a second start show the window that is already open, for example with Tauri's single-instance plugin.
 
 **How to test:** start the app twice with a cloud vault open in the first, and sync.
-
-### 42. A backup can fail partly without telling you
-
-**What happens:** if the manifest or the vault header can't be uploaded to a backup, or the backup folder can't be checked, the backup still counts as successful. The files are there, but a recovery from that backup gives an older version of the vault, or none if it was the first backup.
-
-**Why:** `sync_to_destination` (`src-tauri/src/ui/sync_commands.rs`) only writes these errors to the log. Only blobs that fail during the upload to the backup are counted. A blob that can't be fetched from the primary storage first isn't. If it is missing there, it is also removed from the queue, so the backup never gets it and nobody is told that the primary storage has lost a file.
-
-**Suggested fix:** count all of them as a failed backup, so they show up like failed blobs do. **How to test:** let the upload of the manifest fail in the mock cloud, and check the result.
 
 ### 44. OneDrive still depends on rclone's shared login
 
@@ -366,22 +356,6 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 
 **How to test:** fetch a vault from a backup destination while the primary one is unreachable. Files must open, and the next sync must go to the storage that was chosen.
 
-### 53. Files from an interrupted sync never reach the backups
-
-**What happens:** a sync stops halfway, for example because the connection drops. The files that were already uploaded are in the primary storage, but they are never copied to the backup destinations, also not by later syncs. The backup shows no failures and nothing waiting. If you recover from that backup, the files are in the list but can't be opened.
-
-It is worst when you change provider as `docs/use-cases/use-case-5-multi-destination-backup.md` describes: add the new one as a backup, sync, make it the primary and delete the old one. The missing files are lost if the old storage is emptied.
-
-**Why:** `push_active_vault` (`src-tauri/src/ui/sync_commands.rs:58`) adds the uploaded files to the backup queue after `push_vault` has succeeded. If `push_vault` fails, it returns before that. The files are no longer waiting in `pending/`, so the next sync doesn't upload them again and doesn't add them either. `sync_to_destination` lists what is in a mirror, but only to delete from it. `set_primary_destination` doesn't check that the new primary has all files.
-
-**Tested:** two files and one backup, where the upload of one file failed once. After the next sync both files were in the primary storage, but only one was in the queue. Making a backup the primary was only read.
-
-**Until it's fixed:** after a sync that failed, remove the backup destination and add it again. That puts all files in the queue. Do it before you make a backup the primary.
-
-**Suggested fix:** add the waiting files to the queue before the upload starts. Also compare the list of files in the backup with the vault and add what is missing, so backups that already have the problem are repaired. Don't let a destination become the primary while files are waiting for it.
-
-**How to test:** let one of two uploads fail in the mock cloud, and sync again. Both files must be in the queue for the backup.
-
 ### 54. A file added during "Pull & Sync" can disappear
 
 **What happens:** you add a file while "Pull & Sync" or "Pull latest" is running. The upload says it worked, but the file isn't in the vault afterwards. The encrypted copy on the computer is deleted the next time the vault is opened. New folders and other changes made in the same seconds are lost too.
@@ -429,7 +403,7 @@ It is worst when you change provider as `docs/use-cases/use-case-5-multi-destina
 
 ### 58. The automatic lock stops a long sync
 
-**What happens:** the vault locks after 15 minutes without a click, also while it is syncing. The rest of the upload fails, because the cloud login is deleted. A first sync of many files easily takes longer than that. The files aren't lost, and the next sync continues where it stopped, but see issue 53. A video that plays for more than 15 minutes is stopped in the same way.
+**What happens:** the vault locks after 15 minutes without a click, also while it is syncing. The rest of the upload fails, because the cloud login is deleted. A first sync of many files easily takes longer than that. The files aren't lost, and the next sync continues where it stopped. A video that plays for more than 15 minutes is stopped in the same way.
 
 **Why:** `SessionManager::begin_operation` exists to hold the lock back, and `.claude/rules/auth.md` says that long operations must use it. Only the password, key file and recovery phrase changes do. Sync, backup, upload and download only restart the 15 minutes when they begin, and `video_stream.rs` never does.
 
@@ -437,7 +411,6 @@ It is worst when you change provider as `docs/use-cases/use-case-5-multi-destina
 
 - Call `begin_operation` in all long commands, so the automatic lock waits for them. Restart the 15 minutes when they end, and when a video asks for more data.
 - The lock button must still work within seconds. With `begin_operation` alone, it would wait for the whole sync. So let `lock` send a stop signal: key changes are finished first, but sync, backup, upload and download stop between two blobs. A running rclone must be stopped too. Today `run_rclone` only does that when its time is up.
-- Fix issue 53 first, because locking during a sync is the same as an interrupted sync.
 
 **How to test:** use a session with a short time limit and a slow simulated cloud. The sync must finish, and the vault must lock afterwards. Then lock during a sync: the vault must lock within a few seconds, and the next sync must upload the rest.
 

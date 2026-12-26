@@ -509,19 +509,18 @@ mod sync_to_destination_tests {
     use crate::auth::ceremonies::test_support::*;
     use crate::crypto::{ManifestKey, SqlcipherKey};
     use crate::storage::SqlCipherMetadataStore;
+    use crate::storage::cloud::backup::sync_to_destination;
     use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport};
     use crate::storage::cloud::{
         CloudTransport, CloudTransportError, VAULT_HEADER_BLOB_NAME, read_cloud_vault_id,
         upload_vault_header,
     };
-    use crate::ui::sync_commands::{copy_vault_to_new_primary, sync_to_destination};
-    use crate::ui::types::SyncProgressUpdate;
+    use crate::storage::staging::ensure_staging_directory;
+    use crate::ui::sync_commands::copy_vault_to_new_primary;
 
     const DEST_ID: &str = "test-backup-dest";
 
-    fn noop_progress() -> Channel<SyncProgressUpdate> {
-        Channel::new(|_| Ok(()))
-    }
+    fn no_progress(_done: u32, _total: u32, _label: Option<&str>) {}
 
     struct Ctx {
         vault: TierOneVault,
@@ -540,12 +539,14 @@ mod sync_to_destination_tests {
         let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
             .await
             .expect("store must open");
+        let staging = temp_dir();
+        ensure_staging_directory(staging.path()).await.unwrap();
         Ctx {
             vault,
             store,
             sqlcipher_key,
             manifest_key,
-            staging: temp_dir(),
+            staging,
             mirror_tmp: temp_dir(),
         }
     }
@@ -559,7 +560,10 @@ mod sync_to_destination_tests {
 
         let blob_name = Uuid::new_v4().to_string();
         tokio::fs::write(
-            ctx.staging.path().join(format!("{blob_name}.blob")),
+            ctx.staging
+                .path()
+                .join("pending")
+                .join(format!("{blob_name}.blob")),
             b"encrypted blob payload",
         )
         .await
@@ -577,7 +581,6 @@ mod sync_to_destination_tests {
 
         let counts = sync_to_destination(
             DEST_ID,
-            std::slice::from_ref(&blob_name),
             &all_blobs,
             &dest,
             &primary,
@@ -590,7 +593,7 @@ mod sync_to_destination_tests {
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
             false,
-            &noop_progress(),
+            &no_progress,
         )
         .await
         .expect("sync_to_destination must succeed");
@@ -635,7 +638,6 @@ mod sync_to_destination_tests {
 
         let result = sync_to_destination(
             DEST_ID,
-            &[],
             &HashSet::new(),
             &dest,
             &MockCloudTransport::new(),
@@ -648,7 +650,7 @@ mod sync_to_destination_tests {
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
             true,
-            &noop_progress(),
+            &no_progress,
         )
         .await;
 
@@ -752,7 +754,6 @@ mod sync_to_destination_tests {
 
         sync_to_destination(
             DEST_ID,
-            &[],
             &HashSet::new(),
             &dest,
             &MockCloudTransport::new(),
@@ -765,7 +766,7 @@ mod sync_to_destination_tests {
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
             true,
-            &noop_progress(),
+            &no_progress,
         )
         .await
         .expect("the next backup tries again, so this is no error");
@@ -791,7 +792,6 @@ mod sync_to_destination_tests {
 
         let counts = sync_to_destination(
             DEST_ID,
-            std::slice::from_ref(&orphan),
             &HashSet::new(),
             &dest,
             &primary,
@@ -804,7 +804,7 @@ mod sync_to_destination_tests {
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
             false,
-            &noop_progress(),
+            &no_progress,
         )
         .await
         .expect("sync_to_destination must succeed");
@@ -831,61 +831,6 @@ mod sync_to_destination_tests {
         );
     }
 
-    /// Blob in all_blob_names and pending queue but absent from both staging dir and primary
-    /// cloud → records cleared (blob is considered resolved), no failure increment.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_sync_to_destination_blob_absent_from_primary_records_cleared_no_failure() {
-        let _lock = ceremony_lock().await;
-        let ctx = setup().await;
-
-        let blob_name = Uuid::new_v4().to_string();
-        let mut all_blobs = HashSet::new();
-        all_blobs.insert(blob_name.clone());
-        ctx.store
-            .bulk_insert_pending_backup(std::slice::from_ref(&blob_name), DEST_ID)
-            .await
-            .unwrap();
-
-        // primary has no blobs — download returns NotFound
-        let dest = MockCloudTransport::new();
-        let primary = MockCloudTransport::new();
-
-        let counts = sync_to_destination(
-            DEST_ID,
-            std::slice::from_ref(&blob_name),
-            &all_blobs,
-            &dest,
-            &primary,
-            &ctx.store,
-            &ctx.vault.vault_db_path,
-            &ctx.sqlcipher_key,
-            &ctx.manifest_key,
-            &ctx.vault.vault_id,
-            &ctx.vault.header,
-            ctx.staging.path(),
-            ctx.mirror_tmp.path(),
-            false,
-            &noop_progress(),
-        )
-        .await
-        .expect("sync_to_destination must succeed");
-
-        assert_eq!(counts.uploaded, 0);
-        assert_eq!(
-            counts.failed, 0,
-            "absent-from-primary blob must not increment failures"
-        );
-
-        assert!(
-            ctx.store
-                .list_pending_backups(DEST_ID)
-                .await
-                .unwrap()
-                .is_empty(),
-            "pending record must be cleared when blob is absent from primary"
-        );
-    }
-
     /// Upload to dest transport fails → record_backup_failure called, counts.failed = 1,
     /// pending record NOT cleared.
     #[tokio::test(flavor = "multi_thread")]
@@ -895,7 +840,10 @@ mod sync_to_destination_tests {
 
         let blob_name = Uuid::new_v4().to_string();
         tokio::fs::write(
-            ctx.staging.path().join(format!("{blob_name}.blob")),
+            ctx.staging
+                .path()
+                .join("pending")
+                .join(format!("{blob_name}.blob")),
             b"encrypted blob payload",
         )
         .await
@@ -918,7 +866,6 @@ mod sync_to_destination_tests {
 
         let counts = sync_to_destination(
             DEST_ID,
-            std::slice::from_ref(&blob_name),
             &all_blobs,
             &dest,
             &primary,
@@ -931,7 +878,7 @@ mod sync_to_destination_tests {
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
             false,
-            &noop_progress(),
+            &no_progress,
         )
         .await
         .expect("sync_to_destination must succeed despite upload failure");
@@ -985,7 +932,6 @@ mod sync_to_destination_tests {
 
         let counts = sync_to_destination(
             DEST_ID,
-            &[],
             &all_blobs,
             &dest,
             &primary,
@@ -998,7 +944,7 @@ mod sync_to_destination_tests {
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
             true,
-            &noop_progress(),
+            &no_progress,
         )
         .await
         .expect("sync_to_destination in mirror mode must succeed");
@@ -1038,7 +984,6 @@ mod sync_to_destination_tests {
 
         let counts = sync_to_destination(
             DEST_ID,
-            &[],
             &HashSet::new(),
             &dest,
             &primary,
@@ -1051,7 +996,7 @@ mod sync_to_destination_tests {
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
             false,
-            &noop_progress(),
+            &no_progress,
         )
         .await
         .expect("sync_to_destination with empty pending must succeed");

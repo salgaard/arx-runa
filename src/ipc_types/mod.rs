@@ -14,6 +14,7 @@ mod received_share_entry;
 mod reconcile_result;
 mod requests;
 mod session_status;
+mod set_primary_result;
 mod share_entry;
 mod share_response;
 mod sync_conflict;
@@ -53,6 +54,7 @@ pub use requests::{
     ShareFileRequest, StatLocalPathRequest, UploadFileRequest,
 };
 pub use session_status::SessionStatus;
+pub use set_primary_result::SetPrimaryResult;
 pub use share_entry::ShareEntry;
 pub use share_response::ShareResponse;
 pub use sync_conflict::SyncConflict;
