@@ -16,4 +16,4 @@ pub use epoch_flush::flush_epoch_buffer;
 pub use prepare_vault_storage::prepare_vault_storage;
 
 pub use routing::{RouteDecision, decide};
-pub use upload_file::upload_file;
+pub use upload_file::{UploadedFile, upload_file};

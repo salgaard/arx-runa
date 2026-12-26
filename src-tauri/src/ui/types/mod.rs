@@ -25,6 +25,7 @@ mod sync_conflict;
 mod sync_progress_update;
 mod sync_result;
 mod sync_status;
+mod upload_file_response;
 mod vault_summary;
 
 pub use auth_response::AuthResponse;
@@ -50,4 +51,5 @@ pub use sync_conflict::SyncConflict;
 pub use sync_progress_update::SyncProgressUpdate;
 pub use sync_result::SyncResult;
 pub use sync_status::SyncStatus;
+pub use upload_file_response::UploadFileResponse;
 pub use vault_summary::VaultSummary;

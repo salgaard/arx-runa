@@ -44,7 +44,8 @@ async fn stage_one_file(
         None,
     )
     .await
-    .expect("upload_file must succeed");
+    .expect("upload_file must succeed")
+    .node;
     (node_id, node)
 }
 

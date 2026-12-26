@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 68.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 72.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -24,7 +24,6 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 3 | Some JPEG files are destroyed on upload | Tested | Small |
 | 53 | Files from an interrupted sync never reach the backups | Tested | Small |
 | 2 | A device with the old password overwrites the vault in the cloud | Tested | Medium |
 | 48 | A password change during a sync can leave the wrong files in the cloud | Read | Small |
@@ -44,9 +43,10 @@ The most important issues are first, both the groups and the issues in each grou
 | 58 | The automatic lock stops a long sync | Read | Medium |
 | 56 | A vault can't be fetched from a folder or drive with the password | Partly tested | Small |
 | 57 | The OneDrive login stops working after about 90 days | Read | Medium |
+| 70 | Dropped files can end up in another vault | Read | Small |
 | 52 | A fetched vault doesn't use the storage you chose | Read | Medium |
 | 39 | A vault can be created without choosing a folder | Tested | Small |
-| 7 | Photos lose their rotation and colour profile | Tested | Small |
+| 68 | The upload window can stay open after an upload | Read | Small |
 | 41 | Starting the app twice removes the first one's cloud login | Read | Small |
 | 44 | OneDrive still depends on rclone's shared login | Read | Medium |
 | 63 | The "click here to authorize" link does nothing | Partly tested | Small |
@@ -70,6 +70,8 @@ The most important issues are first, both the groups and the issues in each grou
 | 65 | You can't see who a shared file is from | Read | Medium |
 | 19 | Contact fingerprints are short and can't be marked as verified | Read | Medium |
 | 24 | Videos, HEIC and TIFF files keep their metadata | Read | Medium |
+| 69 | Data after the picture in a photo is kept | Read | Small |
+| 71 | File names can show on the lock screen after "Pull & Sync" | Read | Small |
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
 | 18 | `rclone.conf` is on disk while the vault is open | Read | Large |
 | 22 | The cloud can see the tier and the recovery method | Read | Medium |
@@ -111,23 +113,6 @@ A new key file or a recovery should give the same result, because they also chan
 - Otherwise compare the salt in the cloud's header with the local one. If they differ, stop and say "The password was changed on another device", and let the user enter the new one and fetch the vault.
 
 **How to test:** two devices with one shared test cloud, for all three ways of changing the keys. B must be stopped, and the cloud must be unchanged. The test `test_push_vault_treats_stale_manifest_from_rekey_as_first_push_and_succeeds` expects today's behaviour and has to change.
-
-### 3. Some JPEG files are destroyed on upload
-
-**What happens:** some JPEG files are saved as 2 bytes. The upload says it worked, and the loss is only seen when the file is opened or downloaded. If the original has been deleted by then, the photo is gone.
-
-**Why:** the app removes metadata such as location from photos before they are encrypted. `strip_jpeg_metadata` (`src-tauri/src/storage/pipeline/exif.rs:38`) stops and drops the rest of the file in two cases:
-
-- **Fill bytes:** the JPEG format allows extra `FF` bytes before a marker. The code reads them as a block with a length, usually far too long. These files are completely valid.
-- **A block that is longer than the file:** this is a damaged file, but the user should still get back what they uploaded.
-
-`strip_png_metadata` in the same file has the second problem too: it drops the end of a PNG that is cut short.
-
-**Tested:** a valid file with a fill byte went from 5,035 bytes to 2, and one with a block that is too long from 5,006 bytes to 2. A normal JPEG worked.
-
-**Suggested fix:** skip fill bytes. If anything else looks wrong, keep the original bytes. Never return a JPEG without picture data. When metadata couldn't be removed, tell the user.
-
-**How to test:** upload and download files with fill bytes, a block that is too long, and a missing end. Compare them with the originals. A fuzz target for `strip_exif` would find more cases like this.
 
 ### 4. Shared files stop working after a new password, new key file or recovery
 
@@ -188,18 +173,6 @@ Three smaller problems in the same place:
 
 **How to test:** open the app with a key file vault, unlock and check Settings. A unit test can check that the vault type is set after an unlock.
 
-### 7. Photos lose their rotation and colour profile
-
-**What happens:** photos from a phone can show sideways after upload, and photos with a wide colour profile can get wrong colours. The app doesn't say at upload that the file is changed.
-
-**Why:** removing location and camera data is intended. But `strip_jpeg_metadata` (`src-tauri/src/storage/pipeline/exif.rs:91`) removes the whole EXIF block, which also holds the rotation, and all `APP2` blocks, which hold the colour profile.
-
-**Tested:** both were gone from the downloaded photo.
-
-**Suggested fix:** write a new, small EXIF block with only the rotation, and keep `APP2` blocks that start with `ICC_PROFILE`. PNG files have the same rotation problem with `eXIf`. Say in the upload window that metadata is removed.
-
-**How to test:** upload a rotated photo with location data and a colour profile. The rotation and profile must survive, and the location must be gone.
-
 ### 8. Key files aren't detected on macOS
 
 **What happens:** on a Mac, the app doesn't notice when a USB drive is plugged in or removed. The key file has to be picked by hand.
@@ -212,11 +185,11 @@ Three smaller problems in the same place:
 
 ### 9. Large photos are read into memory all at once
 
-**What happens:** other files are read in small pieces, but a photo is read whole, and then copied once more without metadata. A very large image can use a lot of memory. Any file that starts with the bytes `FF D8` is treated as a JPEG.
+**What happens:** other files are read in small pieces, but a photo is read whole, and then copied once more without metadata. A very large image can use a lot of memory.
 
 **Where:** `strip_exif_if_image` (`src-tauri/src/storage/vault_ops/upload_file.rs:21-44`) and `src-tauri/src/storage/pipeline/encrypt_file.rs:33-37`.
 
-**Suggested fix:** set a limit, and remove metadata in small pieces above it. Check three bytes (`FF D8 FF`) instead of two.
+**Suggested fix:** set a limit, and remove metadata in small pieces above it.
 
 **How to test:** upload an image above the limit and check that it comes back intact and without location data.
 
@@ -581,6 +554,22 @@ If the drive is full or is removed while a new key file is written, the unfinish
 
 **Why:** `write_owner_only_new` (`src-tauri/src/auth/staging.rs`) creates the file before it writes to it, and doesn't remove it when the writing fails. **Fix:** remove the file if it was created here. **Test:** needs a write that fails after the file is created, so the writing must be split from the creating first.
 
+### 68. The upload window can stay open after an upload
+
+**What happens:** the window that says "Uploading file" stays open with "Preparing…" until you close it yourself. This happens with the "Upload File" button when the upload fails, when the file is empty, and when small-file packing is on (it is off by default) and the file is small. Files that are dropped on the window don't have the problem.
+
+**Why:** `ProgressModal` (`src/transfer.rs`) closes when the progress reaches 100%, but in these cases no progress is sent. `UploadButton` (`src/vault.rs`) doesn't close it afterwards, as `DropZone` does.
+
+**Suggested fix:** close it in `UploadButton` when the upload is done, also after an error. **How to test:** upload an empty file with the button in an e2e test.
+
+### 70. Dropped files can end up in another vault
+
+**What happens:** you drop several files on the window, and the vault is locked while they are being uploaded. If you then open another vault, the files that are left are saved there instead. It only happens to files that go to the top level.
+
+**Why:** `upload_dropped_paths` (`src/vault.rs`) uploads one file at a time and doesn't check that the same vault is still open. The `upload_file` command saves to the vault that is open at that moment.
+
+**Suggested fix:** send the vault's ID with each upload, and let the backend refuse it if another vault is open. **How to test:** start an upload with the ID of one vault while another is open. It must be refused, and nothing may be saved.
+
 ## Security and privacy improvements
 
 None of these is known to have exposed anyone's files. Some are limits of the design that can be made smaller.
@@ -652,6 +641,18 @@ On a new device, the Argon2id settings come from `vault-header.json` in the clou
 **Fix:** tell the user before they type the password. **Test:** a header with weaker settings gives the warning, and one with the defaults doesn't.
 
 ---
+
+### 69. Data after the picture in a photo is kept
+
+Some phones and cameras store more after the picture in a JPEG, for example a second, smaller picture with its own location data. Some programs also leave the old picture after the end of a cropped PNG. `strip_exif` (`src-tauri/src/storage/pipeline/exif.rs`) copies everything after the first picture unchanged, so it stays in the file, and the app doesn't say so. The files are encrypted, so the cloud can't see it, but the people you share with can.
+
+**Fix:** remove metadata from the pictures that follow too, and decide what to do with data that isn't a picture: removing it without a word would lose something the user uploaded. **Test:** upload a photo with a second picture that has location data, and check that it is gone.
+
+### 71. File names can show on the lock screen after "Pull & Sync"
+
+If the vault is locked while "Pull & Sync" is running and some files got a new name because of a conflict, a message with their names is shown for four seconds, also when the vault is locked.
+
+**Why:** `pull_and_reconcile_then_sync` (`src/state/sync_context.rs`) doesn't check that the vault is still open. **Fix:** leave out the names if it isn't, as `warn_about_kept_metadata` (`src/vault.rs`) does. **Test:** lock the vault before the answer arrives, and check the message.
 
 ## Ideas for later
 

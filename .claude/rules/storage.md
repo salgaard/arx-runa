@@ -33,7 +33,10 @@ paths:
 - `RcloneTransport`: bundled sidecar via `tokio::process::Command`; remote paths pass `^[a-zA-Z0-9._/-]+$` (reject `..` and leading `/`); stderr strips lines matching `token|key|secret|password|credential|auth`
 
 ## EXIF stripping
-- Optional pre-encrypt; enabled by default for `image/jpeg`, `image/png` (magic bytes, not extension); strips EXIF/XMP/IPTC in RAM — disk file never modified; MP4/QuickTime and TIFF excluded; unsupported containers pass through
+- Always done before encryption for `image/jpeg`, `image/png` (magic bytes, not extension); strips metadata in RAM — disk file never modified; MP4/QuickTime and TIFF excluded; unsupported containers pass through
+- JPEG: drops comments and every APP block except JFIF, ICC profile and Adobe. PNG: drops `eXIf`, text, `tIME` and `caBX`; unknown chunks stay, because programs save their own work in them
+- Keeps the rotation, as a new EXIF block with nothing else
+- Never loses the picture: if a photo can't be read up to its picture data, `strip_exif` returns the original bytes with `metadata_kept`, and the window names the photo (only while that vault is open)
 
 ## Deletion & Staging
 - Transaction order: read blob names → enqueue `pending_deletions` → delete node (CASCADE removes chunks) → commit → delete local staging blobs

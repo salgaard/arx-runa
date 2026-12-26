@@ -9,7 +9,10 @@ use uuid::Uuid;
 
 use crate::auth::ceremonies::test_support::*;
 use crate::crypto::{FileId, KeyEncryptionKey, WrappedFileKey, unwrap_file_key};
-use crate::storage::pipeline::exif::strip_exif;
+use crate::storage::pipeline::test_images::{
+    camera_exif, jfif_segment, jpeg_segment, jpeg_with_segments, png_chunk, png_with_chunks,
+    rotation_only_exif,
+};
 use crate::storage::{
     MetadataStore, SqlCipherMetadataStore, decrypt_file, download_file_to_memory, upload_file,
 };
@@ -132,7 +135,8 @@ async fn test_backup_encrypt_decrypt_round_trip_bytes_identical() {
         None,
     )
     .await
-    .expect("upload_file must succeed");
+    .expect("upload_file must succeed")
+    .node;
 
     let wrapped_bytes = node
         .file_key_wrapped
@@ -270,7 +274,8 @@ async fn test_atomic_temp_file_not_left_on_decrypt_error() {
         None,
     )
     .await
-    .expect("upload_file must succeed");
+    .expect("upload_file must succeed")
+    .node;
 
     // Tamper with the first blob to force a checksum mismatch.
     let wrapped_bytes = node.file_key_wrapped.expect("node must carry wrapped key");
@@ -373,27 +378,122 @@ async fn test_download_to_memory_leaves_no_os_temp_files() {
 // UC1: EXIF stripping before staging
 // ---------------------------------------------------------------------------
 
-/// JPEG with an APP1 segment has that segment stripped by strip_exif before any chunk leaves
-/// the client.
-#[test]
-fn test_exif_stripped_from_jpeg_before_staging() {
-    // Minimal JPEG: SOI + APP1 (marker FF E1, length 14, "Exif\0\0" + 6 bytes) + EOI.
-    // The length field (0x000E = 14) includes its own 2 bytes + 12 bytes of payload.
-    let jpeg_with_exif: Vec<u8> = vec![
-        0xFF, 0xD8, // SOI
-        0xFF, 0xE1, // APP1 marker
-        0x00, 0x0E, // length = 14
-        0x45, 0x78, 0x69, 0x66, 0x00, 0x00, // "Exif\0\0"
-        0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, // fake EXIF payload
-        0xFF, 0xD9, // EOI
-    ];
+/// Uploads a photo to a new vault and returns what a download gives back.
+async fn upload_and_download_photo(name: &str, photo: &[u8]) -> Vec<u8> {
+    let _lock = ceremony_lock().await;
+    let vault = create_tier_one_vault().await;
+    let derived = derive_vault_keys_tier_one(&vault);
+    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
+        .await
+        .expect("store must open");
+    let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
+    let staging_dir = temp_dir();
+    let source_temp = temp_dir();
+    let source_path = source_temp.path().join(name);
+    tokio::fs::write(&source_path, photo)
+        .await
+        .expect("source must be writable");
 
-    let stripped = strip_exif(jpeg_with_exif);
+    let node_id = Uuid::new_v4();
+    upload_file(
+        &source_path,
+        node_id,
+        None,
+        name,
+        1_700_000_000,
+        1_700_000_000,
+        &store,
+        &kek,
+        staging_dir.path(),
+        None,
+    )
+    .await
+    .expect("upload must succeed");
 
-    assert!(
-        !stripped.windows(2).any(|w| w == [0xFF, 0xE1]),
-        "APP1 marker must not appear in stripped output"
-    );
+    download_file_to_memory(node_id, &store, &kek, staging_dir.path(), None)
+        .await
+        .expect("download must succeed")
+        .to_vec()
+}
+
+/// A location block is gone after the round trip, and everything else is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_photo_upload_removes_location_block() {
+    let location = jpeg_segment(0xE1, b"Exif\0\0location");
+    let photo = jpeg_with_segments(&[jfif_segment(), location]);
+
+    let downloaded = upload_and_download_photo("photo.jpg", &photo).await;
+
+    assert_eq!(downloaded, jpeg_with_segments(&[jfif_segment()]));
+}
+
+/// A photo keeps its rotation and its colour profile, but not where it was taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_photo_upload_keeps_rotation_and_colour_profile_without_location() {
+    let jpeg_exif = |exif: Vec<u8>| jpeg_segment(0xE1, &[b"Exif\0\0".to_vec(), exif].concat());
+    let jpeg_profile = jpeg_segment(0xE2, b"ICC_PROFILE\0\x01\x01profile");
+    let png_profile = png_chunk(b"iCCP", b"profile");
+
+    for (name, photo, expected) in [
+        (
+            "photo.jpg",
+            jpeg_with_segments(&[jpeg_exif(camera_exif(6, true)), jpeg_profile.clone()]),
+            jpeg_with_segments(&[jpeg_exif(rotation_only_exif(6)), jpeg_profile]),
+        ),
+        (
+            "photo.png",
+            png_with_chunks(&[
+                png_profile.clone(),
+                png_chunk(b"eXIf", &camera_exif(6, true)),
+            ]),
+            png_with_chunks(&[png_profile, png_chunk(b"eXIf", &rotation_only_exif(6))]),
+        ),
+    ] {
+        let downloaded = upload_and_download_photo(name, &photo).await;
+
+        assert_eq!(downloaded, expected, "{name}");
+    }
+}
+
+/// The JPEG format allows extra `FF` bytes before a marker. They must not cost the picture.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_photo_upload_with_fill_bytes_keeps_picture() {
+    let location = jpeg_segment(0xE1, b"Exif\0\0location");
+    let photo = jpeg_with_segments(&[
+        vec![0xFF],
+        jfif_segment(),
+        vec![0xFF, 0xFF, 0xFF],
+        location,
+        vec![0xFF],
+    ]);
+
+    let downloaded = upload_and_download_photo("photo.jpg", &photo).await;
+
+    assert_eq!(downloaded, jpeg_with_segments(&[jfif_segment()]));
+}
+
+/// Damaged photos come back exactly as they were uploaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_photo_upload_of_damaged_file_returns_original_bytes() {
+    let mut block_too_long = jpeg_with_segments(&[jfif_segment(), vec![0xFF, 0xE1, 0xFF, 0xFF]]);
+    block_too_long.extend_from_slice(&[0x55; 5000]);
+    let cut_short_jpeg = jpeg_with_segments(&[jfif_segment(), jpeg_segment(0xE1, &[0x55; 5000])]);
+    let cut_short_png = png_with_chunks(&[png_chunk(b"tIME", &[0x55; 5000])]);
+
+    for (name, photo) in [
+        ("block-too-long.jpg", &block_too_long[..]),
+        ("cut-short.jpg", &cut_short_jpeg[..3000]),
+        ("cut-short.png", &cut_short_png[..3000]),
+    ] {
+        let downloaded = upload_and_download_photo(name, photo).await;
+
+        assert!(
+            downloaded == photo,
+            "{name}: uploaded {} bytes and got {} other bytes back",
+            photo.len(),
+            downloaded.len()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

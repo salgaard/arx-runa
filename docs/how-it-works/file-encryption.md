@@ -4,7 +4,9 @@ When you add a file to Arx Runa, it never reaches the cloud in recognisable form
 
 ## Stripping hidden metadata
 
-Before encryption begins, Arx Runa strips [EXIF](../guides/glossary.md#exif), XMP, and IPTC metadata from media files. A photo from your phone carries GPS coordinates, camera model, lens settings, and timestamps alongside the image itself — information you may not intend to archive. Arx Runa removes all of it in memory before any further processing. Your original file on disk is never modified; the stripped copy is what enters the encryption pipeline. When you later export a file, the exported copy will also be free of that embedded metadata.
+Before encryption begins, Arx Runa strips [EXIF](../guides/glossary.md#exif), XMP, IPTC and similar metadata, such as comments, from JPEG and PNG photos. A photo from your phone carries GPS coordinates, camera model, lens settings, and timestamps alongside the image itself — information you may not intend to archive. Arx Runa removes it in memory before any further processing, and keeps only the rotation and the colour profile, because the photo would look wrong without them. Your original file on disk is never modified; the stripped copy is what enters the encryption pipeline. When you later export a file, the exported copy will also be free of that embedded metadata.
+
+If a photo is damaged so that Arx Runa can't read it, it is stored exactly as it is, with its metadata, and a message tells you which photo it was. If the vault has been locked since, the message no longer names it. Other formats, such as HEIC and videos, are always stored unchanged.
 
 ## Splitting into chunks
 

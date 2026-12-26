@@ -64,6 +64,7 @@ rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl"]
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 hex = "0.4"
+crc32fast = "1"
 
 # --- Auth / Phase 2.1 ---
 tokio-stream = "0.1"

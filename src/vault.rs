@@ -7,7 +7,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::components::{Button, Modal, Spinner};
+use crate::components::{Button, Modal, Spinner, use_toast};
 use crate::dialog::{open_file_dialog, open_save_dialog};
 use crate::drag_drop::on_file_drop;
 use crate::invoke::{invoke_command, invoke_command_with_channel};
@@ -17,10 +17,10 @@ use crate::ipc_types::{
     DeleteFileRequest, DestinationEntry, DownloadFileRequest, FileContentResponse, FileEntry,
     GetFileContentRequest, ListLocalDirectoryRequest, LocalEntry, PrefetchVideoRequest,
     ProgressUpdate, RevealInExplorerRequest, ShareResponse, StatLocalPathRequest,
-    UploadFileRequest,
+    UploadFileRequest, UploadFileResponse,
 };
 use crate::shares::ShareModal;
-use crate::state::{use_vault, use_vault_actions};
+use crate::state::{SessionState, use_session, use_vault, use_vault_actions};
 use crate::transfer::ProgressModal;
 
 // ─── Preview type detection ──────────────────────────────────────────────────
@@ -840,29 +840,86 @@ pub fn FileList(
 
 // ─── DropZone ────────────────────────────────────────────────────────────────
 
+/// Returns the last part of a local path, which can use either kind of slash.
+fn local_file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The message for photos that were saved with their location and camera data.
+fn metadata_kept_message(photo_names: &[String]) -> String {
+    match photo_names {
+        [name] => format!(
+            "Location and camera data couldn't be removed from {name}. The file was saved unchanged."
+        ),
+        names => format!(
+            "Location and camera data couldn't be removed from {} photos. They were saved unchanged: {}",
+            names.len(),
+            names.join(", ")
+        ),
+    }
+}
+
+/// The same message for when the vault is locked, so it only says how many photos there are.
+fn metadata_kept_message_without_names(photo_count: usize) -> String {
+    match photo_count {
+        1 => "Location and camera data couldn't be removed from a photo you uploaded. It was saved unchanged.".to_owned(),
+        _ => format!(
+            "Location and camera data couldn't be removed from {photo_count} photos you uploaded. They were saved unchanged."
+        ),
+    }
+}
+
+/// Tells the user about photos that still have their location and camera data.
+///
+/// `vault_id` is the vault they were uploaded to. The photos are only named while it is open.
+fn warn_about_kept_metadata(
+    session: ReadSignal<SessionState>,
+    vault_id: Option<String>,
+    photo_names: &[String],
+) {
+    if photo_names.is_empty() {
+        return;
+    }
+    let message_without_names = metadata_kept_message_without_names(photo_names.len());
+    let is_vault_open =
+        session.with_untracked(|session| session.is_unlocked && session.vault_id == vault_id);
+    // Not warning toasts, because those disappear after a few seconds.
+    if is_vault_open {
+        use_toast().error_naming_files(metadata_kept_message(photo_names), message_without_names);
+    } else {
+        use_toast().error(message_without_names);
+    }
+}
+
 /// Uploads a single file to the vault and streams progress via `set_upload_channel`.
 ///
+/// Adds the file's name to `photos_with_metadata` if its metadata couldn't be removed.
 /// Returns `Ok(())` on success or the error message on failure.
 async fn upload_one_file(
     source_path: String,
     vault_path: String,
     set_upload_channel: WriteSignal<Option<IpcChannel<ProgressUpdate>>>,
+    photos_with_metadata: &mut Vec<String>,
 ) -> Result<(), String> {
+    let file_name = local_file_name(&source_path).to_owned();
     let req = UploadFileRequest {
         source_path,
         vault_path,
     };
     let channel = IpcChannel::<ProgressUpdate>::new();
     set_upload_channel.set(Some(channel.clone()));
-    invoke_command_with_channel::<UploadFileRequest, FileEntry>(
+    let response = invoke_command_with_channel::<UploadFileRequest, UploadFileResponse>(
         "upload_file",
         &req,
         "progress",
         channel.inner(),
     )
     .await
-    .map(|_| ())
-    .map_err(|e| e.message)
+    .map_err(|e| e.message)?;
+    if response.metadata_kept {
+        photos_with_metadata.push(file_name);
+    }
+    Ok(())
 }
 
 /// Recursively uploads a local directory into the vault under `vault_parent_path`.
@@ -875,6 +932,7 @@ async fn upload_directory(
     dir_name: String,
     vault_parent_path: String,
     set_upload_channel: WriteSignal<Option<IpcChannel<ProgressUpdate>>>,
+    photos_with_metadata: &mut Vec<String>,
 ) -> Result<(), String> {
     // Build the vault path for the new directory node.
     let vault_dir_path = if vault_parent_path.is_empty() {
@@ -915,11 +973,61 @@ async fn upload_directory(
                 child.name,
                 child_parent.clone(),
                 set_upload_channel,
+                photos_with_metadata,
             ))
             .await?;
         } else {
             let file_vault_path = format!("{}/{}", child_parent.trim_end_matches('/'), child.name);
-            upload_one_file(child.path, file_vault_path, set_upload_channel).await?;
+            upload_one_file(
+                child.path,
+                file_vault_path,
+                set_upload_channel,
+                photos_with_metadata,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Uploads dropped files and folders one at a time, so they don't race on `set_upload_channel`.
+///
+/// Returns the first error encountered, if any.
+async fn upload_dropped_paths(
+    paths: Vec<String>,
+    current_path: &str,
+    set_upload_channel: WriteSignal<Option<IpcChannel<ProgressUpdate>>>,
+    photos_with_metadata: &mut Vec<String>,
+) -> Result<(), String> {
+    for source_path in paths {
+        let stat_req = StatLocalPathRequest {
+            path: source_path.clone(),
+        };
+        let is_dir = invoke_command::<StatLocalPathRequest, bool>("stat_local_path", &stat_req)
+            .await
+            .map_err(|e| e.message)?;
+
+        if is_dir {
+            let dir_name = local_file_name(&source_path).to_owned();
+            upload_directory(
+                source_path,
+                dir_name,
+                current_path.to_owned(),
+                set_upload_channel,
+                photos_with_metadata,
+            )
+            .await?;
+        } else {
+            let vault_path = join_vault_path(current_path, local_file_name(&source_path))
+                .trim_start_matches('/')
+                .to_owned();
+            upload_one_file(
+                source_path,
+                vault_path,
+                set_upload_channel,
+                photos_with_metadata,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -935,6 +1043,7 @@ async fn upload_directory(
 /// Shows a progress modal for the most-recently-started upload.
 #[component]
 pub fn DropZone(children: Children) -> impl IntoView {
+    let session = use_session();
     let vault = use_vault();
     let vault_actions = use_vault_actions();
     let (upload_channel, set_upload_channel) = signal::<Option<IpcChannel<ProgressUpdate>>>(None);
@@ -960,63 +1069,22 @@ pub fn DropZone(children: Children) -> impl IntoView {
         };
         let current_path = vault_state.current_path;
         let va = vault_actions;
-        // Process dropped paths sequentially in a single task so uploads do not
-        // race on upload_channel and navigation fires exactly once at the end.
         leptos::task::spawn_local(async move {
-            for source_path in paths {
-                // Determine whether the dropped path is a directory or a file.
-                let stat_req = StatLocalPathRequest {
-                    path: source_path.clone(),
-                };
-                let is_dir = match invoke_command::<StatLocalPathRequest, bool>(
-                    "stat_local_path",
-                    &stat_req,
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(err) => {
-                        set_upload_channel.set(None);
-                        va.set_error(err.message);
-                        return;
-                    }
-                };
-
-                if is_dir {
-                    // Extract directory name for the vault node.
-                    let dir_name = source_path
-                        .split(['/', '\\'])
-                        .next_back()
-                        .unwrap_or("folder")
-                        .to_owned();
-                    if let Err(msg) = upload_directory(
-                        source_path.clone(),
-                        dir_name,
-                        current_path.clone(),
-                        set_upload_channel,
-                    )
-                    .await
-                    {
-                        set_upload_channel.set(None);
-                        va.set_error(msg);
-                        return;
-                    }
-                } else {
-                    let file_name = source_path.split(['/', '\\']).next_back().unwrap_or("file");
-                    let vault_path = join_vault_path(&current_path, file_name)
-                        .trim_start_matches('/')
-                        .to_owned();
-                    if let Err(msg) =
-                        upload_one_file(source_path.clone(), vault_path, set_upload_channel).await
-                    {
-                        set_upload_channel.set(None);
-                        va.set_error(msg);
-                        return;
-                    }
-                }
-            }
+            let vault_id = session.with_untracked(|session| session.vault_id.clone());
+            let mut photos_with_metadata = Vec::new();
+            let result = upload_dropped_paths(
+                paths,
+                &current_path,
+                set_upload_channel,
+                &mut photos_with_metadata,
+            )
+            .await;
             set_upload_channel.set(None);
-            va.navigate(current_path);
+            warn_about_kept_metadata(session, vault_id, &photos_with_metadata);
+            match result {
+                Ok(()) => va.navigate(current_path),
+                Err(message) => va.set_error(message),
+            }
         });
     });
     on_cleanup(unsub);
@@ -1050,6 +1118,7 @@ pub fn DropZone(children: Children) -> impl IntoView {
 /// Shows a progress modal while the upload is in flight.
 #[component]
 pub fn UploadButton() -> impl IntoView {
+    let session = use_session();
     let vault = use_vault();
     let vault_actions = use_vault_actions();
     let (loading, set_loading) = signal(false);
@@ -1063,28 +1132,24 @@ pub fn UploadButton() -> impl IntoView {
                 return;
             };
             let current_path = vault.get_untracked().current_path;
-            let file_name = source_path.split(['/', '\\']).next_back().unwrap_or("file");
-            let vault_path = join_vault_path(&current_path, file_name)
+            let vault_path = join_vault_path(&current_path, local_file_name(&source_path))
                 .trim_start_matches('/')
                 .to_owned();
             set_loading.set(true);
-            let channel = IpcChannel::<ProgressUpdate>::new();
-            set_upload_channel.set(Some(channel.clone()));
-            let req = UploadFileRequest {
+            let vault_id = session.with_untracked(|session| session.vault_id.clone());
+            let mut photos_with_metadata = Vec::new();
+            match upload_one_file(
                 source_path,
                 vault_path,
-            };
-            match invoke_command_with_channel::<UploadFileRequest, FileEntry>(
-                "upload_file",
-                &req,
-                "progress",
-                channel.inner(),
+                set_upload_channel,
+                &mut photos_with_metadata,
             )
             .await
             {
-                Ok(_) => vault_actions.navigate(current_path),
-                Err(err) => vault_actions.set_error(err.message),
+                Ok(()) => vault_actions.navigate(current_path),
+                Err(message) => vault_actions.set_error(message),
             }
+            warn_about_kept_metadata(session, vault_id, &photos_with_metadata);
             set_loading.set(false);
         });
     };
@@ -1151,7 +1216,12 @@ pub fn VaultBrowser() -> impl IntoView {
         <div class="flex flex-col gap-4 h-full">
             <div class="flex items-center justify-between">
                 <Breadcrumbs path=current_path />
-                <UploadButton />
+                <div class="flex items-center gap-4">
+                    <p class="text-text-secondary text-xs" data-testid="photo-metadata-note">
+                        "Location and camera data is removed from JPEG and PNG photos."
+                    </p>
+                    <UploadButton />
+                </div>
             </div>
 
             {move || vault.read().error.clone().map(|e| view! {
@@ -1182,6 +1252,31 @@ pub fn VaultBrowser() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_metadata_kept_message_names_the_photos() {
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            metadata_kept_message(&names(&["a.jpg"])),
+            "Location and camera data couldn't be removed from a.jpg. The file was saved unchanged."
+        );
+        assert_eq!(
+            metadata_kept_message(&names(&["a.jpg", "b.png"])),
+            "Location and camera data couldn't be removed from 2 photos. They were saved unchanged: a.jpg, b.png"
+        );
+    }
+
+    #[test]
+    fn test_local_file_name_handles_both_kinds_of_slash() {
+        assert_eq!(local_file_name("C:\\photos\\a.jpg"), "a.jpg");
+        assert_eq!(local_file_name("/home/user/a.jpg"), "a.jpg");
+        assert_eq!(local_file_name("a.jpg"), "a.jpg");
+    }
 
     #[test]
     fn test_join_vault_path_root_prepends_slash() {

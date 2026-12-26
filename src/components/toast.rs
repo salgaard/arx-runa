@@ -13,6 +13,8 @@
 //! toast.error("Something went wrong");
 //! ```
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -99,6 +101,25 @@ pub(crate) struct ToastItem {
     pub id: u64,
     pub message: String,
     pub toast_type: ToastType,
+    /// Replaces `message` when the vault is locked, if that one names files.
+    pub message_without_names: Option<String>,
+}
+
+/// Returns a number that no other toast has had: a timer can still run for one that is gone.
+fn next_toast_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Takes the file names out of the toasts that have them, and leaves the others alone.
+fn remove_file_names(toasts: &mut [ToastItem]) {
+    for toast in toasts {
+        if let Some(message) = toast.message_without_names.take() {
+            toast.message = message;
+            // The list only draws a toast again when its number is new.
+            toast.id = next_toast_id();
+        }
+    }
 }
 
 /// Single toast notification card.
@@ -204,7 +225,8 @@ pub(crate) fn ToastContainer(
 /// Store these as boxed functions to allow closures with captures.
 #[derive(Clone)]
 pub struct ToastActions {
-    pub(crate) add: std::sync::Arc<dyn Fn(String, ToastType) + Send + Sync>,
+    pub(crate) add: std::sync::Arc<dyn Fn(String, ToastType, Option<String>) + Send + Sync>,
+    pub(crate) hide_file_names: std::sync::Arc<dyn Fn() + Send + Sync>,
     pub(crate) dismiss: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
     #[allow(dead_code)]
     pub(crate) clear_all: std::sync::Arc<dyn Fn() + Send + Sync>,
@@ -213,22 +235,33 @@ pub struct ToastActions {
 impl ToastActions {
     /// Show a success toast.
     pub fn success(&self, message: impl Into<String>) {
-        (self.add)(message.into(), ToastType::Success);
+        (self.add)(message.into(), ToastType::Success, None);
     }
 
     /// Show an error toast (persistent).
     pub fn error(&self, message: impl Into<String>) {
-        (self.add)(message.into(), ToastType::Error);
+        (self.add)(message.into(), ToastType::Error, None);
+    }
+
+    /// Show an error toast (persistent) that names files. When the vault is locked, the second
+    /// message replaces the first.
+    pub fn error_naming_files(&self, message: String, message_without_names: String) {
+        (self.add)(message, ToastType::Error, Some(message_without_names));
+    }
+
+    /// Takes file names out of all toasts (Zero-Trace: called on vault lock).
+    pub fn hide_file_names(&self) {
+        (self.hide_file_names)();
     }
 
     /// Show an info toast.
     pub fn info(&self, message: impl Into<String>) {
-        (self.add)(message.into(), ToastType::Info);
+        (self.add)(message.into(), ToastType::Info, None);
     }
 
     /// Show a warning toast.
     pub fn warning(&self, message: impl Into<String>) {
-        (self.add)(message.into(), ToastType::Warning);
+        (self.add)(message.into(), ToastType::Warning, None);
     }
 }
 
@@ -272,18 +305,22 @@ pub fn ToastProvider(children: Children) -> impl IntoView {
     let (toasts, set_toasts) = signal(Vec::<ToastItem>::new());
 
     let add_toast = {
-        std::sync::Arc::new(move |message: String, toast_type: ToastType| {
-            set_toasts.update(|t| {
-                let id = t.len() as u64;
-                let item = ToastItem {
-                    id,
-                    message,
-                    toast_type,
-                };
-                t.push(item);
-            });
-        })
+        std::sync::Arc::new(
+            move |message: String, toast_type: ToastType, message_without_names: Option<String>| {
+                set_toasts.update(|t| {
+                    t.push(ToastItem {
+                        id: next_toast_id(),
+                        message,
+                        toast_type,
+                        message_without_names,
+                    });
+                });
+            },
+        )
     };
+
+    let hide_file_names =
+        { std::sync::Arc::new(move || set_toasts.update(|t| remove_file_names(t))) };
 
     let dismiss_toast = {
         std::sync::Arc::new(move |id: u64| {
@@ -299,6 +336,7 @@ pub fn ToastProvider(children: Children) -> impl IntoView {
 
     let actions = ToastActions {
         add: add_toast,
+        hide_file_names,
         dismiss: dismiss_toast,
         clear_all: clear_all_toasts,
     };
@@ -320,7 +358,29 @@ pub fn inject_toast_styles() {}
 
 #[cfg(test)]
 mod tests {
-    use super::split_at_link;
+    use super::{ToastItem, ToastType, next_toast_id, remove_file_names, split_at_link};
+
+    #[test]
+    fn test_remove_file_names_keeps_every_message() {
+        let toast = |message: &str, message_without_names: Option<&str>| ToastItem {
+            id: next_toast_id(),
+            message: message.to_owned(),
+            toast_type: ToastType::Error,
+            message_without_names: message_without_names.map(str::to_owned),
+        };
+        let mut toasts = vec![
+            toast("Sync failed", None),
+            toast("Problem with a.jpg", Some("Problem with 1 photo")),
+        ];
+        let ids = [toasts[0].id, toasts[1].id];
+
+        remove_file_names(&mut toasts);
+
+        assert_eq!(toasts[0].message, "Sync failed");
+        assert_eq!(toasts[0].id, ids[0]);
+        assert_eq!(toasts[1].message, "Problem with 1 photo");
+        assert_ne!(toasts[1].id, ids[1]);
+    }
 
     #[test]
     fn test_only_google_console_addresses_become_links() {
