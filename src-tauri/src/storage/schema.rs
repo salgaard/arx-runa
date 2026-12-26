@@ -812,6 +812,21 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Verifies the database itself refuses a second identity key.
+    #[test]
+    fn test_vault_identity_second_row_is_rejected() {
+        let conn = Connection::open_in_memory().expect("in-memory connection should open");
+        apply_canonical_schema(&conn).expect("schema should apply");
+        let insert = "INSERT INTO vault_identity (id, public_key, wrapped_private_key) \
+                      VALUES (?1, ?2, ?3)";
+        conn.execute(insert, params![1, vec![1u8; 32], vec![2u8; 72]])
+            .expect("first identity should be accepted");
+
+        let result = conn.execute(insert, params![2, vec![3u8; 32], vec![4u8; 72]]);
+
+        assert!(result.is_err());
+    }
+
     /// Verifies low-level schema checks pass for a valid schema.
     #[test]
     fn test_validate_schema_integrity_accepts_valid_schema() {

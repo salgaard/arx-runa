@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use secrecy::SecretBox;
 use tauri::State;
 use tauri::ipc::Channel;
+use zeroize::Zeroizing;
 
 use crate::auth::local_header::read_current_header;
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
@@ -661,7 +662,7 @@ pub async fn recover_from_cloud(
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let manifest_key = extract_manifest_key(&state.session_manager).await?;
 
-    let manifest_key_bytes: [u8; 32] = manifest_key.with_exposed(|bytes| *bytes);
+    let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
     let crypto_vault_id = uuid::Uuid::parse_str(&vault_id)
         .map_err(|_| IpcError::InternalError("An error occurred".into()))
         .map(VaultId::from_uuid)?;
@@ -680,7 +681,7 @@ pub async fn recover_from_cloud(
         IpcError::CloudError("Failed to restore vault from cloud".into())
     })?;
 
-    let key_bytes = sqlcipher_key.with_exposed(|bytes| *bytes);
+    let key_bytes = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
     let new_store = SqlCipherMetadataStore::open(&db_path, &key_bytes)
         .await
         .map_err(IpcError::from)?;
@@ -765,15 +766,8 @@ pub async fn pull_and_reconcile(
 
     let cloud_transport = state.cloud_transport.read().await.clone();
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
-    let manifest_key_bytes: [u8; 32] = state
-        .session_manager
-        .with_manifest_key(|k| {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(k);
-            arr
-        })
-        .await
-        .map_err(IpcError::from)?;
+    let manifest_key = extract_manifest_key(&state.session_manager).await?;
+    let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
 
     let _ = progress.send(SyncProgressUpdate {
         percent: 0,
@@ -810,7 +804,7 @@ pub async fn pull_and_reconcile(
     // device2 adopts the authoritative cloud state (including its root node
     // UUID and complete file hierarchy) rather than attempting a partial merge
     // that fails when devices have divergent root UUIDs.
-    let sqlcipher_key_bytes = sqlcipher_key.with_exposed(|b| *b);
+    let sqlcipher_key_bytes = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
     // Drop the existing store — signals WAL checkpoint intent; outstanding Arc
     // clones release naturally as handlers complete their in-flight ops.
     state
@@ -1073,15 +1067,8 @@ pub async fn migrate_vault(
     let config_path = staging_dir.join(".rclone-migrate.conf");
 
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
-    let manifest_key_bytes: [u8; 32] = state
-        .session_manager
-        .with_manifest_key(|k| {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(k);
-            arr
-        })
-        .await
-        .map_err(IpcError::from)?;
+    let manifest_key = extract_manifest_key(&state.session_manager).await?;
+    let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
     let crypto_vault_id = uuid::Uuid::parse_str(&vault_id)
         .map_err(|_| IpcError::InternalError("An error occurred".into()))
         .map(VaultId::from_uuid)?;
@@ -1329,7 +1316,7 @@ pub(crate) async fn sync_to_destination(
     }
 
     // Upload encrypted manifest backup so the destination is independently recoverable.
-    let manifest_key_bytes = manifest_key.with_exposed(|b| *b);
+    let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
     if may_replace
         && let Err(e) = upload_manifest_backup(
             db_path,

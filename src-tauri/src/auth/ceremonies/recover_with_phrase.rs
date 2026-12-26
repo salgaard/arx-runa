@@ -244,7 +244,7 @@ pub async fn recover_with_phrase(
     // sync re-pushes manifest/header/blobs under the new key. Until then a file
     // read can surface a decryption error against the stale cloud snapshot.
     {
-        let sqlcipher_key_bytes = *new_session_keys.sqlcipher_key.expose();
+        let sqlcipher_key_bytes = Zeroizing::new(*new_session_keys.sqlcipher_key.expose());
         let flag_value = if cloud_repair_complete { "0" } else { "1" };
         match SqlCipherMetadataStore::open(&request.vault_db_path, &sqlcipher_key_bytes).await {
             Ok(flag_store) => {
