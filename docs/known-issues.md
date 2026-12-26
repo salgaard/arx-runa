@@ -62,7 +62,7 @@ The most important issues are first, both the groups and the issues in each grou
 |-----|-------|----------|------|
 | 55 | Previewing a shared file writes it unencrypted to disk | Read | Medium |
 | 64 | Revoked and expired shares can stay open | Read | Medium |
-| 15 | Three points that aren't described here | Read | Medium |
+| 15 | Some points that aren't described here | Read | Medium |
 | 59 | Removing the USB drive doesn't lock the vault | Read | Small |
 | 66 | Sleep doesn't lock the vault, and memory can end up on disk | Read | Medium |
 | 60 | Cloud logins can stay on disk after a crash | Read | Medium |
@@ -598,11 +598,9 @@ Smaller points about the structure:
 
 None of these is known to have exposed anyone's files. Some are limits of the design that can be made smaller.
 
-### 15. Three points that aren't described here
+### 15. Some points that aren't described here
 
-There are two smaller points about the app and its build. The repo is public, so they are described in the security report outside the repo (finding 6) until they are fixed.
-
-A third point is described in `.claude/reviews/`, which git ignores, so it is only on the maintainer's computer.
+The repo is public, so a few security points are only described on the maintainer's computer until they are fixed. They are in the files from December 2026 in `.claude/reviews/`, which git ignores.
 
 ### 16. Decrypted files are sent to the window as text
 

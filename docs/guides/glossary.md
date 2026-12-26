@@ -163,7 +163,7 @@ A vault-level key derived from `master_key` via HKDF, used to encrypt the local 
 
 ## mlock
 
-A POSIX system call (and its Windows equivalent `VirtualLock`) that pins memory pages to RAM and instructs the OS not to swap them to disk. Arx Runa calls `mlock` on all session key buffers (`key_encryption_key`, `sqlcipher_key`, `manifest_key`) immediately after derivation. If `mlock` fails, Arx Runa refuses to open the session rather than silently operating with keys that could be written to a swap file or hibernation image.
+A POSIX system call (and its Windows equivalent `VirtualLock`) that pins memory pages to RAM and instructs the OS not to swap them to disk. Arx Runa calls `mlock` on all session key buffers (`key_encryption_key`, `sqlcipher_key`, `manifest_key`) immediately after derivation. If `mlock` fails, Arx Runa refuses to open the session rather than silently operating with keys that could be written to a swap file. The lock doesn't cover hibernation, which saves all memory to disk, see issue 66 in [Known Issues](../known-issues.md).
 
 ---
 
