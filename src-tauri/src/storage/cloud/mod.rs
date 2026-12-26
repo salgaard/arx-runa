@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use std::path::Path;
 
+pub(crate) mod backup;
 pub(crate) mod cloud_config;
 pub(crate) mod destination_session;
 mod endpoint;

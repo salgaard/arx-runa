@@ -26,7 +26,7 @@ pub async fn rotate_key_file(
     vault_header: &mut VaultHeader,
     vault_id: &VaultId,
 ) -> Result<bool, AuthenticationError> {
-    let _operation_guard = session_manager.begin_operation();
+    let _operation_guard = session_manager.begin_operation()?;
 
     if vault_header.tier != 2 {
         return Err(AuthenticationError::VaultHeaderInvalid);

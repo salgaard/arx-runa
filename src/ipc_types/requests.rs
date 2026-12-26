@@ -150,6 +150,8 @@ pub struct DeleteDestinationRequest {
 pub struct SetPrimaryDestinationRequest {
     /// Unique identifier of the destination to promote to primary.
     pub destination_id: String,
+    /// `true` when the user goes on after the warning about missing files.
+    pub allow_missing_files: bool,
 }
 
 /// Argument payload for the `change_password` Tauri command.

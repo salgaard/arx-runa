@@ -3,13 +3,13 @@
 use leptos::prelude::*;
 use std::sync::Arc;
 
-use crate::components::{DestinationKind, DestinationSelector};
+use crate::components::{DestinationKind, DestinationSelector, Modal, use_toast};
 use crate::dialog::open_file_dialog;
 use crate::invoke::invoke_command;
 use crate::ipc_types::{
     AddDestinationRequest, DeleteDestinationRequest, DestinationEntry, DestinationHealth,
     DestinationSessionConfig, OpenUrlRequest, ReplaceGoogleDriveLoginRequest,
-    SetGdriveServiceAccountRequest, SetPrimaryDestinationRequest,
+    SetGdriveServiceAccountRequest, SetPrimaryDestinationRequest, SetPrimaryResult,
 };
 use crate::state::use_sync;
 
@@ -414,6 +414,47 @@ fn DestinationItem(
     let show_confirm = RwSignal::new(false);
     let is_deleting = RwSignal::new(false);
     let is_promoting = RwSignal::new(false);
+    let missing_files_warning = RwSignal::new(None::<String>);
+
+    let destination_id_promote = entry.destination_id.clone();
+    let on_refresh_promote = on_refresh.clone();
+    let promote = Callback::new(move |allow_missing_files: bool| {
+        missing_files_warning.set(None);
+        is_promoting.set(true);
+        let request = SetPrimaryDestinationRequest {
+            destination_id: destination_id_promote.clone(),
+            allow_missing_files,
+        };
+        let on_refresh = on_refresh_promote.clone();
+        leptos::task::spawn_local(async move {
+            let result =
+                invoke_command::<_, SetPrimaryResult>("set_primary_destination", &request).await;
+            is_promoting.set(false);
+            match result {
+                Ok(SetPrimaryResult::Changed) => {
+                    use_toast().success("Primary destination updated.".to_string());
+                    on_refresh();
+                }
+                Ok(SetPrimaryResult::FilesMissing { count }) => {
+                    missing_files_warning.set(Some(if count == 1 {
+                        "1 file is missing from this backup. Sync first, or it can be lost.".into()
+                    } else {
+                        format!(
+                            "{count} files are missing from this backup. Sync first, or they can be lost."
+                        )
+                    }));
+                }
+                Ok(SetPrimaryResult::NotChecked) => {
+                    missing_files_warning.set(Some(
+                        "This backup can't be checked right now, so files may be missing from it. \
+                         Sync first, or they can be lost."
+                            .into(),
+                    ));
+                }
+                Err(e) => use_toast().error(format!("Failed to set primary: {e}")),
+            }
+        });
+    });
 
     view! {
         <div class="p-3 border border-steel rounded bg-iron hover:bg-surface-overlay transition-colors">
@@ -491,43 +532,13 @@ fn DestinationItem(
                 </div>
 
                 {if !is_primary {
-                    let destination_id_promote = entry.destination_id.clone();
                     let destination_id_delete = entry.destination_id.clone();
-                    let on_refresh_promote = on_refresh.clone();
                     let on_refresh_delete = on_refresh.clone();
                     view! {
                         <div class="flex items-center gap-2">
                             <button
                                 class="px-3 py-1 text-sm text-bone bg-steel rounded cursor-pointer hover:bg-steel/80 transition-colors disabled:opacity-50"
-                                on:click=move |_| {
-                                    is_promoting.set(true);
-                                    let dest_id = destination_id_promote.clone();
-                                    let on_ref = on_refresh_promote.clone();
-                                    leptos::task::spawn_local(async move {
-                                        match invoke_command::<SetPrimaryDestinationRequest, ()>(
-                                            "set_primary_destination",
-                                            &SetPrimaryDestinationRequest {
-                                                destination_id: dest_id,
-                                            },
-                                        )
-                                        .await
-                                        {
-                                            Ok(()) => {
-                                                is_promoting.set(false);
-                                                crate::components::use_toast()
-                                                    .success(
-                                                        "Primary destination updated.".to_string(),
-                                                    );
-                                                on_ref();
-                                            }
-                                            Err(e) => {
-                                                is_promoting.set(false);
-                                                crate::components::use_toast()
-                                                    .error(format!("Failed to set primary: {e}"));
-                                            }
-                                        }
-                                    });
-                                }
+                                on:click=move |_| promote.run(false)
                                 disabled=move || {
                                     is_promoting.get() || is_deleting.get() || show_confirm.get()
                                 }
@@ -618,6 +629,32 @@ fn DestinationItem(
                     ().into_any()
                 }}
             </div>
+
+            <Modal
+                open=Signal::derive(move || missing_files_warning.read().is_some())
+                on_close=move || missing_files_warning.set(None)
+            >
+                <div data-testid="missing-files-warning" class="space-y-4">
+                    <h2 class="text-lg font-semibold text-bone">
+                        "Make this the primary destination?"
+                    </h2>
+                    <p class="text-sm text-text-secondary">{move || missing_files_warning.get()}</p>
+                    <div class="flex gap-3 justify-end">
+                        <button
+                            class="px-4 py-2 text-sm text-bone bg-steel rounded cursor-pointer hover:bg-steel/80 transition-colors"
+                            on:click=move |_| missing_files_warning.set(None)
+                        >
+                            "Cancel"
+                        </button>
+                        <button
+                            class="px-4 py-2 text-sm text-bone bg-rune rounded cursor-pointer hover:bg-rune/80 transition-colors"
+                            on:click=move |_| promote.run(true)
+                        >
+                            "Make primary anyway"
+                        </button>
+                    </div>
+                </div>
+            </Modal>
 
             // Sharing status row — shown only for Google Drive destinations.
             {if is_gdrive {

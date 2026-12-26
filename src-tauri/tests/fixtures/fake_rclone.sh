@@ -32,6 +32,11 @@ case "$command" in
     sleep 10
     exit 0
     ;;
+  write-later)
+    sleep 1
+    echo done >"$2"
+    exit 0
+    ;;
   *)
     echo "unknown command" 1>&2
     exit 2

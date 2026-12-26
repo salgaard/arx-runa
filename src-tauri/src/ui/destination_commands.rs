@@ -7,11 +7,12 @@ use zeroize::{Zeroize, Zeroizing};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::storage::MetadataStore;
+use crate::auth::session::VaultOperation;
+use crate::storage::cloud::backup::count_files_missing_from_backup;
 use crate::storage::cloud::destination_session::{
-    BackupSyncMode, DestinationSession, DestinationType, create_session_rclone_dir,
-    delete_destination_session, destroy_session_rclone_conf, get_primary_destination,
-    insert_destination_session, list_destination_sessions,
+    BackupSyncMode, DestinationSession, DestinationType, TemporaryRcloneConfig,
+    create_session_rclone_dir, delete_destination_session, destroy_session_rclone_conf,
+    get_primary_destination, insert_destination_session, list_destination_sessions,
     set_primary_destination as set_primary_destination_in_db, update_destination_login,
 };
 use crate::storage::cloud::stderr_sanitiser::sanitise_stderr;
@@ -21,14 +22,15 @@ use crate::storage::cloud::{
     drive_config_after_browser, read_cloud_vault_id, resume_oauth_with_selected_drive,
 };
 use crate::storage::device_id::get_or_create_device_id;
+use crate::storage::{MetadataStore, SyncError};
 
-use crate::ui::commands_common::{rclone_binary_path, require_active_session};
+use crate::ui::commands_common::{lock_out_sync, rclone_binary_path, require_active_session};
 use crate::ui::error::IpcError;
 use crate::ui::state::{AppState, OAuthSetupHandle, PendingDriveSelection};
 use crate::ui::sync_commands::build_destination_transport;
 use crate::ui::types::{
     BeginOauthSetupResponse, DestinationEntry, DestinationSessionConfig, DriveChoice,
-    OauthPollResponse,
+    OauthPollResponse, SetPrimaryResult,
 };
 use crate::ui::vault_paths::vault_staging_dir;
 
@@ -388,13 +390,17 @@ pub async fn delete_destination(
 
 /// Promote a backup destination to primary, demoting the current primary.
 ///
+/// Changes nothing and says why if files are missing from the backup, unless
+/// `allow_missing_files` is set. The user decides, because the old primary may be gone for good.
+///
 /// Also hot-swaps `AppState.cloud_transport` so subsequent syncs use the new
 /// primary's rclone config without requiring a lock/unlock cycle.
 #[tauri::command]
 pub async fn set_primary_destination(
     destination_id: String,
+    allow_missing_files: bool,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<SetPrimaryResult, IpcError> {
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
 
@@ -404,12 +410,30 @@ pub async fn set_primary_destination(
         ));
     }
 
-    let db_store = state
+    let vault_id = state
         .session_manager
-        .get_metadata_store()
+        .active_vault_id()
         .await
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
+
+    // A sync queues files for the backups as they are when it starts.
+    let _sync_guard = lock_out_sync(&state)?;
+
+    if !allow_missing_files {
+        // Can take minutes, so the lock must not wait for it.
+        let check = count_files_missing_from(&state, &vault_id, &destination_id);
+        match state.session_manager.run_until_locked(check).await?? {
+            Some(0) => {}
+            Some(count) => return Ok(SetPrimaryResult::FilesMissing { count }),
+            None => return Ok(SetPrimaryResult::NotChecked),
+        }
+    }
+
+    let operation = state
+        .session_manager
+        .begin_vault_operation(&vault_id)
+        .await?;
+    let db = operation.store();
 
     set_primary_destination_in_db(db, &destination_id)
         .await
@@ -420,12 +444,47 @@ pub async fn set_primary_destination(
         .map_err(IpcError::from)?
         .ok_or_else(|| IpcError::InternalError("Primary destination missing after swap".into()))?;
 
-    connect_primary_destination(&state, &new_primary).await
+    connect_primary_destination(&state, &operation, &new_primary).await?;
+    Ok(SetPrimaryResult::Changed)
+}
+
+/// Counts the files that would be lost if this backup became the primary storage. Returns
+/// `None` if the backup can't be checked.
+async fn count_files_missing_from(
+    state: &AppState,
+    vault_id: &str,
+    destination_id: &str,
+) -> Result<Option<u32>, IpcError> {
+    let db = state
+        .session_manager
+        .get_metadata_store()
+        .await
+        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+    let destination = list_destination_sessions(&db)
+        .await?
+        .into_iter()
+        .find(|session| session.destination_id == destination_id)
+        .ok_or_else(|| IpcError::NotFound("Destination not found".into()))?;
+
+    let config = TemporaryRcloneConfig::create().await?;
+    let binary_path = rclone_binary_path(state.app_handle.get());
+    let transport = build_destination_transport(binary_path, &config.path(), &destination).await?;
+    match count_files_missing_from_backup(&db, &vault_staging_dir(vault_id), &transport).await {
+        Ok(count) => Ok(Some(count)),
+        Err(SyncError::Transport { source }) => {
+            tracing::warn!(error = %source, "could not check the new primary destination");
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Makes `primary` the storage this session syncs with, using its saved login.
+///
+/// Needs the operation because this writes the login to disk, and only the lock removes it.
 async fn connect_primary_destination(
     state: &AppState,
+    operation: &VaultOperation,
     primary: &DestinationSession,
 ) -> Result<(), IpcError> {
     let app_handle = state
@@ -450,15 +509,13 @@ async fn connect_primary_destination(
 
     // Load the GDrive SA JSON (if configured) so share operations work immediately
     // after changing the primary destination, without requiring a vault re-lock/unlock.
-    let sa_config = if let Some(db) = state.session_manager.get_metadata_store().await {
-        db.get_gdrive_sharing_config()
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-    } else {
-        None
-    };
+    let sa_config = operation
+        .store()
+        .get_gdrive_sharing_config()
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     let transport = transport.with_sharing_config(sa_config);
 
     state.swap_cloud_transport(Arc::new(transport)).await;
@@ -530,9 +587,7 @@ pub async fn replace_google_drive_login(
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
 
-    let _sync_guard = state.sync_mutex.try_lock().map_err(|_| {
-        IpcError::InvalidInput("A sync is running. Try again when it is done.".into())
-    })?;
+    let _sync_guard = lock_out_sync(&state)?;
 
     let vault_id = state
         .session_manager
@@ -596,11 +651,16 @@ pub async fn replace_google_drive_login(
             ));
         }
 
-        update_destination_login(db, &destination)
+        // The check above can take a while, and the vault may have been locked meanwhile.
+        let operation = state
+            .session_manager
+            .begin_vault_operation(&vault_id)
+            .await?;
+        update_destination_login(operation.store(), &destination)
             .await
             .map_err(IpcError::from)?;
         if destination.is_primary {
-            connect_primary_destination(&state, &destination).await?;
+            connect_primary_destination(&state, &operation, &destination).await?;
         }
         Ok(())
     }

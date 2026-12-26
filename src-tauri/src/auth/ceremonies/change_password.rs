@@ -31,7 +31,7 @@ pub async fn change_password(
     vault_header: &mut VaultHeader,
     vault_id: &VaultId,
 ) -> Result<bool, AuthenticationError> {
-    let _operation_guard = session_manager.begin_operation();
+    let _operation_guard = session_manager.begin_operation()?;
 
     if session_manager.state().await != crate::auth::LifecycleState::Active {
         return Err(AuthenticationError::SessionNotActive);

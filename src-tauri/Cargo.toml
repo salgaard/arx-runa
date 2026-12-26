@@ -90,6 +90,8 @@ core-foundation-sys = "0.8"
 libc = "0.2"
 
 [dev-dependencies]
+# `tauri::test` gives a test the `State` that a command needs.
+tauri = { version = "2", features = ["test"] }
 proptest = "1"
 assert_matches = "1"
 anyhow = "1"

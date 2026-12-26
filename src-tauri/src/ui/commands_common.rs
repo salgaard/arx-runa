@@ -59,6 +59,15 @@ pub(crate) async fn require_active_session(state: &AppState) -> Result<(), IpcEr
     }
 }
 
+/// Keeps syncs, and everything else that needs the same files or database, from running at the
+/// same time. Fails if one of them is running.
+pub(crate) fn lock_out_sync(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, IpcError> {
+    state
+        .sync_mutex
+        .try_lock()
+        .map_err(|_| IpcError::InvalidInput("A sync is running. Try again when it is done.".into()))
+}
+
 /// Returns the path to the rclone binary.
 ///
 /// Resolution order, matching how Tauri bundles an `externalBin` sidecar:

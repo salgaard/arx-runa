@@ -194,6 +194,31 @@ async fn test_change_password_with_working_upload_reports_that_the_cloud_is_upda
     assert_eq!(cloud_needs_new_keys(&vault.session).await, Some(false));
 }
 
+/// The lock waits for work that has already started. A password change that starts after it
+/// would put its new keys into the memory of a vault that is locked by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_change_password_is_refused_once_the_vault_is_locking() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    let other_work = vault.session.begin_operation().unwrap();
+    let mut lock = std::pin::pin!(vault.session.lock());
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(100), &mut lock).await;
+    assert!(waited.is_err(), "the lock must wait for the other work");
+
+    let result = change_test_password(&vault, &vault.cloud, None).await;
+    assert!(
+        matches!(result, Err(AuthenticationError::SessionNotActive)),
+        "got: {result:?}"
+    );
+
+    drop(other_work);
+    lock.await;
+    vault
+        .unlock(TEST_PASSWORD, None)
+        .await
+        .expect("the vault must still open with the old password");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rotate_key_file_with_failed_upload_vault_opens_with_new_key_file() {
     let _lock = ceremony_lock().await;

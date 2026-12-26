@@ -13,7 +13,9 @@ paths:
 - Session: read key file once at start; hold derived keys in mlocked memory; timeout = zeroize all keys then drop; never persist to disk
 - Check session state before any session-scoped work; re-auth while `Active` returns `SessionAlreadyActive` — call `lock()` first
 - `reset_timer()` must be called by IPC dispatcher on every Tauri command invocation while session is `Active`
-- Long operations hold `let _guard = session_manager.begin_operation();`, so the automatic lock waits for them. The lock button must not wait for a whole transfer: only key changes finish first, while sync, backup, upload and download stop between two blobs. The code can't stop them yet, so don't add the guard to a transfer without that: see issue 58 in `docs/known-issues.md`
+- Long operations hold `let _guard = session_manager.begin_operation()?;`, so the automatic lock waits for them. It fails once a lock has begun. The lock button must not wait for a whole transfer: only key changes finish first, while sync, backup, upload and download stop between two blobs. The code can't stop them yet, so don't add the guard to a transfer without that: see issue 58 in `docs/known-issues.md`
+- Work that writes a login to disk or changes the vault after something slow holds `begin_vault_operation(vault_id)`: it fails if the vault was locked meanwhile, and the lock waits for it. Slow work that can be dropped halfway, such as checking a backup, runs in `run_until_locked`, and the lock is only done when that work has been dropped
+- A lock that has begun always finishes. Activity only takes back a timeout that still waits for an operation
 - `SessionEvent` must never contain secret material
 - Auth backoff: delay = min(30s, 2^(attempts-1) s) before returning `InvalidCredentials`; counts consecutive failures after KDF derivation; resets on successful session installation
 - Key accessor methods invoke closures under session read lock — no key buffer may escape the closure

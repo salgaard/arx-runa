@@ -8,4 +8,5 @@ mod keys;
 mod manager;
 
 pub(crate) use keys::SessionKeys;
+pub(crate) use manager::VaultOperation;
 pub use manager::{LifecycleState, OperationGuard, SessionEvent, SessionManager};

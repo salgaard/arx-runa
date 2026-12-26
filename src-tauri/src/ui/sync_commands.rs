@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use secrecy::SecretBox;
 use tauri::State;
@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::auth::local_header::read_current_header;
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::SqlCipherMetadataStore;
+use crate::storage::cloud::backup::{blob_remote_path, sync_to_destination};
 use crate::storage::cloud::destination_session::{
     BackupSyncMode, DestinationSession, DestinationType, build_session_rclone_conf,
     destroy_session_rclone_conf, get_primary_destination, list_destination_sessions,
@@ -21,21 +22,17 @@ use crate::storage::cloud::manifest_backup::{download_manifest_backup, upload_ma
 use crate::storage::cloud::remote_path::validate_remote_name;
 use crate::storage::cloud::sync::{drain_pending_deletions, refuse_another_vaults_folder};
 use crate::storage::cloud::vault_header::VaultHeader;
-use crate::storage::cloud::vault_header_io::{
-    VaultHeaderSyncError, read_cloud_vault_id, upload_vault_header,
-};
+use crate::storage::cloud::vault_header_io::upload_vault_header;
 use crate::storage::cloud::{
-    CloudEndpoint, CloudTransport, CloudTransportError, DestinationSessionPublic,
-    PENDING_POST_RECOVERY_PUSH_META_KEY, PushReport, RcloneTransport, SyncConfig, pull_vault,
-    push_vault,
+    CloudEndpoint, CloudTransport, DestinationSessionPublic, PENDING_POST_RECOVERY_PUSH_META_KEY,
+    PushReport, RcloneTransport, SyncConfig, pull_vault, push_vault,
 };
 use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::metadata_store::MetadataStore;
 use crate::storage::staging::write_owner_only;
 use crate::storage::types::{ChunkRecord, EpochBlobRecord, Node, NodeId, NodeType};
-use crate::storage::validation::validate_blob_name_uuid_v4;
 use crate::ui::commands_common::{
-    ProgressChannel, extract_kek, rclone_binary_path, require_active_session,
+    ProgressChannel, extract_kek, lock_out_sync, rclone_binary_path, require_active_session,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
@@ -50,8 +47,8 @@ use crate::ui::vault_paths::{resolve_vault_by_id, vault_db_path, vault_staging_d
 // ---------------------------------------------------------------------------
 
 /// Pushes the active vault to the primary cloud destination: flush the epoch
-/// buffer, push staged blobs + manifest backup + header, enqueue mirror backups,
-/// and clear the post-recovery repair flag on success.
+/// buffer, push staged blobs + manifest backup + header, and clear the
+/// post-recovery repair flag on success.
 ///
 /// Shared by [`sync_to_cloud`] and the post-phrase-recovery auto-repair so both
 /// reconcile a stale cloud snapshot identically. The caller is responsible for
@@ -107,19 +104,6 @@ pub(crate) async fn push_active_vault(
     )
     .await
     .map_err(IpcError::from)?;
-
-    // Enqueue successfully-uploaded blobs for any active mirror destinations so
-    // sync_backup knows exactly what still needs to reach each mirror.
-    if !push_report.uploaded_blob_names.is_empty() {
-        let mirror_dests = list_destination_sessions(db)
-            .await
-            .map_err(IpcError::from)?;
-        for dest in mirror_dests.into_iter().filter(|d| !d.is_primary) {
-            let _ = db
-                .bulk_insert_pending_backup(&push_report.uploaded_blob_names, &dest.destination_id)
-                .await;
-        }
-    }
 
     // This push reconciled the cloud snapshot under the current key, so any
     // pending post-recovery repair is now satisfied.
@@ -550,13 +534,6 @@ pub(crate) async fn build_destination_transport(
     .map_err(|e| IpcError::CloudError(e.to_string()))
 }
 
-/// Remote path for a blob: `"vault/{blob_name}.blob"`.
-///
-/// Mirrors the private `build_blob_remote_path` in `storage::cloud::sync`.
-fn blob_remote_path(blob_name: &str) -> String {
-    format!("vault/{blob_name}.blob")
-}
-
 // ---------------------------------------------------------------------------
 // Tauri IPC commands
 // ---------------------------------------------------------------------------
@@ -737,6 +714,9 @@ pub async fn pull_and_reconcile(
 ) -> Result<ReconcileResult, IpcError> {
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
+
+    // This replaces the database, so what others write to it meanwhile would be lost.
+    let _sync_guard = lock_out_sync(&state)?;
 
     let vault_id = state
         .session_manager
@@ -1168,267 +1148,8 @@ pub async fn migrate_vault(
     Ok(())
 }
 
-/// Push locally-staged vault blobs to one or all backup destinations.
+/// Copies the vault to one or all backup destinations.
 ///
-/// **Phase 6.5 note**: only blobs currently present in local staging are
-/// pushed.  Each backup destination receives the same set of staged blobs
-/// without re-encryption.  Blobs are *not* removed from staging after upload
-/// so that all backup destinations receive every blob.  A full implementation
-/// that re-downloads from the primary transport when staging is empty is
-/// deferred to Phase 7.
-///
-/// Per-destination upload/failure/deletion counts returned by [`sync_to_destination`].
-pub(crate) struct DestSyncCounts {
-    pub(crate) uploaded: u32,
-    pub(crate) failed: u32,
-    pub(crate) deleted: u32,
-}
-
-/// Executes the blob-upload, manifest-backup, vault-header-upload, and optional mirror-deletion
-/// logic for a single backup destination.
-///
-/// Extracted from [`sync_backup`] so the core per-destination logic can be tested with a
-/// [`MockCloudTransport`] without requiring the full Tauri runtime or rclone binary.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn sync_to_destination(
-    destination_id: &str,
-    pending_blobs: &[String],
-    all_blob_names: &std::collections::HashSet<String>,
-    dest_transport: &dyn CloudTransport,
-    primary_transport: &dyn CloudTransport,
-    db: &crate::storage::SqlCipherMetadataStore,
-    db_path: &std::path::Path,
-    sqlcipher_key: &SqlcipherKey,
-    manifest_key: &ManifestKey,
-    vault_id: &VaultId,
-    vault_header: &VaultHeader,
-    staging_dir: &std::path::Path,
-    mirror_temp_dir: &std::path::Path,
-    mirror_mode: bool,
-    progress: &Channel<SyncProgressUpdate>,
-) -> Result<DestSyncCounts, IpcError> {
-    let blobs_total = pending_blobs.len() as u32;
-    let _ = progress.send(SyncProgressUpdate {
-        percent: 0,
-        current_file: Some(destination_id.to_string()),
-        files_processed: 0,
-        files_total: blobs_total,
-    });
-
-    // Everything below writes to the folder, and a mirror also deletes what isn't in this
-    // vault. So stop if the folder holds another vault.
-    let folder_owner = read_cloud_vault_id(dest_transport, staging_dir).await;
-    if let Ok(Some(found)) = &folder_owner
-        && *found != vault_id.to_uuid().to_string()
-    {
-        return Err(crate::storage::SyncError::FolderHasAnotherVault.into());
-    }
-    if let Err(error) = &folder_owner {
-        tracing::warn!(destination_id, error = %error, "could not check whose vault the backup folder holds");
-    }
-    // A folder that can't be checked only gets new blobs: nothing in it is replaced or deleted.
-    // A damaged header is replaced, because that repairs the backup.
-    let may_replace = !matches!(folder_owner, Err(VaultHeaderSyncError::Transport(_)));
-    let may_delete = mirror_mode && folder_owner.is_ok();
-
-    let mut uploaded: u32 = 0;
-    let mut failed: u32 = 0;
-
-    for blob_name in pending_blobs {
-        if !all_blob_names.contains(blob_name) {
-            let _ = db.clear_pending_backup(blob_name, destination_id).await;
-            let _ = db.clear_backup_failure(blob_name, destination_id).await;
-            continue;
-        }
-
-        let staging_path = staging_dir.join(format!("{blob_name}.blob"));
-        let local_path = if tokio::fs::try_exists(&staging_path).await.unwrap_or(false) {
-            Some(staging_path)
-        } else {
-            let temp_path = mirror_temp_dir.join(format!("{blob_name}.blob"));
-            if tokio::fs::try_exists(&temp_path).await.unwrap_or(false) {
-                Some(temp_path)
-            } else {
-                if let Err(e) = tokio::fs::create_dir_all(mirror_temp_dir).await {
-                    tracing::warn!(
-                        destination_id,
-                        blob_name = %blob_name,
-                        error = %e,
-                        "mirror-temp dir creation failed; skipping blob"
-                    );
-                    continue;
-                }
-                let remote_path = blob_remote_path(blob_name);
-                match primary_transport
-                    .download_blob(&remote_path, &temp_path)
-                    .await
-                {
-                    Ok(()) => Some(temp_path),
-                    Err(CloudTransportError::NotFound) => {
-                        tracing::warn!(
-                            destination_id,
-                            blob_name = %blob_name,
-                            "mirror: blob absent from primary — clearing pending record"
-                        );
-                        let _ = db.clear_pending_backup(blob_name, destination_id).await;
-                        let _ = db.clear_backup_failure(blob_name, destination_id).await;
-                        None
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            destination_id,
-                            blob_name = %blob_name,
-                            error = %e,
-                            "mirror: failed to pull blob from primary; will retry next run"
-                        );
-                        None
-                    }
-                }
-            }
-        };
-
-        let Some(local_path) = local_path else {
-            continue;
-        };
-
-        let remote_path = blob_remote_path(blob_name);
-        if let Err(e) = dest_transport.upload_blob(&local_path, &remote_path).await {
-            tracing::warn!(
-                destination_id,
-                blob_name = %blob_name,
-                error = %e,
-                "backup blob upload failed; continuing with remaining blobs"
-            );
-            let _ = db.record_backup_failure(blob_name, destination_id).await;
-            failed += 1;
-        } else {
-            let _ = db.clear_pending_backup(blob_name, destination_id).await;
-            let _ = db.clear_backup_failure(blob_name, destination_id).await;
-            uploaded += 1;
-        }
-
-        let _ = progress.send(SyncProgressUpdate {
-            percent: (uploaded * 100 / blobs_total.max(1)) as u8,
-            current_file: Some(blob_name.clone()),
-            files_processed: uploaded,
-            files_total: blobs_total,
-        });
-    }
-
-    // Upload encrypted manifest backup so the destination is independently recoverable.
-    let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
-    if may_replace
-        && let Err(e) = upload_manifest_backup(
-            db_path,
-            sqlcipher_key,
-            &manifest_key_bytes,
-            vault_id,
-            dest_transport,
-            staging_dir,
-        )
-        .await
-    {
-        tracing::warn!(destination_id, error = %e, "backup manifest upload failed");
-    }
-
-    // Upload vault header (sensitive fields stripped) for recovery bootstrapping.
-    if may_replace
-        && let Err(e) = upload_vault_header(vault_header, dest_transport, staging_dir).await
-    {
-        tracing::warn!(destination_id, error = %e, "backup vault header upload failed");
-    }
-
-    // Mirror mode: delete blobs on the remote that no longer exist in the vault.
-    let mut deleted: u32 = 0;
-    if may_delete {
-        const LIST_BLOBS_MAX_ATTEMPTS: u32 = 3;
-        const LIST_BLOBS_RETRY_DELAY: Duration = Duration::from_secs(5);
-
-        let mut list_result = Err(CloudTransportError::Other("not started".to_string()));
-        for attempt in 1..=LIST_BLOBS_MAX_ATTEMPTS {
-            list_result = dest_transport.list_blobs("vault/").await;
-            match &list_result {
-                Ok(_) | Err(CloudTransportError::NotFound) => break,
-                Err(e) => {
-                    if attempt < LIST_BLOBS_MAX_ATTEMPTS {
-                        tracing::warn!(
-                            destination_id,
-                            attempt,
-                            max_attempts = LIST_BLOBS_MAX_ATTEMPTS,
-                            error = %e,
-                            "mirror list_blobs failed; retrying"
-                        );
-                        tokio::time::sleep(LIST_BLOBS_RETRY_DELAY).await;
-                    }
-                }
-            }
-        }
-
-        match list_result {
-            Ok(remote_paths) => {
-                for remote_path in &remote_paths {
-                    let blob_name = remote_path
-                        .strip_prefix("vault/")
-                        .and_then(|s| s.strip_suffix(".blob"))
-                        .unwrap_or("");
-                    if !blob_name.is_empty() && !all_blob_names.contains(blob_name) {
-                        if validate_blob_name_uuid_v4(blob_name).is_err() {
-                            tracing::warn!(
-                                destination_id,
-                                %remote_path,
-                                "mirror: skipping blob with non-UUID-v4 name returned by list_blobs"
-                            );
-                            continue;
-                        }
-                        let delete_result =
-                            dest_transport.delete_blob(remote_path).await.map_err(|e| {
-                                tracing::warn!(
-                                    destination_id,
-                                    remote_path = %remote_path,
-                                    error = %e,
-                                    "mirror delete failed for orphan blob; retrying"
-                                );
-                                e
-                            });
-                        let delete_result = if delete_result.is_err() {
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                            dest_transport.delete_blob(remote_path).await
-                        } else {
-                            delete_result
-                        };
-                        match delete_result {
-                            Ok(()) => deleted += 1,
-                            Err(e) => tracing::warn!(
-                                destination_id,
-                                remote_path = %remote_path,
-                                error = %e,
-                                "mirror delete failed for orphan blob after retry; blob will be retried on next sync"
-                            ),
-                        }
-                    }
-                }
-            }
-            Err(CloudTransportError::NotFound) => {
-                // Destination has no vault/ prefix yet. No orphans to delete.
-            }
-            Err(e) => {
-                tracing::warn!(
-                    destination_id,
-                    attempts = LIST_BLOBS_MAX_ATTEMPTS,
-                    error = %e,
-                    "mirror list_blobs failed after all attempts; orphan blobs will persist until next sync"
-                );
-            }
-        }
-    }
-
-    Ok(DestSyncCounts {
-        uploaded,
-        failed,
-        deleted,
-    })
-}
-
 /// If `destination_id` is `None`, syncs to all configured backup destinations.
 /// Progress is streamed via `progress` channel.
 #[tauri::command]
@@ -1558,20 +1279,23 @@ pub async fn sync_backup(
     // One backup that fails must not stop the others, so the error is returned at the end.
     let mut first_error: Option<IpcError> = None;
 
+    let report_progress = |done: u32, total: u32, label: Option<&str>| {
+        let _ = progress.send(SyncProgressUpdate {
+            percent: (done * 100 / total.max(1)) as u8,
+            current_file: label.map(str::to_owned),
+            files_processed: done,
+            files_total: total,
+        });
+    };
+
     for dest in &backup_dests {
         let config_path = staging_dir.join(format!(".rclone-backup-{}.conf", dest.destination_id));
         let transport =
             build_destination_transport(binary_path.clone(), &config_path, dest).await?;
 
-        let pending_blobs = db
-            .list_pending_backups(&dest.destination_id)
-            .await
-            .map_err(IpcError::from)?;
-
         let mirror_mode = dest.backup_mode == Some(BackupSyncMode::Mirror);
         let result = sync_to_destination(
             &dest.destination_id,
-            &pending_blobs,
             &all_blob_names,
             &transport,
             &*primary_transport,
@@ -1584,7 +1308,7 @@ pub async fn sync_backup(
             &staging_dir,
             &mirror_temp_dir,
             mirror_mode,
-            &progress,
+            &report_progress,
         )
         .await;
         let _ = destroy_session_rclone_conf(&config_path).await;
@@ -1597,7 +1321,7 @@ pub async fn sync_backup(
             }
             Err(error) => {
                 tracing::warn!(destination_id = %dest.destination_id, error = %error, "backup failed");
-                first_error.get_or_insert(error);
+                first_error.get_or_insert(error.into());
             }
         }
     }

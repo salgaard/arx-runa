@@ -29,13 +29,20 @@ With numbers, fix those and no others. Without, choose first.
 With more than one issue, do steps 4 and 5 for one at a time, the most important first. If an issue you added yourself turns out to be bigger than it looked, leave it in the list and say so.
 
 1. **Understand it.** Read the issue in `docs/known-issues.md` and the code it names. Check that it's still true, because line numbers and code move. Stop and say so if it isn't.
-2. **Decide if you must ask.** Show a short plan and wait for a yes if the size is Large, or if the fix changes the security design, what users see or the vault format. Otherwise go on. If a Large issue is too much for one session, the plan splits it into parts that each work on their own, and you do the first one. In step 8, change the issue to describe what is left instead of deleting it, and in step 9 write `Part of known issue N.`
+2. **Decide if you must ask.** Show a short plan and wait for a yes if the size is Large, or if the fix changes the security design, what users see or the vault format. Otherwise go on. If a Large issue is too much for one session, the plan splits it into parts that each work on their own, and you do the first one. In step 8, change the issue to describe what is left instead of deleting it, and in step 10 write `Part of known issue N.`
 3. **Branch** from `origin/master`: `fix/<short-name>`.
 4. **Write the test first.** Start from the issue's "Test" line. Use `add-scenario-test` for a whole flow. Run it and see it fail for the right reason.
 5. **Fix the cause**, and look for the same mistake in other places.
 6. **Check it.** Run all tests and clippy. If the window is affected, also run e2e and look at the result with `run-app`.
-7. **Review it** with `/code-review`, and fix what is real.
+7. **Review it** with `/code-review`, and fix what is real. Those fixes are new code that nobody has reviewed: test them like the rest (steps 4 to 6), and review again if they changed how something works. Stop when a review finds nothing real. If the third one still does, look for one cause behind the findings and fix that instead of each of them. If there isn't one, the approach may be wrong: say so instead of going on.
 8. **Update the docs.** Delete the issue from `docs/known-issues.md`, both the section and the line in the overview, and leave the other numbers as they are. Correct the rules and pages that mention it.
-9. **Leave the changes uncommitted** on the branch. Don't commit, push or open a pull request: the user reads the changes first and does all three. Suggest a commit message that ends with a line `Fixes known issue N.` for each issue, so the fix can be found by its number.
+9. **Ask yourself if you are satisfied.** Read the whole diff once more, and be honest:
+   - What do you trust least? "It should work" isn't a test: write one, or try it in the app.
+   - Is there a test for each problem you fixed, also for those from the review?
+   - What does the change make worse, or do in cases the issue doesn't mention: no connection, a drive that is gone, a lock halfway, two things at once, another system?
+   - Do the docs still fit the code after the last fix?
 
-Finish with what was wrong, how it's fixed, which test proves it, and anything you couldn't test.
+   Do something about each answer now, and take the time it needs. If that changes code, go back to step 6. The user shouldn't have to ask for it. What is outside the issue goes in `docs/known-issues.md`, with a new number.
+10. **Leave the changes uncommitted** on the branch. Don't commit, push or open a pull request: the user reads the changes first and does all three. Suggest a commit message that ends with a line `Fixes known issue N.` for each issue, so the fix can be found by its number.
+
+Finish with what was wrong, how it's fixed, which test proves it, what you couldn't test, and what you are still unsure about.

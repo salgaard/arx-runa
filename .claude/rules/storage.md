@@ -27,6 +27,8 @@ paths:
 - Manifest encrypted with `manifest_key`; singleton blob; AAD = `vault_id.as_bytes()` (16 bytes); vault header stays plaintext JSON at cloud root
 - Backup blob path: `manifest/manifest-backup.blob` (constant `storage::cloud::manifest_backup::MANIFEST_BACKUP_BLOB_NAME`)
 - Push: upload manifest backup, then vault header idempotently; `snapshot_counter` increments each push
+- Backup destinations (`storage/cloud/backup.rs`): `push_vault` puts the blobs in the queue (`pending_backup`) before it uploads the first one, because an interrupted upload has already removed some from the computer. Each backup also gets the blobs that its folder turns out to miss
+- Everything in a backup that fails is saved with `record_backup_failure` and tried again, never only logged: blobs, manifest, header and the check of the folder
 - `rollback_snapshot_counter`: SQLCipher-specific on `SqlCipherMetadataStore` (not `MetadataStore`); push-only after manifest-upload failure; enforce current counter = previous+1 before rollback
 - `list_sync_chunks`: SQLCipher-specific on `SqlCipherMetadataStore`; returns alphabetical `(blob_name, blake3_checksum)` pairs
 - Fisher-Yates upload-order randomisation: `rand::rngs::SysRng` in production; deterministic seeding only under `#[cfg(test)]`

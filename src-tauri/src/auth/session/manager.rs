@@ -19,9 +19,13 @@ use crate::ui::vault_paths::vault_db_path;
 const PRE_WARNING_SECONDS: u64 = 60;
 const BROADCAST_CHANNEL_CAPACITY: usize = 16;
 
-/// Unified gate and counter state: highest bit is gate closed flag, lower 31 bits are counter.
+/// Unified gate and counter state: the two highest bits close the gate, the others are the counter.
 const GATE_CLOSED_FLAG: u32 = 0x8000_0000;
-const COUNTER_MASK: u32 = 0x7FFF_FFFF;
+/// Closes the gate for a timeout. Separate, because activity takes back a timeout that still
+/// waits for an operation, but never a lock that the user asked for.
+const GATE_CLOSED_BY_TIMEOUT_FLAG: u32 = 0x4000_0000;
+const GATE_CLOSED_MASK: u32 = GATE_CLOSED_FLAG | GATE_CLOSED_BY_TIMEOUT_FLAG;
+const COUNTER_MASK: u32 = !GATE_CLOSED_MASK;
 
 /// Session lifecycle state for authentication and timeout transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +62,9 @@ struct TimerContext {
     lifecycle: Arc<RwLock<LifecycleState>>,
     counter: watch::Receiver<u32>,
     gate_and_counter: Arc<AtomicU32>,
+    stoppable_work: watch::Sender<()>,
+    vault_id: Arc<RwLock<Option<String>>>,
+    vault_db_path: Arc<RwLock<Option<PathBuf>>>,
     rclone_conf_path: Arc<RwLock<Option<PathBuf>>>,
 }
 
@@ -72,6 +79,8 @@ pub struct SessionManager {
     operation_counter_sender: watch::Sender<u32>,
     operation_counter_receiver: watch::Receiver<u32>,
     gate_and_counter: Arc<AtomicU32>,
+    /// Tells the work in `run_until_locked` to stop. Each has a receiver until it is dropped.
+    stoppable_work: watch::Sender<()>,
     failed_attempts: Arc<AtomicU32>,
     backoff_deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
     event_sender: broadcast::Sender<SessionEvent>,
@@ -89,7 +98,21 @@ pub struct SessionManager {
 /// RAII guard that decrements the operation counter on drop.
 #[must_use = "dropping the guard decrements the operation counter"]
 pub struct OperationGuard {
-    sender: Option<watch::Sender<u32>>,
+    sender: watch::Sender<u32>,
+}
+
+/// Short work on the open vault. The lock waits until this is dropped.
+#[must_use = "the lock only waits until this is dropped"]
+pub(crate) struct VaultOperation {
+    store: Arc<SqlCipherMetadataStore>,
+    _guard: OperationGuard,
+}
+
+impl VaultOperation {
+    /// The vault's database.
+    pub(crate) fn store(&self) -> &SqlCipherMetadataStore {
+        &self.store
+    }
 }
 
 /// Reservation token for ceremony-driven session installation.
@@ -104,11 +127,8 @@ pub(crate) struct SessionInstallReservation {
 impl Drop for OperationGuard {
     /// Decrements the operation counter when an operation scope exits.
     fn drop(&mut self) {
-        if let Some(sender) = self.sender.as_ref() {
-            sender.send_modify(|count| {
-                *count = count.saturating_sub(1);
-            });
-        }
+        self.sender
+            .send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 
@@ -132,6 +152,7 @@ impl SessionManager {
             operation_counter_sender,
             operation_counter_receiver,
             gate_and_counter: Arc::new(AtomicU32::new(GATE_CLOSED_FLAG)),
+            stoppable_work: watch::Sender::new(()),
             failed_attempts: Arc::new(AtomicU32::new(0)),
             backoff_deadline: Arc::new(Mutex::new(None)),
             event_sender,
@@ -157,6 +178,7 @@ impl SessionManager {
             operation_counter_sender,
             operation_counter_receiver,
             gate_and_counter: Arc::new(AtomicU32::new(GATE_CLOSED_FLAG)),
+            stoppable_work: watch::Sender::new(()),
             failed_attempts: Arc::new(AtomicU32::new(0)),
             backoff_deadline: Arc::new(Mutex::new(None)),
             event_sender,
@@ -296,12 +318,7 @@ impl SessionManager {
             let mut session_guard = self.session.write().await;
             *session_guard = Some(derived);
         }
-        {
-            let mut lifecycle_guard = self.lifecycle.write().await;
-            *lifecycle_guard = LifecycleState::Active;
-        }
-        self.gate_and_counter
-            .fetch_and(!GATE_CLOSED_FLAG, Ordering::SeqCst);
+        // Before the gate opens, so that no operation starts with the ID of the last vault.
         {
             let mut vault_id_guard = self.vault_id.write().await;
             *vault_id_guard = Some(vault_id);
@@ -310,6 +327,12 @@ impl SessionManager {
             let mut vault_db_path_guard = self.vault_db_path.write().await;
             *vault_db_path_guard = Some(db_path);
         }
+        {
+            let mut lifecycle_guard = self.lifecycle.write().await;
+            *lifecycle_guard = LifecycleState::Active;
+        }
+        self.gate_and_counter
+            .fetch_and(!GATE_CLOSED_MASK, Ordering::SeqCst);
         self.restart_timer().await;
         Ok(())
     }
@@ -323,6 +346,7 @@ impl SessionManager {
         self.gate_and_counter
             .fetch_or(GATE_CLOSED_FLAG, Ordering::SeqCst);
         self.cancel_timer().await;
+        stop_work(&self.stoppable_work).await;
 
         let mut waiter = self.operation_counter_receiver.clone();
         if let Err(error) = waiter.wait_for(|count| *count == 0).await {
@@ -377,15 +401,17 @@ impl SessionManager {
     }
 
     /// Starts an operation scope that blocks timeout lock until dropped.
-    pub fn begin_operation(&self) -> OperationGuard {
+    ///
+    /// Fails if the vault is locked, or if a lock has begun: it wouldn't wait for this one.
+    pub fn begin_operation(&self) -> Result<OperationGuard, AuthenticationError> {
         let mut backoff_us = 1u64;
         loop {
             // Load current state atomically
             let state = self.gate_and_counter.load(Ordering::SeqCst);
 
             // Check if gate is closed
-            if (state & GATE_CLOSED_FLAG) != 0 {
-                return OperationGuard { sender: None };
+            if (state & GATE_CLOSED_MASK) != 0 {
+                return Err(AuthenticationError::SessionNotActive);
             }
 
             // Extract current counter and compute new counter with increment
@@ -406,17 +432,17 @@ impl SessionManager {
                         .send_modify(|count| *count = count.saturating_add(1));
 
                     // Defensive re-check: verify gate is still open
-                    if (self.gate_and_counter.load(Ordering::SeqCst) & GATE_CLOSED_FLAG) != 0 {
+                    if (self.gate_and_counter.load(Ordering::SeqCst) & GATE_CLOSED_MASK) != 0 {
                         // Gate closed after our increment; undo the increment
                         self.operation_counter_sender
                             .send_modify(|count| *count = count.saturating_sub(1));
-                        return OperationGuard { sender: None };
+                        return Err(AuthenticationError::SessionNotActive);
                     }
 
                     // Gate still open; return guard with sender to allow decrement on drop
-                    return OperationGuard {
-                        sender: Some(self.operation_counter_sender.clone()),
-                    };
+                    return Ok(OperationGuard {
+                        sender: self.operation_counter_sender.clone(),
+                    });
                 }
                 Err(_) => {
                     // CAS failed; apply exponential backoff with jitter before retry
@@ -428,6 +454,45 @@ impl SessionManager {
                     continue;
                 }
             }
+        }
+    }
+
+    /// Starts short work that must not run in a locked vault, such as saving a login.
+    ///
+    /// Fails if this vault was locked, also when another one has been opened since.
+    pub(crate) async fn begin_vault_operation(
+        &self,
+        vault_id: &str,
+    ) -> Result<VaultOperation, AuthenticationError> {
+        let guard = self.begin_operation()?;
+        if self.active_vault_id().await.as_deref() != Some(vault_id) {
+            return Err(AuthenticationError::SessionNotActive);
+        }
+        let store = self.get_metadata_store().await;
+        Ok(VaultOperation {
+            store: store.ok_or(AuthenticationError::SessionNotActive)?,
+            _guard: guard,
+        })
+    }
+
+    /// Runs slow work that the lock must not wait for, and drops it when the vault is locked.
+    ///
+    /// The lock goes on when the work has been dropped, so files that the work removes on drop
+    /// are gone once the vault is locked.
+    pub(crate) async fn run_until_locked<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, AuthenticationError> {
+        // Lives longer than the work, because the lock waits until it is dropped.
+        let mut stop = self.stoppable_work.subscribe();
+        // A lock closes the gate before it sends the signal, so one of the two is always seen.
+        if self.gate_and_counter.load(Ordering::SeqCst) & GATE_CLOSED_MASK != 0 {
+            return Err(AuthenticationError::SessionNotActive);
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => Err(AuthenticationError::SessionNotActive),
+            result = work => Ok(result),
         }
     }
 
@@ -513,12 +578,7 @@ impl SessionManager {
         // SAFETY: std::sync::Mutex::lock() never panics unless poisoned;
         // backoff_deadline is only written via this same unwrap pattern.
         *self.backoff_deadline.lock().unwrap() = None;
-        {
-            let mut lifecycle_guard = self.lifecycle.write().await;
-            *lifecycle_guard = LifecycleState::Active;
-        }
-        self.gate_and_counter
-            .fetch_and(!GATE_CLOSED_FLAG, Ordering::SeqCst);
+        // Before the gate opens, so that no operation starts with the ID of the last vault.
         {
             let mut vault_id_guard = self.vault_id.write().await;
             *vault_id_guard = Some(vault_id);
@@ -527,6 +587,12 @@ impl SessionManager {
             let mut vault_db_path_guard = self.vault_db_path.write().await;
             *vault_db_path_guard = Some(db_path);
         }
+        {
+            let mut lifecycle_guard = self.lifecycle.write().await;
+            *lifecycle_guard = LifecycleState::Active;
+        }
+        self.gate_and_counter
+            .fetch_and(!GATE_CLOSED_MASK, Ordering::SeqCst);
         self.restart_timer().await;
         Ok(())
     }
@@ -613,6 +679,10 @@ impl SessionManager {
 
         {
             let mut session_guard = self.session.write().await;
+            // Never put keys into a vault that was locked meanwhile.
+            if session_guard.is_none() {
+                return Err(AuthenticationError::SessionNotActive);
+            }
             // Drop the old keys (and close the old connection) before setting new ones
             *session_guard = Some(new_keys);
         }
@@ -803,11 +873,13 @@ impl SessionManager {
     }
 
     /// Cancels the currently active timeout task, if present.
+    ///
+    /// If the timeout has already begun to lock the vault, this waits until that is done.
     async fn cancel_timer(&self) {
         let mut timer_slot = self.timer.lock().await;
         if let Some(handle) = timer_slot.take() {
             let _ = handle.cancel.send(());
-            handle.join.abort();
+            let _ = handle.join.await;
         }
         {
             let mut deadline_guard = self.timer_deadline.write().await;
@@ -818,6 +890,11 @@ impl SessionManager {
     /// Cancels and respawns the timeout task.
     async fn restart_timer(&self) {
         self.cancel_timer().await;
+        if self.state().await != LifecycleState::Active {
+            return;
+        }
+        self.gate_and_counter
+            .fetch_and(!GATE_CLOSED_BY_TIMEOUT_FLAG, Ordering::SeqCst);
         {
             let mut deadline_guard = self.timer_deadline.write().await;
             *deadline_guard = Some(tokio::time::Instant::now() + self.timeout);
@@ -832,6 +909,9 @@ impl SessionManager {
             lifecycle: Arc::clone(&self.lifecycle),
             counter: self.operation_counter_receiver.clone(),
             gate_and_counter: Arc::clone(&self.gate_and_counter),
+            stoppable_work: self.stoppable_work.clone(),
+            vault_id: Arc::clone(&self.vault_id),
+            vault_db_path: Arc::clone(&self.vault_db_path),
             rclone_conf_path: Arc::clone(&self.rclone_conf_path),
         };
 
@@ -880,14 +960,23 @@ impl SessionManager {
 
         context
             .gate_and_counter
-            .fetch_or(GATE_CLOSED_FLAG, Ordering::SeqCst);
-        if let Err(error) = context.counter.wait_for(|count| *count == 0).await {
-            tracing::error!(
-                ?error,
-                "operation counter channel closed before timeout lock"
-            );
-            return;
+            .fetch_or(GATE_CLOSED_BY_TIMEOUT_FLAG, Ordering::SeqCst);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => return,
+            result = context.counter.wait_for(|count| *count == 0) => {
+                if let Err(error) = result {
+                    tracing::error!(
+                        ?error,
+                        "operation counter channel closed before timeout lock"
+                    );
+                    return;
+                }
+            }
         }
+
+        // From here on nothing cancels it: a vault that is half locked is of no use.
+        stop_work(&context.stoppable_work).await;
 
         // Securely delete rclone.conf on timeout. Take the path atomically so a concurrent
         // lock() call (if somehow triggered) won't double-delete.
@@ -923,9 +1012,17 @@ impl SessionManager {
             }
             *lifecycle_guard = LifecycleState::Expired;
         }
+        *context.vault_id.write().await = None;
+        *context.vault_db_path.write().await = None;
 
         let _ = context.event_sender.send(SessionEvent::Locked);
     }
+}
+
+/// Stops the work in `run_until_locked` and waits until it has been dropped.
+async fn stop_work(stoppable_work: &watch::Sender<()>) {
+    stoppable_work.send_replace(());
+    stoppable_work.closed().await;
 }
 
 #[cfg(test)]
@@ -1253,7 +1350,7 @@ mod tests {
     async fn test_operation_counter_delays_lock_until_guard_dropped() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
         authenticate_tier1(&manager).await;
-        let operation_guard = manager.begin_operation();
+        let operation_guard = manager.begin_operation().unwrap();
         let manager_for_lock = Arc::clone(&manager);
         let lock_task = tokio::spawn(async move {
             manager_for_lock.lock().await;
@@ -1278,7 +1375,7 @@ mod tests {
         );
         let mut receiver = manager.subscribe();
         authenticate_tier1(&manager).await;
-        let operation_guard = manager.begin_operation();
+        let operation_guard = manager.begin_operation().unwrap();
 
         sleep(Duration::from_millis(180)).await;
         assert_eq!(manager.state().await, LifecycleState::Active);
@@ -1288,6 +1385,147 @@ mod tests {
         assert_eq!(manager.state().await, LifecycleState::Expired);
     }
 
+    /// The timeout waits for a password change, and the user clicks something meanwhile. The
+    /// vault then stays open, so new operations must be able to hold back the lock again.
+    #[tokio::test]
+    async fn test_activity_during_a_waiting_timeout_allows_new_operations() {
+        let manager = SessionManager::with_timeout_and_warning(
+            Duration::from_millis(100),
+            Duration::from_millis(30),
+        );
+        let mut receiver = manager.subscribe();
+        authenticate_tier1(&manager).await;
+        let password_change = manager.begin_operation().unwrap();
+        sleep(Duration::from_millis(180)).await;
+        assert!(manager.begin_operation().is_err(), "timed out");
+
+        manager.reset_timer().await;
+        drop(password_change);
+        let next_operation = manager.begin_operation().unwrap();
+
+        sleep(Duration::from_millis(180)).await;
+        assert_eq!(manager.state().await, LifecycleState::Active);
+        drop(next_operation);
+        wait_for_locked_event(&mut receiver).await;
+    }
+
+    /// Unlike a timeout, the lock button can't be undone by a click that comes after it.
+    #[tokio::test]
+    async fn test_activity_does_not_stop_a_waiting_lock() {
+        let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
+        authenticate_tier1(&manager).await;
+        let password_change = manager.begin_operation().unwrap();
+        let manager_for_lock = Arc::clone(&manager);
+        let lock_task = tokio::spawn(async move { manager_for_lock.lock().await });
+        sleep(Duration::from_millis(80)).await;
+
+        manager.reset_timer().await;
+        assert!(manager.begin_operation().is_err());
+
+        drop(password_change);
+        timeout(Duration::from_millis(500), lock_task)
+            .await
+            .expect("the lock must finish")
+            .expect("the lock must not panic");
+        assert_eq!(manager.state().await, LifecycleState::Expired);
+    }
+
+    /// Stopping halfway would leave an open vault without its cloud login or its keys.
+    #[tokio::test]
+    async fn test_activity_does_not_stop_a_timeout_that_has_begun_to_lock() {
+        let manager = Arc::new(SessionManager::with_timeout_and_warning(
+            Duration::from_millis(100),
+            Duration::from_millis(30),
+        ));
+        authenticate_tier1(&manager).await;
+        let config_directory =
+            crate::storage::cloud::destination_session::create_session_rclone_dir()
+                .await
+                .unwrap();
+        let config_path = config_directory.join("rclone.conf");
+        std::fs::write(&config_path, "token = a login").unwrap();
+        manager.set_rclone_conf_path(config_path.clone()).await;
+
+        // The timeout can't drop the keys while they are being read, so it stops there.
+        let keys_in_use = manager.session.read().await;
+        sleep(Duration::from_millis(180)).await;
+        assert!(!config_path.exists(), "the timeout must have begun");
+        let manager_for_click = Arc::clone(&manager);
+        let click = tokio::spawn(async move { manager_for_click.reset_timer().await });
+        sleep(Duration::from_millis(50)).await;
+        drop(keys_in_use);
+        timeout(Duration::from_millis(500), click)
+            .await
+            .expect("the click must not hang")
+            .expect("the click must not panic");
+
+        assert_eq!(manager.state().await, LifecycleState::Expired);
+        assert!(manager.session.read().await.is_none());
+        assert_eq!(manager.active_vault_id().await, None);
+        assert!(manager.begin_operation().is_err());
+        assert_eq!(manager.remaining_seconds().await, None);
+    }
+
+    /// Otherwise work for the vault that was open before could start in the new one.
+    #[tokio::test]
+    async fn test_operations_start_only_when_the_new_vault_id_is_known() {
+        let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
+        let id_in_use = manager.vault_id.read().await;
+        let manager_for_unlock = Arc::clone(&manager);
+        let unlock = tokio::spawn(async move { authenticate_tier1(&manager_for_unlock).await });
+        sleep(Duration::from_millis(400)).await;
+        assert!(manager.begin_operation().is_err());
+
+        drop(id_in_use);
+        unlock.await.expect("unlocking must succeed");
+        assert!(manager.begin_operation().is_ok());
+    }
+
+    /// The app can stop right after a lock, so by then the work must have cleaned up its files.
+    #[tokio::test]
+    async fn test_lock_and_timeout_wait_until_stopped_work_is_dropped() {
+        struct CleanUp(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CleanUp {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        for by_timeout in [false, true] {
+            let manager = Arc::new(SessionManager::with_timeout_and_warning(
+                Duration::from_millis(200),
+                Duration::from_millis(30),
+            ));
+            authenticate_tier1(&manager).await;
+            let started = Arc::new(tokio::sync::Notify::new());
+            let is_clean = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let work = {
+                let (manager, started) = (Arc::clone(&manager), Arc::clone(&started));
+                let clean_up = CleanUp(Arc::clone(&is_clean));
+                tokio::spawn(async move {
+                    let work = async {
+                        let _clean_up = clean_up;
+                        started.notify_one();
+                        std::future::pending::<()>().await
+                    };
+                    manager.run_until_locked(work).await
+                })
+            };
+            started.notified().await;
+
+            if by_timeout {
+                while manager.state().await == LifecycleState::Active {
+                    tokio::task::yield_now().await;
+                }
+            } else {
+                manager.lock().await;
+            }
+            assert!(is_clean.load(Ordering::SeqCst), "by_timeout: {by_timeout}");
+            assert!(work.await.unwrap().is_err());
+            assert!(manager.run_until_locked(async {}).await.is_err());
+        }
+    }
+
     #[tokio::test]
     async fn test_operation_counter_drops_guard_on_panic() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
@@ -1295,7 +1533,7 @@ mod tests {
 
         let manager_for_panic = Arc::clone(&manager);
         let panic_task = tokio::spawn(async move {
-            let _guard = manager_for_panic.begin_operation();
+            let _guard = manager_for_panic.begin_operation().unwrap();
             panic!("intentional panic while operation guard is in scope");
         });
         assert!(panic_task.await.is_err(), "task must panic");
@@ -1405,7 +1643,7 @@ mod tests {
         let mut receiver = manager.subscribe();
         authenticate_tier1(&manager).await;
 
-        let operation_guard = manager.begin_operation();
+        let operation_guard = manager.begin_operation().unwrap();
         sleep(Duration::from_millis(130)).await;
 
         let manager_for_lock = Arc::clone(&manager);
@@ -1988,8 +2226,7 @@ mod tests {
             let task = tokio::spawn(async move {
                 // Add small random delays to increase chance of hitting the race window
                 sleep(Duration::from_micros(10)).await;
-                let guard = manager.begin_operation();
-                if guard.sender.is_some() {
+                if let Ok(guard) = manager.begin_operation() {
                     // Operation successfully started
                     sleep(Duration::from_millis(1)).await;
                     drop(guard);

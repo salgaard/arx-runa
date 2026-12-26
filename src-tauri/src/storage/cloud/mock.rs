@@ -32,7 +32,7 @@ pub enum CloudTransportErrorKind {
 pub struct MockCloudTransport {
     blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     #[cfg(any(test, feature = "test-utils"))]
-    failure_paths: Arc<Mutex<HashMap<String, CloudTransportErrorKind>>>,
+    failure_paths: Arc<Mutex<HashMap<String, (CloudTransportErrorKind, usize)>>>,
 }
 
 impl MockCloudTransport {
@@ -44,15 +44,30 @@ impl MockCloudTransport {
     #[cfg(any(test, feature = "test-utils"))]
     /// Injects a one-shot failure for `path`.
     pub async fn inject_failure(&self, path: &str, kind: CloudTransportErrorKind) {
+        self.inject_failures(path, kind, 1).await;
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    /// Lets the next `times` operations on `path` fail.
+    pub async fn inject_failures(&self, path: &str, kind: CloudTransportErrorKind, times: usize) {
         self.failure_paths
             .lock()
             .await
-            .insert(path.to_owned(), kind);
+            .insert(path.to_owned(), (kind, times));
     }
 
     #[cfg(any(test, feature = "test-utils"))]
     async fn check_failure(&self, path: &str) -> Result<(), CloudTransportError> {
-        let maybe_kind = self.failure_paths.lock().await.remove(path);
+        let maybe_kind = {
+            let mut failure_paths = self.failure_paths.lock().await;
+            match failure_paths.remove(path) {
+                Some((kind, times)) if times > 1 => {
+                    failure_paths.insert(path.to_owned(), (kind.clone(), times - 1));
+                    Some(kind)
+                }
+                last => last.map(|(kind, _)| kind),
+            }
+        };
         if let Some(kind) = maybe_kind {
             return Err(match kind {
                 CloudTransportErrorKind::NotFound => CloudTransportError::NotFound,
