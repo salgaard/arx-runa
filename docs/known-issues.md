@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 90.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 91.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -93,6 +93,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 62 | Two test runs at the same time make each other fail | Tested | Small |
 | 83 | A test can fail on a busy computer | Tested | Small |
 | 89 | The tests take seven minutes | Tested | Medium |
+| 90 | A library used on Linux has a known security problem | Read | Small |
 | 87 | Encrypted leftovers can stay in the cloud | Read | Medium |
 | 12 | The database allows more than one primary destination | Read | Small |
 | 20 | The commitment in share packages differs from the paper | Read | Small |
@@ -101,7 +102,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 67 | A key file that couldn't be written completely is left behind | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
 
-Numbers 26-37 are [ideas for later](#ideas-for-later).
+Numbers 26-37 and 86 are [ideas for later](#ideas-for-later).
 
 ---
 
@@ -655,6 +656,16 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 **Suggested fix:** fix issue 62 first, so that test runs no longer share a folder. Then split the tests over several processes. Fix issue 83 with it, because that test fails when the computer is busy.
 
 **How to test:** the normal command must run all tests, and pass several times in a row.
+
+### 90. A library used on Linux has a known security problem
+
+**What happens:** another program on the same Linux computer can send a strange message that breaks the app's connection to D-Bus, the system that programs on Linux use to talk to each other. At worst, a click to show a file in the file manager gives an error. Files, keys and syncing don't use it.
+
+**Why:** the app gets `zbus` 5.19.0 through `tauri-plugin-opener`. The problem (RUSTSEC-2026-0724) is fixed in `zbus` 6.9.0, but version 2.7.3 of the plugin still needs version 5. `.cargo/audit.toml` ignores the warning, because `cargo audit` would otherwise fail for every pull request.
+
+**Suggested fix:** wait for a version of `tauri-plugin-opener` that uses `zbus` 6.9.0 or newer ([issue 3716](https://github.com/tauri-apps/plugins-workspace/issues/3716) at Tauri). Update it, and remove the warning from `.cargo/audit.toml`.
+
+**How to test:** `cargo audit` passes without the line in `.cargo/audit.toml`, and showing a file in the file manager still works on Linux.
 
 ## Security and privacy improvements
 

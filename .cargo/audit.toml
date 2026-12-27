@@ -5,4 +5,10 @@ ignore = [
     # - it is only used through x25519-dalek, which the advisory lists as unaffected
     # Remove this once x25519-dalek is upgraded to a version using curve25519-dalek >= 5.1.0.
     "RUSTSEC-2026-0620",
+    # zbus 5.19.0: a strange message from another program can break the connection to D-Bus (Linux).
+    # The fix is in 6.9.0, but tauri-plugin-opener still needs version 5. Little can go wrong here:
+    # - it is only used to show a file in the file manager, with a new connection for each click
+    # - at worst, that click gives an error
+    # Remove this once tauri-plugin-opener uses zbus >= 6.9.0 (known issue 90).
+    "RUSTSEC-2026-0724",
 ]
