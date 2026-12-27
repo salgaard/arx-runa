@@ -7,13 +7,16 @@ use std::sync::Arc;
 use tauri::Manager as _;
 use tauri::ipc::Channel;
 
+use super::scenarios_destinations::destination;
 use crate::auth::ceremonies::test_support::*;
 use crate::crypto::{ManifestKey, SqlcipherKey};
+use crate::storage::cloud::destination_session::insert_destination_session;
+use crate::storage::cloud::missing_files::conflict_name;
 use crate::storage::{SqlCipherMetadataStore, SyncConfig, SyncError, push_vault};
 use crate::ui::destination_commands::set_primary_destination;
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
-use crate::ui::sync_commands::{conflict_name, pull_and_reconcile};
+use crate::ui::sync_commands::pull_and_reconcile;
 
 /// Conflict copy name appends the expected suffix before the file extension.
 #[test]
@@ -153,4 +156,34 @@ async fn test_pull_and_change_of_primary_wait_for_a_running_sync() {
         matches!(&change, Err(IpcError::InvalidInput(message)) if message == expected),
         "{change:?}"
     );
+}
+
+/// The vault can already have its new storage when the connection to it fails. The next sync must not go to
+/// the old one: the vault has forgotten which copy it saw last there.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failed_connection_to_a_new_storage_ends_the_one_to_the_old_storage() {
+    let _lock = ceremony_lock().await;
+    let vault = create_tier_one_vault().await;
+    let store = vault.session.get_metadata_store().await.unwrap();
+    for (name, is_primary) in [("storage", true), ("backup", false)] {
+        insert_destination_session(&store, &destination(name, is_primary))
+            .await
+            .expect("the destination must be saved");
+    }
+    let mut state = AppState::construct_default();
+    state.session_manager = Arc::new(vault.session);
+    state
+        .swap_cloud_transport(Arc::new(vault.cloud.clone()))
+        .await;
+    let app = tauri::test::mock_app();
+    app.manage(state);
+
+    // Only the running app can start rclone, so the connection fails here.
+    let result = set_primary_destination("backup".to_owned(), true, app.state()).await;
+
+    assert!(result.is_err(), "{result:?}");
+    let state = app.state::<AppState>();
+    let connected = state.cloud_transport.read().await.clone();
+    let files = connected.list_blobs("").await.unwrap();
+    assert!(files.is_empty(), "still the old storage: {files:?}");
 }

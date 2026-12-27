@@ -5,7 +5,10 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 ## Hard rules
 - Never write unencrypted sensitive data to disk
 - `docs/architecture/design-invariants.md` has the rules the code must always follow
-- Finish what you start: no TODOs and no "deferred" parts. The project is in its final stage, so the work is fixing errors and hardening.
+- Finish what you start: no TODOs and no "deferred" parts.
+- Fix the cause, not the symptom. Choose the design you would choose if you started today: it solves the whole problem, and it is logical, easy to understand, hard to use wrong and easy to build on. Don't judge it by its number of lines or by how little it changes.
+- Until version 1.0, nothing has to stay compatible: app versions, vaults and the files in the cloud may all change. Don't write code just to support older ones. Remove this rule at 1.0.
+- If a better design needs more than the task, don't build it unasked, and don't stay silent about it: show both options with their price, and let the user choose.
 - No abbreviations in names: `chunk_index` not `chunk_idx`. Rust keywords, acronyms (AEAD, KDF, HKDF) and `db`, `conn` and `tx` are fine.
 - Targets Win/macOS/Linux; preserve behavior across all three; platform-specific code requires equivalent or documented limitation
 
@@ -15,7 +18,7 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 - Never push a version tag outside `/release`: it publishes the app to users.
 - Stay on the task. Write other problems and doubts you find in `docs/known-issues.md` instead of fixing them, and tell the user directly if one can lose data. Problems in your own change get fixed, not listed.
 - Fixing something in a command file (`src-tauri/src/ui/*_commands.rs`)? First move the logic you need to change to `auth`, `storage` or `sharing`, without changing what it does. Then fix it there, with a scenario test. Move only what the fix touches. Issue 61 in `docs/known-issues.md` has the plan.
-- A bug fix starts with a test that fails. All tests pass before you say you're done (about 1.5 minutes).
+- A bug fix starts with a test that fails. All tests pass before you say you're done (about 7 minutes).
 - After a change to the window, look at it with `run-app`.
 
 ## Docs

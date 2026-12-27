@@ -56,7 +56,8 @@ The manifest records, for each file:
 - Filenames and directory structure
 - Per-file `file_key_wrapped` stored in the `nodes` table
 - Chunk map: ordered list of UUID blob names and their sizes
-- `snapshot_counter` for sync conflict detection
+- `syncs`: the random IDs of all pushes that the manifest includes, for sync conflict detection
+- `deleted_nodes`: the random IDs of deleted files and folders, so that a pull on another device doesn't bring them back
 
 The local SQLCipher database is encrypted with `sqlcipher_key` (derived from `master_key` via HKDF). The cloud backup (`manifest-backup.blob`) is separately encrypted with `manifest_key` (also derived from `master_key` via HKDF). The cloud never sees manifest contents in plaintext.
 
@@ -221,7 +222,7 @@ The principle that Arx Runa leaves no plaintext artifacts on the host machine du
 
 ## snapshot_counter
 
-An integer stored in the manifest that increments on every push. Used to detect whether the local manifest is out of date relative to the cloud backup. If the local `snapshot_counter` is less than the cloud's, a pull is required before pushing changes.
+An integer stored in the manifest that increments on every push. It can't show whether another device has pushed, because two devices that push at the same moment use the same number. So each push also adds a random ID to the table `syncs`. If the manifest in the cloud has an ID that this device doesn't know, a pull is required before pushing changes.
 
 ---
 

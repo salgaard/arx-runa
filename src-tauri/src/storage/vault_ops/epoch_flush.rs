@@ -17,8 +17,8 @@ use crate::storage::types::EpochBlobRecord;
 ///
 /// Each blob is at most `chunk_size_bytes` bytes of plaintext (zero-padded to exactly
 /// `chunk_size_bytes`).  After encryption the blob is written to `staging_dir` and the
-/// `epoch_blobs` / `chunks` rows are committed atomically.  The epoch buffer is cleared
-/// as part of the commit.
+/// `epoch_blobs` / `chunks` rows are committed atomically.  The files in the blob leave the
+/// buffer in the same commit, so the others keep their contents if a later blob fails.
 ///
 /// The optional `progress` callback is invoked after each blob is flushed with
 /// `(bytes_flushed, bytes_total)`.  Pass `None` to suppress progress reporting.
@@ -160,8 +160,9 @@ mod tests {
 
     use super::flush_epoch_buffer;
     use crate::crypto::KeyEncryptionKey;
-    use crate::storage::MetadataStore;
     use crate::storage::mock::MockMetadataStore;
+    use crate::storage::sqlcipher::SqlCipherMetadataStore;
+    use crate::storage::{MetadataStore, Node, NodeType};
 
     /// Returns a mock store with epoch enabled.
     fn epoch_store() -> MockMetadataStore {
@@ -171,6 +172,62 @@ mod tests {
     /// Returns a test KEK.
     fn test_kek() -> KeyEncryptionKey {
         KeyEncryptionKey::from_bytes([0xAB; 32])
+    }
+
+    /// The disk can be full when the second blob is written. The files that aren't in the first one have
+    /// their contents only in the buffer.
+    #[tokio::test]
+    async fn test_flush_that_stops_after_one_blob_keeps_the_other_files() {
+        const CHUNK_SIZE: u64 = 131_072;
+        let temp = TempDir::new().unwrap();
+        let pending = temp.path().join("pending");
+        std::fs::create_dir(&pending).unwrap();
+        let database = temp.path().join("vault.db");
+        let vault_id = Uuid::new_v4();
+        let store = SqlCipherMetadataStore::create(&database, &[4; 32], vault_id, CHUNK_SIZE, true)
+            .await
+            .unwrap();
+        let files = [(); 3].map(|()| Uuid::new_v4());
+        for file in files {
+            let node = Node::new(
+                file,
+                None,
+                NodeType::File,
+                file.to_string(),
+                0,
+                0,
+                60_000,
+                Some([1; 72]),
+            );
+            store.insert_node(&node).await.unwrap();
+            store
+                .stage_epoch_entry(file, Zeroizing::new(vec![5; 60_000]))
+                .await
+                .unwrap();
+        }
+        let stop_after_one_blob = |_, _| {
+            let _ = std::fs::remove_dir_all(&pending);
+        };
+
+        let key = test_kek();
+        flush_epoch_buffer(
+            &store,
+            &key,
+            &pending,
+            CHUNK_SIZE,
+            Some(&stop_after_one_blob),
+        )
+        .await
+        .expect_err("the second blob can't be written");
+
+        assert_eq!(store.get_epoch_buffer_node_ids().await.unwrap().len(), 1);
+        std::fs::create_dir(&pending).unwrap();
+        flush_epoch_buffer(&store, &key, &pending, CHUNK_SIZE, None)
+            .await
+            .unwrap();
+        for file in files {
+            assert_eq!(store.get_chunks(file).await.unwrap().len(), 1);
+        }
     }
 
     /// Flush on empty buffer is a no-op.

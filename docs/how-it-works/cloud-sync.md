@@ -81,6 +81,16 @@ A backup is often an older copy, so there Arx Runa only looks at the salt. A bac
 
 Every device needs a version of Arx Runa with this check: 0.1.10 and older versions overwrite the cloud.
 
+## Two devices at the same time
+
+There is one list of files in the cloud, and no lock that works with every provider. So Arx Runa checks that a sync doesn't replace the list of another device. Every sync gets a random ID, and the list has the IDs of all syncs that it includes. If the list in the cloud has an ID that this device doesn't know, another device has synced. Arx Runa then asks you to pull the changes first.
+
+It checks this before it uploads your files, and again when they are uploaded, because that can take hours. When you pull, the list from the cloud replaces the one on this computer, and the files that only this computer has are added to it. If two files have the same name, yours is renamed to "(conflicted copy)". A file that you deleted on another device stays deleted, because the list also has the random IDs of everything that was deleted from it. Some other changes are lost in a pull, see issue 5 in [Known Issues](../known-issues.md).
+
+If two devices send their lists within the same few seconds, one list can still replace the other. No files are lost. But the files of one device are missing on the others until that device syncs again and you accept the pull.
+
+Update Arx Runa on all your devices at the same time. Version 0.1.10 and older can't open a list that a newer version has synced, and replace it without asking.
+
 ## Sync sequence
 
 The diagram below shows a complete push and pull cycle, including conflict detection. All blob uploads are randomised in order and parallelised; the manifest backup is uploaded last, after all chunks are confirmed. If the cloud still has an old password or key file, the first two steps described above come before the chunks.
@@ -109,7 +119,7 @@ sequenceDiagram
     Cloud-->>RT: manifest-backup.blob
     RT-->>Sync: temp file
     Sync->>Sync: decrypt manifest backup #45;#62; cloud_counter
-    break cloud_counter #62; local_counter
+    break the list in the cloud has a sync ID that is not known here
         Sync-->>User: CONFLICT - pull first
     end
     break old keys, and not the copy that this device saw last
@@ -148,7 +158,11 @@ sequenceDiagram
     end
     
     note over Sync: Repeat for next batch until all blobs uploaded
-    Sync->>Meta: increment_snapshot_counter() #45;#62; new_counter
+    Sync->>RT: check the header and the manifest backup again
+    break another device has synced or changed the keys meanwhile
+        Sync-->>User: CONFLICT or STOPPED - the list in the cloud isn't replaced
+    end
+    Sync->>Meta: increment_snapshot_counter() #45;#62; new_counter, new sync ID
     Sync->>Meta: set_meta("last_synced_at", now)
     Sync->>Sync: VACUUM INTO temp#59; encrypt with manifest_key
     Sync->>RT: upload_blob(temp, manifest/manifest-backup.blob)

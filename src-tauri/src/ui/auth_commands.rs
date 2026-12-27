@@ -47,7 +47,8 @@ use crate::storage::MetadataStore as _;
 use crate::storage::staging::write_owner_only;
 use crate::storage::vault_ops::flush_epoch_buffer;
 use crate::ui::commands_common::{
-    ProgressChannel, lock_out_sync, rclone_binary_path, require_active_session, sanitise_password,
+    ProgressChannel, lock_out_sync, prepare_opened_vault, rclone_binary_path,
+    require_active_session, sanitise_password,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::{AppState, SessionVaultInfo};
@@ -334,10 +335,7 @@ pub async fn authenticate(
 
     if let Some(db) = state.session_manager.get_metadata_store().await {
         try_build_and_swap_rclone_transport(&state, &db).await;
-        let staging_dir = vault_staging_dir(&vault_id);
-        if let Err(error) = crate::storage::prepare_vault_storage(&db, &staging_dir).await {
-            tracing::warn!(?error, "Failed to prepare vault storage on authenticate");
-        }
+        prepare_opened_vault(&state, &db, &vault_id).await;
     }
 
     *state.active_vault_id.write().await = Some(vault_id.clone());
@@ -494,10 +492,7 @@ pub async fn create_vault(
 
     if let Some(db) = state.session_manager.get_metadata_store().await {
         try_build_and_swap_rclone_transport(&state, &db).await;
-        let staging_dir = vault_staging_dir(&vault_id_str);
-        if let Err(error) = crate::storage::prepare_vault_storage(&db, &staging_dir).await {
-            tracing::warn!(?error, "Failed to prepare vault storage on create_vault");
-        }
+        prepare_opened_vault(&state, &db, &vault_id_str).await;
     }
 
     *state.active_vault_id.write().await = Some(vault_id_str.clone());
@@ -790,13 +785,7 @@ pub async fn recover_vault_with_phrase(
 
     if let Some(db) = state.session_manager.get_metadata_store().await {
         try_build_and_swap_rclone_transport(&state, &db).await;
-        let staging_dir = vault_staging_dir(&vault_id_str);
-        if let Err(error) = crate::storage::prepare_vault_storage(&db, &staging_dir).await {
-            tracing::warn!(
-                ?error,
-                "Failed to prepare vault storage after phrase recovery"
-            );
-        }
+        prepare_opened_vault(&state, &db, &vault_id_str).await;
 
         // Deferred repair: the in-ceremony cloud uploads ran before the real
         // rclone transport was installed, so the cloud may still hold the
@@ -1110,10 +1099,7 @@ async fn post_recovery_setup(
             ),
         }
         try_build_and_swap_rclone_transport(state, &db).await;
-        let staging_dir = vault_staging_dir(vault_id_str);
-        if let Err(error) = crate::storage::prepare_vault_storage(&db, &staging_dir).await {
-            tracing::warn!(?error, "Failed to prepare vault storage after recovery");
-        }
+        prepare_opened_vault(state, &db, vault_id_str).await;
     }
 }
 

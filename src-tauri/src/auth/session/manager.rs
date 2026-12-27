@@ -105,13 +105,23 @@ pub struct OperationGuard {
 #[must_use = "the lock only waits until this is dropped"]
 pub(crate) struct VaultOperation {
     store: Arc<SqlCipherMetadataStore>,
-    _guard: OperationGuard,
+    guard: OperationGuard,
 }
 
 impl VaultOperation {
     /// The vault's database.
     pub(crate) fn store(&self) -> &SqlCipherMetadataStore {
         &self.store
+    }
+
+    /// Keeps the database for longer work. The lock doesn't wait for that.
+    pub(crate) fn into_store(self) -> Arc<SqlCipherMetadataStore> {
+        self.store
+    }
+
+    /// Lets go of the database, so that its file can be replaced. The lock still waits.
+    pub(crate) fn close_store(self) -> OperationGuard {
+        self.guard
     }
 }
 
@@ -471,7 +481,7 @@ impl SessionManager {
         let store = self.get_metadata_store().await;
         Ok(VaultOperation {
             store: store.ok_or(AuthenticationError::SessionNotActive)?,
-            _guard: guard,
+            guard,
         })
     }
 

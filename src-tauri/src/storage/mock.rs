@@ -654,8 +654,8 @@ impl MetadataStore for MockMetadataStore {
                 byte_length: Some(byte_length),
             };
             guard.chunks_by_node.entry(node_id).or_default().push(chunk);
+            guard.epoch_buffer.retain(|entry| entry.node_id != node_id);
         }
-        guard.epoch_buffer.clear();
         Ok(())
     }
 

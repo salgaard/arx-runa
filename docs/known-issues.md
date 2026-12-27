@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 81.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 91.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -24,12 +24,12 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 11 | Two devices that sync at the same moment can overwrite each other | Read | Large |
 | 49 | Backup copies keep the old password until the next sync | Read | Medium |
-| 5 | "Pull & Sync" throws away local changes | Partly tested | Large |
+| 5 | "Pull & Sync" throws away local changes | Read | Large |
 | 4 | Shared files stop working after a new password, new key file or recovery | Tested | Medium |
 | 54 | A file added during "Pull & Sync" can disappear | Read | Medium |
 | 51 | Fetching a vault from the cloud can delete files that haven't been synced | Read | Small |
+| 84 | A full disk during "Pull & Sync" can damage the vault's database | Read | Small |
 
 ### Doesn't work as it should
 
@@ -57,6 +57,8 @@ The most important issues are first, both the groups and the issues in each grou
 | 46 | Three cloud steps haven't been tried on a real cloud | Not tried | Small |
 | 9 | Large photos are read into memory all at once | Read | Small |
 | 73 | A locked vault can still warn that it will lock soon | Read | Small |
+| 82 | Very large vaults may not be backed up | Not tried | Small |
+| 88 | Deleting many files makes the next sync very slow | Read | Small |
 
 ### Security and privacy
 
@@ -68,6 +70,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 59 | Removing the USB drive doesn't lock the vault | Read | Small |
 | 66 | Sleep doesn't lock the vault, and memory can end up on disk | Read | Medium |
 | 60 | Cloud logins can stay on disk after a crash | Read | Medium |
+| 85 | Old lists of files can stay on disk after a crash | Read | Small |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
 | 23 | An old copy in the cloud isn't noticed | Read | Medium |
 | 65 | You can't see who a shared file is from | Read | Medium |
@@ -88,6 +91,10 @@ The most important issues are first, both the groups and the issues in each grou
 | 45 | A vault header that can't be read is replaced | Read | Small |
 | 61 | The command files hold logic that belongs in the backend | Read | Large |
 | 62 | Two test runs at the same time make each other fail | Tested | Small |
+| 83 | A test can fail on a busy computer | Tested | Small |
+| 89 | The tests take seven minutes | Tested | Medium |
+| 90 | A library used on Linux has a known security problem | Read | Small |
+| 87 | Encrypted leftovers can stay in the cloud | Read | Medium |
 | 12 | The database allows more than one primary destination | Read | Small |
 | 20 | The commitment in share packages differs from the paper | Read | Small |
 | 25 | One error type sends its text straight to the window | Read | Small |
@@ -95,7 +102,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 67 | A key file that couldn't be written completely is left behind | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
 
-Numbers 26-37 are [ideas for later](#ideas-for-later).
+Numbers 26-37 and 86 are [ideas for later](#ideas-for-later).
 
 ---
 
@@ -144,25 +151,16 @@ People who already have a share package from you aren't affected.
 
 ### 5. "Pull & Sync" throws away local changes
 
-**What happens:** when another device has synced first, the app offers "Pull & Sync". It replaces the whole local database with the one from the cloud and only keeps files that are waiting to be uploaded. Everything else changed since the last sync is lost, and the dialog doesn't say so:
+**What happens:** when another device has synced first, the app offers "Pull & Sync". It replaces the whole local database with the one from the cloud and only adds the files that this device has and the cloud's list doesn't. Everything else changed since the last sync is lost, and the dialog doesn't say so:
 
 - New contacts, received shares, empty folders and backup destinations.
 - New shares. The other person can still download the file, but the share is gone from your list, so you can't revoke it in the app.
-- Deleted files come back, and revoked shares show as active again.
-- Files that an interrupted sync had already uploaded. They no longer wait on the computer, so they aren't kept, and the cloud's list doesn't have them yet. This happens if another device syncs before you try again. (Read.)
-- With small-file packing turned on (it is off by default), small files that are waiting are lost if you use the "Pull latest" banner. The normal sync saves them first.
+- Deleted files come back, and revoked shares show as active again. If the deletion had already reached the cloud when another device replaced the list at the same moment, the file is on the list again but can't be opened. Deleting it again helps. (Tested.) Until then, backups show a failure. (Read.)
+- Empty files (0 bytes) that haven't been synced. They have no blobs, and the pull only looks at files with blobs. (Read.)
 
-**Why:** `pull_and_reconcile` (`src-tauri/src/ui/sync_commands.rs:733`) swaps the database, and `collect_pending_local_state` (`:242`) only picks files with blobs in `pending/`.
+**Why:** `pull_and_reconcile` (`src-tauri/src/ui/sync_commands.rs`) swaps the database, and `complete_pulled_database` (`src-tauri/src/storage/cloud/pull.rs`) only adds files with blobs to the new one.
 
-Three smaller problems in the same place:
-
-- If putting the waiting files back fails after the swap, they are lost from the list too.
-- Two files can both end up as "(conflicted copy)" with the same name.
-- The comment says missing blobs are downloaded, but they aren't.
-
-**Tested:** only for small files. With one small and one large file waiting, only the large one was kept. The rest was read.
-
-**Suggested fix:** as a first step, save small files before the pull and say in the dialog what will be lost. The full fix is to merge the other tables too, and to do the swap and the merge so that both happen or neither does.
+**Suggested fix:** as a first step, say in the dialog what will be lost. The full fix is to let `complete_pulled_database` merge the other tables too. It works on the downloaded database before the swap, so a failure changes nothing. The list has the IDs of all deleted files and folders (`src-tauri/src/storage/list_history.rs`), so the pull can add empty files and folders, and delete here what was deleted there.
 
 **How to test:** make one change of each kind on device B, sync from A, then use "Pull & Sync" on B and check that each change is still there.
 
@@ -206,16 +204,6 @@ Three smaller problems in the same place:
 
 **How to test:** make the second piece fail and check that no pieces are left when the function returns.
 
-### 11. Two devices that sync at the same moment can overwrite each other
-
-**What happens:** the app reads the counter in the cloud and uploads afterwards. If two devices do this at the same moment, both see the old counter, and the last one wins without a conflict. With many files, that moment can last hours. It also happens when you change the password without a connection and sync later: while the files are uploaded, another device can already fetch the vault with the new password and sync a file. The first device then takes that file off the list in the cloud.
-
-**Where:** `push_vault` (`src-tauri/src/storage/cloud/sync.rs:517-549`).
-
-**Suggested fix:** `push_vault` checks the folder a second time when the files are uploaded, and then sees that the cloud is newer (`ManifestContents::Newer`), but goes on. It can't just report a conflict there: the uploaded files are no longer in `pending`, so "Pull & Sync" would lose them. Keep them in `pending` until the manifest is sent, or let the pull bring them along. Between that check and the upload of the manifest, a few seconds are left. A real lock is hard, because the cloud services work differently.
-
-**How to test:** let a second device sync between the read and the upload in a test cloud.
-
 ### 12. The database allows more than one primary destination
 
 **What happens:** nothing today, because the app checks it. A bug there could give two primary destinations or none.
@@ -236,7 +224,6 @@ None of these change how the app works.
 - `src/storage/cloud/manifest_backup.rs:44` says "SQLCipher plaintext export failed", but the export is encrypted.
 - `src/sharing/cloud.rs:1-7` says files are copied and never decrypted, but they are encrypted again with a new key.
 - `src/storage/cloud/rclone.rs:248`: `cleanup_session_artifacts` promises to clean up and does nothing. The real clean-up is in `destination_session.rs`.
-- `src/ui/sync_commands.rs:728`: the comment on `pull_and_reconcile` says that it fetches missing blobs, but it only fetches the manifest.
 - `src/ui/video_stream.rs:6` says only one chunk is in memory at a time.
 - `benches/crypto_benchmarks.rs:5` says "Bilag C" and means D. Lines 71-93 also copy the data inside the timed part, so the results are slightly too slow.
 
@@ -352,7 +339,7 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 
 **What happens:** you add a file while "Pull & Sync" or "Pull latest" is running. The upload says it worked, but the file isn't in the vault afterwards. The encrypted copy on the computer is deleted the next time the vault is opened. New folders and other changes made in the same seconds are lost too.
 
-**Why:** `pull_and_reconcile` (`src-tauri/src/ui/sync_commands.rs:733`) first notes which files wait to be uploaded, then downloads the cloud's database and replaces the local one. Nothing stops `upload_file` from writing to the old database in between. A sync can't run at the same time, but `migrate_vault` doesn't check for that.
+**Why:** `pull_and_reconcile` (`src-tauri/src/ui/sync_commands.rs`) downloads the cloud's database, adds the files that only this device has, and replaces the local one. Nothing stops `upload_file` from writing to the old database in between. A sync can't run at the same time, but `migrate_vault` doesn't check for that.
 
 **Suggested fix:** make everything that changes the vault wait until the database has been replaced. Call `lock_out_sync` in `migrate_vault` too, or remove the command (issue 13).
 
@@ -390,7 +377,7 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 **Suggested fix:**
 
 - Call `begin_operation` in all long commands, so the automatic lock waits for them. Restart the 15 minutes when they end, and when a video asks for more data.
-- The lock button must still work within seconds. With `begin_operation` alone, it would wait for the whole sync. So let `lock` send a stop signal: key changes are finished first, but sync, backup, upload and download stop between two blobs. `run_until_locked` in the session manager already does this for the check in "Set as Primary", but it stops at once and not between two blobs. rclone stops when its caller does.
+- The lock button must still work within seconds. With `begin_operation` alone, it would wait for the whole sync. So let `lock` send a stop signal: key changes are finished first, but sync, backup, upload and download stop between two blobs. `run_until_locked` in the session manager already does this for the check in "Set as Primary", but it stops at once and not between two blobs. rclone stops when its caller does. "Pull & Sync" needs it too: until its download is done, the database and two keys stay in memory, also after a lock.
 
 **How to test:** use a session with a short time limit and a slow simulated cloud. The sync must finish, and the vault must lock afterwards. Then lock during a sync: the vault must lock within a few seconds, and the next sync must upload the rest.
 
@@ -435,7 +422,7 @@ Smaller points about the structure:
 
 1. `vault_paths` to `platform`, and one function there that writes private files, made from the one in `auth/staging.rs`. Remove `AuthUserStore`.
 2. One function that builds a cloud connection, and one that fetches a vault.
-3. Pull and backup to `storage::cloud`.
+3. The rest of pull and backup to `storage::cloud`. `storage/cloud/pull.rs` already adds the local files to a pulled database.
 4. Receipts, SQL and decryption to `sharing`.
 5. Split `storage/sqlcipher.rs` (2,200 lines without tests) by subject. `storage/sharing.rs` already shows how.
 
@@ -599,6 +586,87 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **How to test:** change the password on one device, and recover the vault with the phrase on another one. The app must say that the cloud wasn't changed.
 
+### 82. Very large vaults may not be backed up
+
+**What happens:** every backup first lists all blobs in its folder. If that takes more than five minutes, it is stopped, and after three tries the backup shows a failure. It would fail at every sync. That could happen with hundreds of thousands of blobs, which is a vault of 1 TB or more, or a smaller one with small chunks.
+
+**Why:** `list_blobs` (`src-tauri/src/storage/cloud/rclone.rs`) has the same time limit as every other rclone call, `operation_timeout_seconds`.
+
+**Suggested fix:** give the listing a limit of its own, or stop it only when nothing arrives any more.
+
+**How to test:** list a folder with 500,000 small files on a real cloud, and measure the time.
+
+### 83. A test can fail on a busy computer
+
+`test_activity_does_not_stop_a_timeout_that_has_begun_to_lock` (`src-tauri/src/auth/session/manager.rs`) sometimes fails when other tests or clippy run at the same time. Alone, it passes. Nothing is wrong with the app.
+
+**Why:** the test's vault locks after 100 milliseconds, and its login file must be made before that. On a busy computer that can take longer. Then the lock doesn't know the file, and the test waits for its removal in vain. With a pause of 150 milliseconds before the file is made known, it always fails like that. **Fix:** make the file before the vault is opened. **Test:** run it while the computer is busy.
+
+### 84. A full disk during "Pull & Sync" can damage the vault's database
+
+**What happens:** "Pull & Sync" renames the downloaded database to the name of the vault's own one. If Windows refuses that, for example because a virus scanner has the file open, the app copies it over the old one instead. If the copy stops halfway, because the disk is full or the app is closed, the vault can't be opened any more on this computer. A complete copy is then in the vault's `staging` folder as `probe-reconcile.db`, but the app doesn't use it.
+
+**Why:** `replace_database` (`src-tauri/src/storage/cloud/pull.rs`) calls `tokio::fs::copy` with the path of the vault's database.
+
+**Suggested fix:** never write into the old file. Try the rename again for this error too, as for a file that is in use. If a copy is really needed, make it next to the old file under another name and rename that.
+
+**How to test:** make the rename fail, and let the copy stop halfway. The vault must still open.
+
+### 85. Old lists of files can stay on disk after a crash
+
+**What happens:** a sync puts copies of the list of files in the vault's `staging` folder for a moment: `manifest-backup-conflict-probe.db` and `manifest-export.db`. If the app is stopped then, they stay there until the next sync. They are encrypted, but a password change doesn't reach them, so until then the old password still opens them and shows the names of all files.
+
+**Why:** `prepare_opened_vault` (`src-tauri/src/ui/commands_common.rs`) only removes the list of a stopped "Pull & Sync" when a vault is opened.
+
+**Suggested fix:** remove these two there as well, with the files that SQLite leaves next to them, and remove the export when a step after it fails.
+
+**How to test:** leave both files in `staging` and open the vault: they must be gone.
+
+### 87. Encrypted leftovers can stay in the cloud
+
+**What happens:** in rare cases, the cloud keeps blobs that no list of files has any more. They take up space, and nothing removes them. The cloud can't read them. Two ways this can happen:
+
+- You delete a file on one device while another device still uploads it. That is possible after a key change, because the list is then sent before the files.
+- With small-file packing turned on, two devices pack the same small file into different blobs. After a "Pull & Sync", only one of them is on the list.
+
+**Why:** each device only deletes the blobs of files that were deleted on it (`replace_queued_deletions` in `src-tauri/src/storage/cloud/pull.rs`). That is on purpose: another device's list can still need a blob that isn't on this one, and deleting it would lose a file.
+
+**Suggested fix:** one clean-up that compares the blobs in the cloud with the list, and only removes those that have been on no list for a long time. It must not remove the files of a device that hasn't sent its list yet. Decide on idea 86 first, because it changes which lists there are.
+
+**How to test:** make a leftover in both ways, and run the clean-up while another device has uploaded files but not its list. Only the leftovers may go.
+
+### 88. Deleting many files makes the next sync very slow
+
+**What happens:** after you delete files, the next sync removes their blobs from the cloud one at a time. A folder of 40 GB has about 10,000 blobs, so that can take hours. No other sync can start meanwhile, and the automatic lock can stop it (issue 58). Nothing is lost: the next sync goes on with the rest.
+
+**Why:** `drain_pending_deletions` (`src-tauri/src/storage/cloud/sync.rs`) starts rclone once for every blob.
+
+**Suggested fix:** delete each batch with one call. rclone can take a list of files (`rclone delete` with `--files-from`). Check first what it reports if only some of them can't be deleted, because those must stay in the queue.
+
+**How to test:** delete a few thousand blobs on a real cloud and measure the time. Also let one of them fail: it must be tried again.
+
+### 89. The tests take seven minutes
+
+**What happens:** `cargo test` for everything takes about seven minutes on the main computer, and it gets longer with every scenario test. That is slow for a check after each change.
+
+**Why:** the scenario tests wait for each other (`ceremony_lock`), because they share a folder, and most of the computer has nothing to do meanwhile.
+
+**Tested:** the same 1,110 backend tests in 14 groups at the same time, each with its own temporary folder, took 50 to 60 seconds.
+
+**Suggested fix:** fix issue 62 first, so that test runs no longer share a folder. Then split the tests over several processes. Fix issue 83 with it, because that test fails when the computer is busy.
+
+**How to test:** the normal command must run all tests, and pass several times in a row.
+
+### 90. A library used on Linux has a known security problem
+
+**What happens:** another program on the same Linux computer can send a strange message that breaks the app's connection to D-Bus, the system that programs on Linux use to talk to each other. At worst, a click to show a file in the file manager gives an error. Files, keys and syncing don't use it.
+
+**Why:** the app gets `zbus` 5.19.0 through `tauri-plugin-opener`. The problem (RUSTSEC-2026-0724) is fixed in `zbus` 6.9.0, but version 2.7.3 of the plugin still needs version 5. `.cargo/audit.toml` ignores the warning, because `cargo audit` would otherwise fail for every pull request.
+
+**Suggested fix:** wait for a version of `tauri-plugin-opener` that uses `zbus` 6.9.0 or newer ([issue 3716](https://github.com/tauri-apps/plugins-workspace/issues/3716) at Tauri). Update it, and remove the warning from `.cargo/audit.toml`.
+
+**How to test:** `cargo audit` passes without the line in `.cargo/audit.toml`, and showing a file in the file manager still works on Linux.
+
 ## Security and privacy improvements
 
 None of these is known to have exposed anyone's files. Some are limits of the design that can be made smaller.
@@ -647,9 +715,9 @@ The setting `p=4` is part of the calculation, but the `argon2` 0.5.3 package run
 
 ### 23. An old copy in the cloud isn't noticed
 
-A sync only stops when the counter in the cloud is higher than the local one (`src-tauri/src/storage/cloud/sync.rs:548`). If the cloud has an older copy than last time, for example after a restore at the provider, it is overwritten without a message.
+A sync only stops when the list in the cloud has a sync that this device doesn't know (`read_manifest_contents` in `src-tauri/src/storage/cloud/folder_check.rs`). If the cloud has an older copy than last time, for example after a restore at the provider, it is overwritten without a message.
 
-**Fix:** save the last counter seen in the cloud and tell the user if it has gone down. **Test:** put an old manifest back in a test cloud and sync.
+**Fix:** save the counter of the last list that this device saw there, and tell the user if the cloud has a lower one. Forget the counter when another storage is chosen (`forget_seen_manifest` in `folder_check.rs`), because that can be an older backup. **Test:** put an old manifest back in a test cloud and sync.
 
 ### 24. Videos, HEIC and TIFF files keep their metadata
 
@@ -705,6 +773,7 @@ A JPEG with stray bytes right after its first two (`FF D8`) is saved unchanged, 
 | 35 | Sharing from OneDrive | Not possible today without an account for the receiver. See `docs/notes/gdrive-onedrive-sharing-feasibility.md`. |
 | 36 | A written manual test | Creating a key file vault, recovery and picking files can't be tested automatically, and no scan replaces trying the app. |
 | 37 | A security test by someone else | Nobody outside the project has tested the app. |
+| 86 | One list of files for each device | Each device only writes its own list in the cloud, and merges the others when it reads them. Then no device can replace the list of another, so the checks for conflicts, "Pull & Sync" and most of issue 5 are no longer needed. It needs rules to merge every table, a new password has to reach all lists, and the cloud could see how many devices there are. Decide this before issue 5 is fixed. |
 
 **Limits that are chosen, not bugs:**
 

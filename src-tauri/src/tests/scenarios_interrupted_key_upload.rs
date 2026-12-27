@@ -183,7 +183,7 @@ impl CloudTransport for CloudThatDisconnects {
 }
 
 /// A password, and the key file that belongs to it.
-type Login = (&'static [u8], Option<PathBuf>);
+pub(super) type Login = (&'static [u8], Option<PathBuf>);
 
 /// Fetches the vault on a new computer, and returns the names of the blobs on its list.
 async fn fetch(
@@ -236,7 +236,10 @@ async fn change_password_until_the_usual_manifest(vault: &VaultOnDisk) {
 
 /// Rotates the key file, and returns the logins from before and after. The new key file takes the place of
 /// the old one, so it can be rotated again.
-async fn rotate(vault: &VaultOnDisk, cloud: &dyn CloudTransport) -> (Login, Login, bool) {
+pub(super) async fn rotate(
+    vault: &VaultOnDisk,
+    cloud: &dyn CloudTransport,
+) -> (Login, Login, bool) {
     let key_file = vault.key_file_path.clone().unwrap();
     let old_key_file = key_file.with_extension("old");
     std::fs::copy(&key_file, &old_key_file).unwrap();
@@ -661,14 +664,14 @@ async fn forget_the_storage(vault: &VaultOnDisk) {
     forget_seen_manifest(&connection).unwrap();
 }
 
-/// Returns whether the blob still waits to be uploaded. A pull only keeps files that do.
+/// Returns whether the blob still waits to be uploaded.
 fn is_waiting(vault: &VaultOnDisk, blob_name: &str) -> bool {
     let pending = vault.directory.join("staging/pending");
     pending.join(format!("{blob_name}.blob")).exists()
 }
 
 /// An old backup becomes the storage of the vault on two devices, and both sync at almost the same time.
-/// The last one gets a conflict, and then its own files must still wait, or a pull would lose them.
+/// The last one gets a conflict, and then its own files must still wait for the next sync.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_conflict_while_old_keys_are_replaced_keeps_the_waiting_files() {
     let _lock = ceremony_lock().await;

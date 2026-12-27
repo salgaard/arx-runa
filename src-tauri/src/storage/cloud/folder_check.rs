@@ -296,8 +296,15 @@ async fn read_manifest_contents(
         Err(SyncError::CloudManifestUnreadable { .. }) => return Ok(ManifestContents::Unreadable),
         Err(error) => return Err(error),
     };
-    let local_counter = read_required_u64_meta(metadata_store, "snapshot_counter").await?;
-    if state.snapshot_counter > local_counter {
+    let is_newer = match &state.history {
+        Some(history) => !metadata_store.list_history().await?.includes(history),
+        // From version 0.1.10 or older.
+        None => {
+            state.snapshot_counter
+                > read_required_u64_meta(metadata_store, "snapshot_counter").await?
+        }
+    };
+    if is_newer {
         return Ok(ManifestContents::Newer(state));
     }
     if let FetchedManifest::Usual { checksum } = &state.manifest {

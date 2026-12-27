@@ -15,5 +15,6 @@ This is useful for anyone trying to understand the reasoning behind the current 
 | [003](003-sub-phase-roadmap-workflow.md) | Sub-Phase Roadmap Workflow | 2026-04-02 | No longer used |
 | [004](004-project-scaffolding.md) | Project Scaffolding | 2026-04-07 | Accepted |
 | [011](011-ipc-error-sanitisation.md) | IPC Error Sanitisation and Redaction | 2026-04-23 | Accepted |
+| [012](012-the-list-of-files-has-a-history.md) | The list of files has a history | 2026-12-27 | Accepted |
 
 Each record covers: the problem being solved, the decision made, the reasons behind it, and the trade-offs accepted.
