@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 91.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 101.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -24,41 +24,46 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 49 | Backup copies keep the old password until the next sync | Read | Medium |
-| 5 | "Pull & Sync" throws away local changes | Read | Large |
-| 4 | Shared files stop working after a new password, new key file or recovery | Tested | Medium |
-| 54 | A file added during "Pull & Sync" can disappear | Read | Medium |
 | 51 | Fetching a vault from the cloud can delete files that haven't been synced | Read | Small |
-| 84 | A full disk during "Pull & Sync" can damage the vault's database | Read | Small |
+| 91 | Trial: sync without overwriting files, on real clouds | Not tried | Medium |
+| 93 | Deleted and replaced files stay readable in the cloud | Tested | Medium |
+| 94 | A vault key of its own, in keyrings that are never overwritten | Read | Large |
+| 95 | Lists of files that are never overwritten, and one way to merge them | Read | Large |
+| 49 | Backup copies keep the old password until the next sync (94 will solve it) | Read | Medium |
+| 5 | "Pull & Sync" throws away local changes (95 will solve it) | Read | Large |
+| 4 | Shared files stop working after a new password, new key file or recovery (94 will solve it) | Tested | Medium |
+| 54 | A file added during "Pull & Sync" can disappear (95 will solve it) | Read | Medium |
+| 84 | A full disk during "Pull & Sync" can damage the vault's database (95 will solve it) | Read | Small |
 
 ### Doesn't work as it should
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
 | 6 | Key file vaults can't be managed from Settings after unlocking | Read | Small |
-| 58 | The automatic lock stops a long sync | Read | Medium |
-| 57 | The OneDrive login stops working after about 90 days | Read | Medium |
-| 2 | After a password change, other devices must fetch the vault again | Read | Large |
-| 70 | Dropped files can end up in another vault | Read | Small |
-| 52 | A fetched vault doesn't use the storage you chose | Read | Medium |
+| 58 | The automatic lock stops a long sync (waits for its review) | Read | Medium |
+| 57 | The OneDrive login stops working after about 90 days (waits for its review) | Read | Medium |
+| 2 | After a password change, other devices must fetch the vault again (94 and 95 will solve it) | Read | Large |
+| 70 | Dropped files can end up in another vault (waits for its review) | Read | Small |
+| 52 | A fetched vault doesn't use the storage you chose (95 will solve it) | Read | Medium |
 | 72 | A backup to a drive that isn't mounted lands on the computer's own disk | Partly tested | Small |
 | 78 | A new backup says "In sync" before anything was copied to it | Partly tested | Small |
+| 99 | Files in a backup that keeps deleted files can't be opened | Read | Medium |
 | 79 | Errors on the Settings page can appear out of sight | Tested | Small |
-| 80 | A recovery says that it worked, also if the cloud refused the vault | Read | Small |
+| 80 | A recovery says that it worked, also if the cloud refused the vault (94 will solve it) | Read | Small |
 | 39 | A vault can be created without choosing a folder | Tested | Small |
 | 76 | Inside a folder, the path shows an ID instead of the folder's name | Tested | Small |
 | 68 | The upload window can stay open after an upload | Read | Small |
 | 74 | HDR photos lose their HDR effect | Read | Medium |
-| 41 | Starting the app twice removes the first one's cloud login | Read | Small |
+| 41 | Starting the app twice removes the first one's cloud login (waits for its review) | Read | Small |
 | 44 | OneDrive still depends on rclone's shared login | Read | Medium |
 | 63 | The "click here to authorize" link does nothing | Partly tested | Small |
 | 8 | Key files aren't detected on macOS | Read | Medium |
 | 50 | Key files aren't detected on a new device | Read | Small |
 | 46 | Three cloud steps haven't been tried on a real cloud | Not tried | Small |
 | 9 | Large photos are read into memory all at once | Read | Small |
-| 73 | A locked vault can still warn that it will lock soon | Read | Small |
+| 73 | A locked vault can still warn that it will lock soon (waits for its review) | Read | Small |
 | 82 | Very large vaults may not be backed up | Not tried | Small |
-| 88 | Deleting many files makes the next sync very slow | Read | Small |
+| 88 | Deleting many files makes the next sync very slow (waits for its review) | Read | Small |
 
 ### Security and privacy
 
@@ -67,20 +72,21 @@ The most important issues are first, both the groups and the issues in each grou
 | 55 | Previewing a shared file writes it unencrypted to disk | Read | Medium |
 | 64 | Revoked and expired shares can stay open | Read | Medium |
 | 15 | Some points that aren't described here | Read | Medium |
-| 59 | Removing the USB drive doesn't lock the vault | Read | Small |
-| 66 | Sleep doesn't lock the vault, and memory can end up on disk | Read | Medium |
-| 60 | Cloud logins can stay on disk after a crash | Read | Medium |
-| 85 | Old lists of files can stay on disk after a crash | Read | Small |
+| 59 | Removing the USB drive doesn't lock the vault (waits for its review) | Read | Small |
+| 66 | Sleep doesn't lock the vault, and memory can end up on disk (waits for its review) | Read | Medium |
+| 60 | Cloud logins can stay on disk after a crash (waits for its review) | Read | Medium |
+| 85 | Old lists of files can stay on disk after a crash (95 will solve it) | Read | Small |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
-| 23 | An old copy in the cloud isn't noticed | Read | Medium |
+| 23 | An old copy in the cloud isn't noticed (95 will solve it) | Read | Medium |
 | 65 | You can't see who a shared file is from | Read | Medium |
 | 19 | Contact fingerprints are short and can't be marked as verified | Read | Medium |
+| 98 | Sharing from Backblaze B2 needs a key for the whole account | Read | Small |
 | 24 | Videos, HEIC and TIFF files keep their metadata | Read | Medium |
 | 69 | Data after the picture in a photo is kept | Read | Small |
 | 75 | Some damaged JPEG files keep their metadata without a warning | Read | Small |
-| 71 | File names can show on the lock screen after "Pull & Sync" | Read | Small |
+| 71 | File names can show on the lock screen after "Pull & Sync" (95 will solve it) | Read | Small |
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
-| 18 | `rclone.conf` is on disk while the vault is open | Read | Large |
+| 18 | `rclone.conf` is on disk while the vault is open (waits for its review) | Read | Large |
 | 22 | The cloud can see the tier and the recovery method | Read | Medium |
 | 21 | Argon2id only uses one processor core | Read | Small |
 
@@ -88,13 +94,14 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 45 | A vault header that can't be read is replaced | Read | Small |
+| 45 | A vault header that can't be read is replaced (94 will solve it) | Read | Small |
 | 61 | The command files hold logic that belongs in the backend | Read | Large |
 | 62 | Two test runs at the same time make each other fail | Tested | Small |
+| 92 | The real cloud tests say "ok" without a login | Tested | Small |
 | 83 | A test can fail on a busy computer | Tested | Small |
 | 89 | The tests take seven minutes | Tested | Medium |
 | 90 | A library used on Linux has a known security problem | Read | Small |
-| 87 | Encrypted leftovers can stay in the cloud | Read | Medium |
+| 87 | Encrypted leftovers can stay in the cloud (95 will solve it) | Read | Medium |
 | 12 | The database allows more than one primary destination | Read | Small |
 | 20 | The commitment in share packages differs from the paper | Read | Small |
 | 25 | One error type sends its text straight to the window | Read | Small |
@@ -102,13 +109,15 @@ The most important issues are first, both the groups and the issues in each grou
 | 67 | A key file that couldn't be written completely is left behind | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
 
-Numbers 26-37 and 86 are [ideas for later](#ideas-for-later).
+Numbers 26-37, 86, 96, 97 and 100 are [ideas for later](#ideas-for-later).
 
 ---
 
 ## Bugs
 
 ### 2. After a password change, other devices must fetch the vault again
+
+**Don't fix this on its own:** issues 94 and 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The app then asks for the new password, and the next sync brings the files of both devices together. So the two buttons below aren't needed.
 
 **What happens:** you use the same vault on two devices and change the password or key file on device A, or recover the vault there. Device B still has the old keys. When B syncs, it is stopped, and the cloud isn't changed. But you can't enter the new password on B, or choose in the app which copy to keep. You have to save the files that you added there lately, delete the vault from B, and fetch it again. If you forget to save them, they are lost. If B has the newest vault instead, for example after a change with version 0.1.10 or older, you have to delete `vault-header.json` in the storage folder by hand. The same goes for A, if B synced new files with the old keys before the change reached the cloud: A is stopped too, and you have to choose.
 
@@ -124,6 +133,8 @@ If the other device hasn't sent everything yet (`KEY_CHANGE_UNFINISHED_ELSEWHERE
 **How to test:** two devices with one shared test cloud, as in `scenarios_two_devices.rs`. After a change on A, use the copy in the cloud on B: B must open with the new password, a file that only B has must be there, and the next sync must work. With a wrong password, nothing may change on B. Then the same with "Keep the one on this computer": the cloud must have B's copy, and A must get the window.
 
 ### 4. Shared files stop working after a new password, new key file or recovery
+
+**Don't fix this on its own:** issue 94 will solve the first two points ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)), because a password change then no longer encrypts the file keys again. Importing a package again and deleting a received share is left after that.
 
 **What happens:**
 
@@ -150,6 +161,8 @@ People who already have a share package from you aren't affected.
 **How to test:** share and receive a file, run each of the three, then open the received file and add a person. Also run them on a vault that is already broken.
 
 ### 5. "Pull & Sync" throws away local changes
+
+**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). Until then, sync before you change something on another device.
 
 **What happens:** when another device has synced first, the app offers "Pull & Sync". It replaces the whole local database with the one from the cloud and only adds the files that this device has and the cloud's list doesn't. Everything else changed since the last sync is lost, and the dialog doesn't say so:
 
@@ -255,6 +268,8 @@ The field itself says "leave blank for app default" (`src/components/destination
 
 ### 41. Starting the app twice removes the first one's cloud login
 
+**Waits for its review:** the open vault (`/design-review 7`). Issues 41, 58, 59, 66, 70 and 73 have one cause: no part of the app owns the open vault. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
+
 **What happens:** if Arx Runa is started while it is already open, the new one deletes the temporary folder with the first one's `rclone.conf`. The first one can then no longer reach the cloud until the vault is locked and opened again.
 
 **Why:** the clean-up at the start (`src-tauri/src/lib.rs`) removes every folder named `arx-runa-` plus 16 characters, without checking that it is left over from a crash. Nothing stops the app from being started twice.
@@ -271,6 +286,8 @@ Google Drive uses a client ID that each user makes, so nobody else can cut off t
 
 ### 45. A vault header that can't be read is replaced
 
+**Don't fix this on its own:** issue 94 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). Nothing is replaced any more, and a device stops when it finds a newer format (rule L10).
+
 Before writing to a storage folder, the app checks which vault is in it (`read_folder_contents` in `src-tauri/src/storage/cloud/folder_check.rs`). If the header there can't be read, the app takes it for a damaged one and replaces it, because that repairs the vault. But it could also belong to another vault, made by a newer version of the app.
 
 There is no newer header format today, so this can't happen yet. **Fix it before the format changes:** stop if the header has an unknown `schema_version`, and only replace it if it isn't valid JSON. **Test:** a header with a higher version must still be there afterwards.
@@ -286,6 +303,8 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 **How to test:** use a test vault without important files, and check afterwards that it can be recovered on another device.
 
 ### 49. Backup copies keep the old password until the next sync
+
+**Don't fix this on its own:** issue 94 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)).
 
 **What happens:** a new password or key file is only sent to the primary storage. Backup destinations still open with the old password until you click Sync, and the app doesn't say so. If you change the password because someone knows it, they can still open a backup copy that they have access to.
 
@@ -321,6 +340,8 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 
 ### 52. A fetched vault doesn't use the storage you chose
 
+**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The storage is then no longer part of the list, so a fetched vault can only use the one that was chosen.
+
 **What happens:** you choose a storage when you fetch a vault on a new device. It is only used for the recovery itself. Afterwards the app uses the primary storage that is saved in the vault. If that one is gone, the app says that the recovery worked, but files can't be opened or synced. This happens when you:
 
 - fetch from a backup destination because the primary storage is lost
@@ -336,6 +357,8 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 **How to test:** fetch a vault from a backup destination while the primary one is unreachable. Files must open, and the next sync must go to the storage that was chosen.
 
 ### 54. A file added during "Pull & Sync" can disappear
+
+**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The database is then never replaced, only changed row by row.
 
 **What happens:** you add a file while "Pull & Sync" or "Pull latest" is running. The upload says it worked, but the file isn't in the vault afterwards. The encrypted copy on the computer is deleted the next time the vault is opened. New folders and other changes made in the same seconds are lost too.
 
@@ -360,6 +383,8 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 
 ### 57. The OneDrive login stops working after about 90 days
 
+**Waits for its review:** the cloud connections (`/design-review 2`). Issues 18, 57, 60 and 88 have one cause: each step makes its own connection, with its own login file. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
+
 **What happens:** about 90 days after you signed in to OneDrive, the app can't reach your files, also if you use it every day. There is no button to sign in again, as there is for Google Drive. The files are still in OneDrive.
 
 **Why:** a [OneDrive login lasts 90 days](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens), and Microsoft gives rclone a new one each time it is used. rclone saves it in `rclone.conf`, but the app deletes that file when the vault is locked and never copies the new login to the vault. Every session starts with the one from the first day. This follows from the code and Microsoft's documentation. Nobody has waited 90 days to see it.
@@ -369,6 +394,8 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 **How to test:** change the login in `rclone.conf` during a session, lock and unlock. The new one must be used.
 
 ### 58. The automatic lock stops a long sync
+
+**Waits for its review:** the open vault (`/design-review 7`). Issues 41, 58, 59, 66, 70 and 73 have one cause: no part of the app owns the open vault. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
 
 **What happens:** the vault locks after 15 minutes without a click, also while it is syncing. The rest of the upload fails, because the cloud login is deleted. A first sync of many files easily takes longer than that. The files aren't lost, and the next sync continues where it stopped. A video that plays for more than 15 minutes is stopped in the same way.
 
@@ -383,6 +410,8 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 
 ### 59. Removing the USB drive doesn't lock the vault
 
+**Waits for its review:** the open vault (`/design-review 7`). Issues 41, 58, 59, 66, 70 and 73 have one cause: no part of the app owns the open vault. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
+
 **What happens:** `docs/how-it-works/unlocking.md` (the text and the diagram) says that a vault with a key file locks at once when the USB drive is removed. It doesn't. The vault stays open until you lock it or 15 minutes have passed.
 
 **Why:** the app sends a `device-event` when a drive is removed, but the only code that listens (`src/auth.rs:98`) is on the login page and ignores it.
@@ -392,6 +421,8 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 **How to test:** unlock with a key file from a simulated drive and remove it. The vault must lock, and it must stay open when another drive is removed.
 
 ### 60. Cloud logins can stay on disk after a crash
+
+**Waits for its review:** the cloud connections (`/design-review 2`). Issues 18, 57, 60 and 88 have one cause: each step makes its own connection, with its own login file. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
 
 **What happens:** besides `rclone.conf`, the app makes files with cloud logins in the vault's `staging` folder: during a backup, a move to another storage, a new Google login and for shared files. If the app stops in the middle, the file stays there until the same step runs again, or for good. The clean-up at the start only looks in the temporary folder.
 
@@ -480,6 +511,8 @@ Smaller points about the structure:
 
 ### 66. Sleep doesn't lock the vault, and memory can end up on disk
 
+**Waits for its review:** the open vault (`/design-review 7`). Issues 41, 58, 59, 66, 70 and 73 have one cause: no part of the app owns the open vault. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
+
 **What happens:** the vault stays open when the computer goes to sleep. If the computer hibernates, everything in memory is saved to disk, also the keys. Decrypted files can be saved to disk without that, because the system may move memory to the disk when it runs low. The app doesn't write any of this itself.
 
 **Why:** nothing in the app listens for sleep. Only the keys are locked in memory (`src-tauri/src/memory/secure_buffer.rs`), and that lock doesn't cover hibernation. Large files can't be locked the same way, because systems limit how much memory a program may lock.
@@ -504,6 +537,8 @@ If the drive is full or is removed while a new key file is written, the unfinish
 
 ### 70. Dropped files can end up in another vault
 
+**Waits for its review:** the open vault (`/design-review 7`). Issues 41, 58, 59, 66, 70 and 73 have one cause: no part of the app owns the open vault. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
+
 **What happens:** you drop several files on the window, and the vault is locked while they are being uploaded. If you then open another vault, the files that are left are saved there instead. It only happens to files that go to the top level.
 
 **Why:** `upload_dropped_paths` (`src/vault.rs`) uploads one file at a time and doesn't check that the same vault is still open. The `upload_file` command saves to the vault that is open at that moment.
@@ -525,6 +560,8 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 **How to test:** fill a backup, empty the folder and sync. Nothing may be written there before the user has said so. `test_backup_that_was_emptied_is_filled_but_a_missing_drive_is_not` expects the opposite today.
 
 ### 73. A locked vault can still warn that it will lock soon
+
+**Waits for its review:** the open vault (`/design-review 7`). Issues 41, 58, 59, 66, 70 and 73 have one cause: no part of the app owns the open vault. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
 
 **What happens:** you click Lock while a password or key file change is running, or click something else while the lock waits for it. About 14 minutes later, the lock screen says "Session locks in 1m 0s due to inactivity". The vault is locked, so only the message is wrong.
 
@@ -578,6 +615,8 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 ### 80. A recovery says that it worked, also if the cloud refused the vault
 
+**Don't fix this on its own:** issue 94 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The cloud can't refuse a recovery any more.
+
 **What happens:** you change the password on device A, and then recover the vault with the phrase on device B. The vault on B opens, and the app says "Vault recovered successfully". But the cloud keeps the copy from A, and nothing says so until you sync. Until then, you may think that the files you added on B are in the cloud.
 
 **Why:** `recover_vault_with_phrase` (`src-tauri/src/ui/auth_commands.rs`) only writes the error of the sync after the recovery to the log, because the next sync would normally repair it. But `KeysChangedElsewhere`, `KeyChangeUnfinishedElsewhere` and `OldKeysSyncedElsewhere` stay until the user has chosen a copy.
@@ -604,6 +643,8 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 ### 84. A full disk during "Pull & Sync" can damage the vault's database
 
+**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The database is then never replaced.
+
 **What happens:** "Pull & Sync" renames the downloaded database to the name of the vault's own one. If Windows refuses that, for example because a virus scanner has the file open, the app copies it over the old one instead. If the copy stops halfway, because the disk is full or the app is closed, the vault can't be opened any more on this computer. A complete copy is then in the vault's `staging` folder as `probe-reconcile.db`, but the app doesn't use it.
 
 **Why:** `replace_database` (`src-tauri/src/storage/cloud/pull.rs`) calls `tokio::fs::copy` with the path of the vault's database.
@@ -613,6 +654,8 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 **How to test:** make the rename fail, and let the copy stop halfway. The vault must still open.
 
 ### 85. Old lists of files can stay on disk after a crash
+
+**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). A list is then made in memory, and never saved on disk.
 
 **What happens:** a sync puts copies of the list of files in the vault's `staging` folder for a moment: `manifest-backup-conflict-probe.db` and `manifest-export.db`. If the app is stopped then, they stay there until the next sync. They are encrypted, but a password change doesn't reach them, so until then the old password still opens them and shows the names of all files.
 
@@ -624,6 +667,8 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 ### 87. Encrypted leftovers can stay in the cloud
 
+**Don't fix this on its own:** issue 95 will solve the two ways below ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). What is left: a device uploads a blob and is lost before it sends its list. Then nobody knows the blob. Make this issue smaller when 95 is done.
+
 **What happens:** in rare cases, the cloud keeps blobs that no list of files has any more. They take up space, and nothing removes them. The cloud can't read them. Two ways this can happen:
 
 - You delete a file on one device while another device still uploads it. That is possible after a key change, because the list is then sent before the files.
@@ -631,11 +676,13 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **Why:** each device only deletes the blobs of files that were deleted on it (`replace_queued_deletions` in `src-tauri/src/storage/cloud/pull.rs`). That is on purpose: another device's list can still need a blob that isn't on this one, and deleting it would lose a file.
 
-**Suggested fix:** one clean-up that compares the blobs in the cloud with the list, and only removes those that have been on no list for a long time. It must not remove the files of a device that hasn't sent its list yet. Decide on idea 86 first, because it changes which lists there are.
+**Suggested fix:** one clean-up that compares the blobs in the cloud with the list, and only removes those that have been on no list for a long time. It must not remove the files of a device that hasn't sent its list yet.
 
 **How to test:** make a leftover in both ways, and run the clean-up while another device has uploaded files but not its list. Only the leftovers may go.
 
 ### 88. Deleting many files makes the next sync very slow
+
+**Waits for its review:** the cloud connections (`/design-review 2`). Issues 18, 57, 60 and 88 have one cause: each step makes its own connection, with its own login file. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
 
 **What happens:** after you delete files, the next sync removes their blobs from the cloud one at a time. A folder of 40 GB has about 10,000 blobs, so that can take hours. No other sync can start meanwhile, and the automatic lock can stop it (issue 58). Nothing is lost: the next sync goes on with the rest.
 
@@ -667,6 +714,117 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **How to test:** `cargo audit` passes without the line in `.cargo/audit.toml`, and showing a file in the file manager still works on Linux.
 
+### 91. Trial: sync without overwriting files, on real clouds
+
+**What it is:** the first step of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). It shows on real clouds what the simulation (`src-tauri/tests/sync-simulation/sync_simulation.py`) can only assume. Issues 94 and 95 must wait for it.
+
+**What it tests**, on Backblaze B2, Google Drive and OneDrive, with the rclone version of the releases (`RCLONE_VERSION` in `release.yml`), because an earlier check used a newer one:
+
+1. Two devices sync at the same moment for several minutes, are stopped at random, and change the password. The checks are the same as in the simulation.
+2. How long it takes until a new file is listed, measured a few hundred times. Rule K8 needs that number. Until it is known, the waiting time is one hour.
+3. A vault with 100,000 files of three blobs: the time, memory and size of one sync after one change, with real encryption and SQLCipher.
+4. Deleting for good. On OneDrive, first delete a file the normal way and check that the trash gets bigger. The earlier check left that out.
+
+**The design doesn't work** if one of these happens. Then the user chooses again:
+
+- One of the checks of the simulation fails.
+- A file that was listed once is missing in a later listing, although nobody removed it, or it takes longer than an hour until a new one is listed.
+- A list or keyring that was deleted for good can still be read.
+- The sync in point 3 takes more than a minute at 20 Mbit/s, or more than 500 MB of memory. Then the small files with only the changes (idea 97) must be part of the design from the start.
+
+**What the user must do:** load the login variables in a terminal, as described in `docs/guides/development.md`, and start the trial with one command. The rest runs by itself, in folders with random names that it removes afterwards.
+
+**Afterwards:** the code of the trial is thrown away. Its result goes in the decision record, under "Result of the trial".
+
+### 92. The real cloud tests say "ok" without a login
+
+**What happens:** the six tests in `src-tauri/src/tests/scenarios_real_cloud.rs` pass when no login is set, without testing anything. So "all tests pass" doesn't say whether they ran. That is always the case on GitHub, and on this computer too if you forget to load `.env.test`.
+
+**Why:** each test starts with `let Some(creds) = … else { return; };`, and a test that returns has passed.
+
+**Tested:** without the variables, all six said "ok" in 0.01 seconds. With them, they pass on the real clouds.
+
+**Suggested fix:** mark them with `#[ignore = "needs a login, see docs/guides/development.md"]`, so a normal run shows them as "ignored". When they are started on purpose (`cargo test -p arx-runa-tauri real_cloud -- --ignored`), a missing login must be an error that names the variable. Change `docs/guides/development.md` too. The tests should also print the version of rclone, because the one on a developer's computer can be newer than the one in the releases.
+
+**How to test:** a normal run must show six ignored tests. With `--ignored` and without the variables, they must fail. With them, they must pass.
+
+### 93. Deleted and replaced files stay readable in the cloud
+
+**What happens:** the app deletes and replaces files in the cloud, but the provider keeps the old ones:
+
+| Cloud | Replaced files | Deleted files |
+|---|---|---|
+| Backblaze B2 | forever | forever, only hidden |
+| Google Drive | 30 days or 100 versions | 30 days in the trash |
+| OneDrive | the last 25 versions (private accounts) | 30 days in the trash (93 for work or school) |
+
+After a password change, the old header and the old list of files are still there. Somebody who knows the old password and can read the cloud folder can open them, see all file names, and open every file from before the change that is still in the cloud. On B2, old lists and deleted blobs also take up space that the user pays for.
+
+**Why:** `delete_blob` (`src-tauri/src/storage/cloud/rclone.rs`) calls `rclone deletefile` without the options that delete for good, and nothing removes old versions.
+
+**Tested:** on B2, a file that was deleted the way the app does it could still be read.
+
+**Until it's fixed:** if somebody knows your password, make a new vault, move your files to it, and delete the folder of the old one, also from the trash and the old versions at the provider. On B2, you can set the bucket to keep only the last version.
+
+**Suggested fix:** [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), rules D1 to D4. This part works without the others:
+
+- Two functions instead of one: delete for good (B2 and OneDrive `hard_delete`, Google Drive `use_trash=false`), and move to the trash. Blobs go to the trash.
+- On B2, remove blobs for good that were hidden more than 30 days ago. The app already talks to B2 directly (`src-tauri/src/sharing/b2_api.rs`). `b2_list_file_versions` shows when a file was hidden, and works with a key for one bucket. Only in the vault's own folder, with the time of B2, and at most once a day. Old versions of files that were replaced go too, until 94 and 95 no longer replace any.
+- Never call `rclone cleanup`: on Google Drive it empties the user's whole trash.
+
+Issues 94 and 95 then use the first function for keyrings and lists. A folder on the computer and S3-compatible storages have no trash. If an S3 bucket keeps versions, the app can't change that, so say it in `docs/guides`.
+
+**How to test:** one test for each rule. With a mock B2: a blob that was hidden 31 days ago goes, one of 29 days stays, one that was uploaded again stays, and so does everything outside the vault's folder. On the real clouds: a file that was deleted for good can't be read or listed any more, and a deleted blob is in the trash.
+
+### 94. A vault key of its own, in keyrings that are never overwritten
+
+**What happens today:** the password makes the keys that encrypt everything. So a new password encrypts all file keys and the list again. Other devices are locked out (issue 2), shares stop working (issue 4), backups keep the old password (issue 49), and a recovery can be refused without a message (issue 80).
+
+**What to build:** the part "Keys" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules K1 to K13, and F1 to F3 for the keyrings in backups. The trial (issue 91) and issue 93 must be done first. It works without issue 95: the one list that there is now is then encrypted with the newest vault key.
+
+- A random vault key, and a new one for each password change. File keys are no longer encrypted with something that a password change touches.
+- A keyring with all keys so far, locked with the password (and the key file on the USB drive), and a second time with the recovery phrase. It replaces `vault-header.json`. The decision has a table of what goes in and where the rest goes.
+- A password change asks for the 24 words, as it does now. Without them the old phrase stops working. The window says so clearly, and offers a new phrase right away. After two password changes at the same moment, it always does (K13).
+- The rule for keyrings: read all, write one that has everything, remove the others. Issue 95 needs the same one for lists. So build it once, in `storage`, and let `auth` only say what a keyring has. The waiting (K1 and K8) belongs to keyrings alone.
+- A window that asks for the new password when it was changed on another device, and for both if two were changed at the same moment.
+- When a device waits before it syncs, the window says why: the password was changed on another device and must be typed here (K1), or the keyring isn't in the cloud, and another device may have changed it (K8).
+- A password change sends the keyring to the vault's storage and all backups of this device, and starts a sync there. The window names the backups that still open with the old password, also those that another device updates.
+- After a password change, the window also says that someone who knows the old password must lose their access to the cloud folder. Otherwise they can still put faked files in it (see the consequences in the decision).
+
+**Decide first** with `/interactive-design`:
+
+- **The exact format of the keyring:** how the password and the phrase lock it, and how each vault key proves it (K12). Try to use only what the app already uses today. Issues 22 and 38 are about what can be read without the password.
+- **What the window offers if a keyring stops the sync and nobody knows its password.** It can be a fake by someone with an old password, or the user has forgotten it. If it is a fake and somebody types the old password, the attacker can read everything new. Refusing every password that was replaced isn't enough as a rule: adding a phrase also makes a new vault key, but keeps the password (K13).
+- How the local database is locked.
+
+Then check it as the decision describes under "How the keyring is checked": the list of attacks before it is built, a test for each of them, and at the end a new session that tries to break it.
+
+**How to test:** a scenario test for each of the rules K1 to K11, with the same steps as the situation in the simulation, and the check that fails there when the rule is broken. For K12, put faked keyrings in the cloud: one with a vault key of its own that says that it replaces all others, a real one in which one byte was changed, and one with the readable part of one keyring and the locked part of another. A device that has the vault must ignore them without asking for a password, and a new device must refuse them, with the password and with the phrase. Also one that was made with an old password, and says that it has all keys but can only prove the old ones: a device with the newest key must ignore it. A device that was off during the password change asks for the new password once, opens the real keyring with it, and ignores the fake after that. For K4: copy a computer, and change the password on both at the same moment. Files from both must still open. For K11: a device that has seen a keyring in the folder must not ask before the waiting time is over. For K13: after a password change with the 24 words, the phrase opens the vault. After one without them, it doesn't, and the window says so. A phrase that was added on one device works after the other ones have synced. After two password changes at the same moment, no phrase works, and the window offers a new one. For F1 to F3: a backup gets the new keyring without waiting, also if its drive was connected days later, and nothing is written to a backup that was filled and is now empty.
+
+Also: a file that was shared before the change opens afterwards, and the phrase opens files from before two password changes. Update the invariants 9, 14, 18 and 19, `docs/how-it-works`, the glossary and `.claude/rules`.
+
+### 95. Lists of files that are never overwritten, and one way to merge them
+
+**What happens today:** all devices share one list, and each sync replaces it. So "Pull & Sync" has to exchange the whole database, and loses what it doesn't know about (issues 5, 23, 52, 54, 71, 84, 85 and 87).
+
+**What to build:** the parts "Lists and blobs" and "Merging" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules L1 to L12 and M1 to M9, and F1 to F3 for the lists in backups. Issues 94 and 99 must be done first. If it is too much for one session, build it in this order. Each step works on its own:
+
+1. **Versions and merging in the database:** a version for each field, marks for deleted files and revoked shares, and one function that merges rows into any table. "Pull & Sync" uses it instead of exchanging the database.
+2. **Lists with new names:** the sync reads all, merges, writes one and removes the others, with the part that issue 94 built for keyrings. Don't build it a second time. "Pull & Sync", the checks for conflicts and the history from Decision-012 go away.
+3. **Backups** (L11 and F1 to F3): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again.
+
+**How to test:** a scenario test for each of the rules L1 to L12 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. For L12, let a blob never show up in the mock cloud: its copy must stay on the device, and it must be sent again. For M5, pack two files together and delete one on each device. After the first deletion the other file must still open, and after both devices have synced, the key must be gone. For F1, sync a file to the vault's storage and let its upload to the backup fail: the list in the backup must not have the file. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. Update the invariants 10 and 20 and `.claude/rules`.
+
+### 99. Files in a backup that keeps deleted files can't be opened
+
+**What happens:** a backup in the mode "Accumulating — retain deleted files" keeps the encrypted contents of files that you delete. But each backup also gets the newest list of files, and a deleted file isn't on that any more. The list had the only key to it. So the contents are kept, but nobody can open them, and the app doesn't say so. `docs/use-cases/use-case-5-multi-destination-backup.md` says that such a file can be restored by hand.
+
+**Why:** `sync_backup` (`src-tauri/src/ui/sync_commands.rs`) sends the same list to both kinds of backup, and deleting a file removes its key from the database.
+
+**Suggested fix:** remove the mode (chosen on 27 December 2026). Rule M5 of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md) makes sure that the key of a deleted file is gone, so the mode can't do what it promises. All backups then work like "Mirror", so the choice disappears from the window, the database and `docs/use-cases`. A backup that had the mode loses the contents of deleted files at its next sync. Nobody could open them.
+
+**How to test:** delete a file and sync a backup: its blobs must be gone there too. A vault with a backup in the old mode must still open and sync.
+
 ## Security and privacy improvements
 
 None of these is known to have exposed anyone's files. Some are limits of the design that can be made smaller.
@@ -684,6 +842,8 @@ When you open a file, its contents are sent to the window as base64 text in a no
 **Test:** open a file, lock the vault, and look for known text from the file in a memory dump, with the tools in `docs/notes/zero-trace-forensic-tools.md`.
 
 ### 18. `rclone.conf` is on disk while the vault is open
+
+**Waits for its review:** the cloud connections (`/design-review 2`). Issues 18, 57, 60 and 88 have one cause: each step makes its own connection, with its own login file. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
 
 The login for the cloud is in a file while the vault is open. It is in a randomly named temporary folder that only you can read, it is deleted when the vault is locked, and leftovers from a crash are deleted at the next start. Backups and shared files use other files, see issue 60.
 
@@ -714,6 +874,8 @@ The setting `p=4` is part of the calculation, but the `argon2` 0.5.3 package run
 **Fix:** always have the same number of recovery slots, filled with random data when unused, and without a method name. The tier can't be hidden as easily, because the app needs it to know what to ask for. **Test:** headers with and without a phrase must look alike.
 
 ### 23. An old copy in the cloud isn't noticed
+
+**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). An older list is then merged like any other, so it can't replace anything. The app won't tell the user, because nothing is lost.
 
 A sync only stops when the list in the cloud has a sync that this device doesn't know (`read_manifest_contents` in `src-tauri/src/storage/cloud/folder_check.rs`). If the cloud has an older copy than last time, for example after a restore at the provider, it is overwritten without a message.
 
@@ -747,6 +909,8 @@ Some phones and cameras store more after the picture in a JPEG, for example a se
 
 ### 71. File names can show on the lock screen after "Pull & Sync"
 
+**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). There is no such message any more.
+
 If the vault is locked while "Pull & Sync" is running and some files got a new name because of a conflict, a message with their names is shown for four seconds, also when the vault is locked.
 
 **Why:** `pull_and_reconcile_then_sync` (`src/state/sync_context.rs`) doesn't check that the vault is still open. **Fix:** leave out the names if it isn't, as `warn_about_kept_metadata` (`src/vault.rs`) does. **Test:** lock the vault before the answer arrives, and check the message.
@@ -756,6 +920,12 @@ If the vault is locked while "Pull & Sync" is running and some files got a new n
 A JPEG with stray bytes right after its first two (`FF D8`) is saved unchanged, with its location data, and the app doesn't say so. Many programs skip such bytes and still show the photo, so it isn't clear that anything is wrong with it. It is rare.
 
 **Why:** `is_image_magic` (`src-tauri/src/storage/pipeline/exif.rs`) only takes a file for a JPEG if it starts with `FF D8 FF`. That keeps the warning away from other files that happen to start with `FF D8`. **Fix:** treat a file that starts with `FF D8` as a photo that can't be read if its name also ends in `.jpg` or `.jpeg`. **Test:** a photo with stray bytes there must give the warning, and another kind of file with the same two bytes must not.
+
+### 98. Sharing from Backblaze B2 needs a key for the whole account
+
+When you connect Backblaze B2, the window says where to make a key, but not which rights it needs. With a key for one bucket, everything works except sharing. For a share, the app makes a new key (`src-tauri/src/sharing/b2_api.rs`), and that needs the right `writeKeys`. Backblaze [says](https://www.backblaze.com/docs/cloud-storage-application-key-capabilities) that this right gives full access to the account. So whoever wants to share has to give the app more than the folder of the vault, and the hint about `writeKeys` is only in the error of the backend.
+
+**Fix:** say in the window which key to make: one for a single bucket if you don't share, and what the other one can do if you do. Look for a way to share without `writeKeys` in the review of sharing. **Test:** with a key for one bucket on a real cloud, sharing must say what is missing, and everything else must work.
 
 ## Ideas for later
 
@@ -772,8 +942,11 @@ A JPEG with stray bytes right after its first two (`FF D8`) is saved unchanged, 
 | 34 | Shares that update | Today a share is a copy from the moment it was made. |
 | 35 | Sharing from OneDrive | Not possible today without an account for the receiver. See `docs/notes/gdrive-onedrive-sharing-feasibility.md`. |
 | 36 | A written manual test | Creating a key file vault, recovery and picking files can't be tested automatically, and no scan replaces trying the app. |
-| 37 | A security test by someone else | Nobody outside the project has tested the app. |
-| 86 | One list of files for each device | Each device only writes its own list in the cloud, and merges the others when it reads them. Then no device can replace the list of another, so the checks for conflicts, "Pull & Sync" and most of issue 5 are no longer needed. It needs rules to merge every table, a new password has to reach all lists, and the cloud could see how many devices there are. Decide this before issue 5 is fixed. |
+| 37 | A security test by someone else | Nobody outside the project has tested the app. Until then, we check the keyring of issue 94 ourselves, see Decision-013. |
+| 86 | One list of files for each device | Decided: not this, but lists that are never overwritten. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). |
+| 96 | Encrypt everything again | For when somebody else knows the password and may have copied the old lists. New keys for all files, and every file is uploaded again. Builds on idea 29 and issue 94. |
+| 97 | Send only the changes in a sync | Makes syncs of very large vaults faster. The simulation of it found no mistakes, but each device must remember what it has sent. Lists already say whether they are complete (rule L10 in Decision-013), so it can be added later. |
+| 100 | Recently deleted | Decided on 27 December 2026: not this. Deleted means deleted (rules M4 and M5 in Decision-013). |
 
 **Limits that are chosen, not bugs:**
 

@@ -40,18 +40,24 @@ Don't judge it by its number of lines: more code can be the better design.
 
 ## Areas
 
-Do 1 first: the others depend on it. 2, 3 and 4 don't depend on each other. 5 and 6 come last. The review of the whole can change this list.
+The whole app was reviewed on December 27, 2026: [Decision-013](../../../docs/architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). What is left, in this order:
 
-**1. Sync, backups, keys and locking**
+1. **Area 7**, before issue 94 is built, because that changes who holds the keys.
+2. **Area 2.**
+3. **Area 4:** decide after issue 94 if it needs a review.
+
+Area 1 is decided. Areas 3, 5 and 6 need no review of their own. A new review of the whole can change this list.
+
+**1. Sync, backups, keys and locking** (decided: Decision-013. Only review it again if its trial fails)
 - Code: `src-tauri/src/storage/cloud` (without `wizard.rs`, `rclone*.rs` and `destination_session.rs`), `list_history.rs`, `schema.rs` and `sqlcipher.rs` in `src-tauri/src/storage`, and `src-tauri/src/auth`, `crypto` and `memory`
 - Pull requests: #61, #64, #66, #68, #70, #72, #73, and the one that fixed known issue 11
 - These belong together: most fixes to sync since December 20 also changed the code for keys.
-- One of your designs must be idea 86 in `docs/known-issues.md`: one list of files for each device.
 - Hard cases: two devices sync at the same moment, the app stops at any step of a sync or a key change, the password changes while another device is offline, an old backup is restored, a device is away for a year, 100,000 files, the lock comes during long work, the key file is gone, the phrase is used on another device
 
 **2. Connecting a cloud**
 - Code: `wizard.rs`, `rclone*.rs` and `destination_session.rs` in `src-tauri/src/storage/cloud`, `src-tauri/src/ui/destination_commands.rs`, `src/cloud_setup.rs`, `src/destinations.rs`
 - Pull requests: #60, #61, #70, #72
+- Start from known issues 18, 57, 60 and 88, and `docs/notes/rclone-in-memory-daemon.md`.
 - Hard cases: the login expires, the user stops halfway, the folder has another vault, the storage changes during a sync, a new provider is added
 
 **3. Adding, packing, opening and deleting files, and photo metadata**
@@ -76,6 +82,12 @@ Do 1 first: the others depend on it. 2, 3 and 4 don't depend on each other. 5 an
 - Start from known issues 62, 83 and 89. Which tests check the same thing, or a design that is gone? Which rules contradict each other or are out of date?
 - Hard cases: a new session without any background, two sessions at once, a failed release
 
+**7. The open vault:** what exists from unlocking until locking, and who owns it
+- Code: `src-tauri/src/auth/session`, `src-tauri/src/auth/device_monitor`, `state.rs`, `commands_common.rs` and the lock and unlock commands in `src-tauri/src/ui`, the start and the closing of the window in `src-tauri/src/lib.rs`, and `src/state`
+- Pull requests: #61, #64, #70, #72, #74
+- Start from known issues 41, 58, 59, 66, 70 and 73. It must fit the rules for keys in Decision-013.
+- Hard cases: each of the ways to lock (the button, the timer, closing the window, sleep, removing the USB drive) during each long action, another vault is opened while something still runs, the app is started twice, the app crashes
+
 ## Review the whole app
 
 Read for the connections, not every line. Of the window (`src`), only its calls to the backend matter here. Do read the command files (`src-tauri/src/ui`): parts of many flows are still in them (known issue 61).
@@ -84,7 +96,7 @@ Read for the connections, not every line. Of the window (`src`), only its calls 
 2. **Sketch the whole app** from the goals and the problems alone, before you read the code: which data there is, where each piece is stored, which part may change it, and in which order.
 3. **Follow each flow through all the parts it touches**: create a vault, add a file, sync, "Pull & Sync", change the password, recover with the phrase, share a file, lock. Write down what each step reads and saves.
 4. **Look for what only shows from above**: one problem solved in several places, data that more than one part changes, a part that must know how another one works inside, and steps that are only right in one order.
-5. **Compare** your sketch with the app as it is. If decisions on single areas exist already, check that they fit together.
+5. **Compare** your sketch with the app as it is. If decisions on single areas exist already, check that they fit together. Then test your design as described below.
 
 Report as below, and add which areas need a review in depth, in which order, and which don't. Change the split if a problem runs through it.
 
@@ -96,9 +108,16 @@ Read the decision about the whole app first (`docs/architecture-decisions/`). If
 2. **Sketch a design that solves them all together**, from the goals and the problems alone. Do it before you read how they were solved, so that the current code doesn't decide your answer.
 3. **See how each problem was solved, and judge it.** Read the commit, its tests and the code as it is now. Does it solve the cause or the symptom? Is it still needed? Does another fix do nearly the same?
 4. **Judge the whole.** Explain in plain sentences how the area works now. If that is hard, that is a finding. List every other mechanism (saved values, extra files, checks, special cases) and why it is there. Good fixes can still be a bad design together.
-5. **Compare the designs.** Improve your sketch with what you have learned. Where the best design is in doubt, make two or three that really differ. Test each one, and the current one, against every problem from step 1, step by step, and say where it fails.
+5. **Compare the designs.** Improve your sketch with what you have learned. Where the best design is in doubt, make two or three that really differ. Test each one, and the current one, against every problem from step 1, step by step, and say where it fails. Then test it as described below.
 
 Read the code itself: comments and docs can be wrong. Look up what libraries and cloud services can do instead of relying on memory.
+
+## Test the design
+
+Before you recommend it:
+
+- **Attack it.** What can a cloud provider do that cheats: make files of its own, change or swap them, or bring old ones back? What can someone with an old password do, or with the computer while the vault is locked? Say what is possible that wasn't before.
+- **Simulate it, if files or keys can be lost.** Several devices or actions run at the same time, everything can stop at every step, and the checks run after every step. Break each rule on purpose: if no check notices, the simulation says nothing about that rule. `src-tauri/tests/sync-simulation/sync_simulation.py` is an example.
 
 ## Report
 
