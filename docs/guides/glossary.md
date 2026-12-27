@@ -15,6 +15,7 @@ In cloud storage (Google Drive, Backblaze B2, S3, etc.) a vault appears as a con
   vault-header.json        <- plaintext JSON (public parameters)
   manifest/
     manifest-backup.blob   <- encrypted manifest backup
+    manifest-backup-<id>.blob <- the same with new keys, only during a key change
   vault/
     <uuid>.blob            <- encrypted file chunks (flat, no structure)
   shared/                  <- reserved for file sharing (Phase 5)
@@ -58,6 +59,8 @@ The manifest records, for each file:
 - `snapshot_counter` for sync conflict detection
 
 The local SQLCipher database is encrypted with `sqlcipher_key` (derived from `master_key` via HKDF). The cloud backup (`manifest-backup.blob`) is separately encrypted with `manifest_key` (also derived from `master_key` via HKDF). The cloud never sees manifest contents in plaintext.
+
+While the password or key file changes, the cloud also has a **next manifest**: the backup with the new keys, as `manifest/manifest-backup-<id>.blob`. It makes sure that the copy in the cloud opens if the upload is interrupted, and it is removed when everything is there. See [What the Cloud Sees](../how-it-works/cloud-sync.md#the-vault-header-in-the-cloud).
 
 ---
 

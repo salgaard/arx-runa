@@ -11,6 +11,7 @@ Your cloud storage holds a flat directory of encrypted blobs, a vault header fil
   vault-header.json               -- public parameters only, no key material
   manifest/
     manifest-backup.blob          -- encrypted SQLCipher export
+    manifest-backup-<id>.blob     -- the same with new keys, only while you change your password or key file
   vault/
     <uuid>.blob                   -- your encrypted file chunks
 ```
@@ -29,6 +30,7 @@ An observer with full read access to your cloud storage can see:
 | Upload and download timing | When you are active; upload order is randomised, so which blobs belong to the same file cannot be inferred from timing alone |
 | `vault-header.json` contents | Only public parameters needed to re-derive keys: the Argon2id salt, memory settings, and a BLAKE3 fingerprint of your USB key file — no key material, no decryptable content |
 | `manifest/manifest-backup.blob` | That a manifest backup exists; the content is AEAD-encrypted and unreadable without your master key |
+| `manifest/manifest-backup-<id>.blob` | That a change of the password or key file is being uploaded, or was interrupted; the content is encrypted in the same way, and the id is made from the public salt |
 | File names, folder structure, file content | Nothing — all of this lives inside encrypted ciphertext |
 
 The one thing the cloud does learn is a lower bound on how much data you have — blob count multiplied by 4 MiB. This is inherent to any cloud backup system and cannot be hidden without far more complex techniques.
@@ -57,7 +59,9 @@ One file in the cloud is intentionally readable before you authenticate: `vault-
 
 Storing the header in the cloud is what makes new-device recovery possible without any server on Arx Runa's side. See [Recovery: If You Lose Your Key](recovery.md) for the full flow.
 
-If the upload fails while you change your password or key file, the change still counts on this computer, and the app asks you to sync to update the cloud. Until then, you can't fetch the vault on another device with the new password or key file.
+If the upload fails while you change your password or key file, the change still counts on this computer, and the app asks you to sync to update the cloud. Until then, the copy in the cloud opens with either the old or the new password or key file, depending on how far the upload came. So if you lose this computer before the sync, try both.
+
+That works because the header and the list of files must fit each other, and only one file can be replaced at a time. Arx Runa first uploads the new list under a name of its own, `manifest-backup-<id>.blob`. Then it replaces the header, then the usual list, and last it removes the extra file. A device that fetches the vault uses the extra file if the usual list doesn't fit the header. Backups get a new password or key file in the same order, with the next sync.
 
 A new password or key file also replaces the list of files in the cloud. So if another device has synced files that this one doesn't have yet, Arx Runa refuses the change until you have synced.
 
@@ -66,7 +70,7 @@ If you use the vault on several devices, the others still have the old password 
 - **You changed it on another device:** sync that device, so that the cloud has everything. Then save the files you have added on this one lately, delete the vault from this computer, and fetch it again with the new password or key file.
 - **This computer has the newest vault:** delete `vault-header.json` in the storage folder, and sync again. The vault on this computer then replaces the one in the cloud. This can be needed after a change with version 0.1.10 or older, because those didn't save the old salt.
 
-If the other device was interrupted before it had sent everything, nobody can open the copy in the cloud yet. Arx Runa then asks you to sync that device first, and not to delete the vault from this computer. If no other device has the vault, or you no longer have that device, keep the vault here as described above.
+If the other device was interrupted before it had sent everything, files that you added there can still be missing in the cloud. Arx Runa then asks you to sync that device first, and not to delete the vault from this computer. If you no longer have that device, first try to fetch the vault on another computer with the new password or key file, because the copy in the cloud can have files that this computer doesn't. Only if that fails, keep the vault here as described above. It can fail because version 0.1.10 and older can leave a copy that nobody can open. Those versions also can't fetch a vault while a change is unfinished.
 
 The device with the new password or key file is careful too. It may replace a copy with the old one, but only the copy that it saw there last. Each vault remembers a checksum of that copy. If it's another one, a device with the old password has probably synced since: maybe it added files before the change reached the cloud, or you chose to keep its copy. It can also happen after a recovery from a backup, because the cloud can have newer files than the backup. Arx Runa then changes nothing, and you choose:
 
@@ -79,7 +83,7 @@ Every device needs a version of Arx Runa with this check: 0.1.10 and older versi
 
 ## Sync sequence
 
-The diagram below shows a complete push and pull cycle, including conflict detection. All blob uploads are randomised in order and parallelised; the manifest backup is uploaded last, after all chunks are confirmed.
+The diagram below shows a complete push and pull cycle, including conflict detection. All blob uploads are randomised in order and parallelised; the manifest backup is uploaded last, after all chunks are confirmed. If the cloud still has an old password or key file, the first two steps described above come before the chunks.
 
 ```mermaid
 sequenceDiagram

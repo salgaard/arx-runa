@@ -688,7 +688,6 @@ mod sync_to_destination_tests {
         tokio::fs::write(&staged_blob, b"encrypted blob payload")
             .await
             .unwrap();
-        let manifest_key_bytes = ctx.manifest_key.with_exposed(|bytes| *bytes);
         let empty_folder = MockCloudTransport::new();
         let progress = Channel::new(|_| Ok(()));
         let move_to = |folder: MockCloudTransport| {
@@ -701,7 +700,7 @@ mod sync_to_destination_tests {
                     std::slice::from_ref(blob_name),
                     &ctx.vault.vault_db_path,
                     &ctx.sqlcipher_key,
-                    &manifest_key_bytes,
+                    &ctx.manifest_key,
                     &ctx.vault.vault_id,
                     &ctx.vault.header,
                     ctx.staging.path(),

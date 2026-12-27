@@ -24,13 +24,12 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 48 | An interrupted password change can leave a copy in the cloud that nobody can open | Tested | Medium |
+| 11 | Two devices that sync at the same moment can overwrite each other | Read | Large |
 | 49 | Backup copies keep the old password until the next sync | Read | Medium |
 | 5 | "Pull & Sync" throws away local changes | Partly tested | Large |
 | 4 | Shared files stop working after a new password, new key file or recovery | Tested | Medium |
 | 54 | A file added during "Pull & Sync" can disappear | Read | Medium |
 | 51 | Fetching a vault from the cloud can delete files that haven't been synced | Read | Small |
-| 11 | Two devices that sync at the same moment can overwrite each other | Read | Large |
 
 ### Doesn't work as it should
 
@@ -113,7 +112,7 @@ Numbers 26-37 are [ideas for later](#ideas-for-later).
 - **"Keep the one on this computer":** the sync replaces the copy in the cloud, as it does now when `vault-header.json` has been deleted by hand.
 - **"Use the one in the cloud":** the app asks for the password or key file of that copy, because it can't open it without. It fetches the copy and puts it in place of the vault here. The files that only this computer has must come along: their keys are encrypted again with the new key. "Pull & Sync" does something similar for files that wait to be uploaded, but it loses other changes (issue 5). The new header and database must be put in place so that the vault opens wherever it stops, as `change_vault_keys` does.
 
-If the other device hasn't sent everything yet (`KEY_CHANGE_UNFINISHED_ELSEWHERE`), nobody can open the copy in the cloud. Then the window can't offer the second button.
+If the other device hasn't sent everything yet (`KEY_CHANGE_UNFINISHED_ELSEWHERE`), the copy in the cloud usually opens with the new password, but files that wait on that device are missing from it. The window should say so. A copy that version 0.1.10 or older left halfway can't be opened, so then it can't offer the second button.
 
 **How to test:** two devices with one shared test cloud, as in `scenarios_two_devices.rs`. After a change on A, use the copy in the cloud on B: B must open with the new password, a file that only B has must be there, and the next sync must work. With a wrong password, nothing may change on B. Then the same with "Keep the one on this computer": the cloud must have B's copy, and A must get the window.
 
@@ -209,7 +208,7 @@ Three smaller problems in the same place:
 
 ### 11. Two devices that sync at the same moment can overwrite each other
 
-**What happens:** the app reads the counter in the cloud and uploads afterwards. If two devices do this at the same moment, both see the old counter, and the last one wins without a conflict.
+**What happens:** the app reads the counter in the cloud and uploads afterwards. If two devices do this at the same moment, both see the old counter, and the last one wins without a conflict. With many files, that moment can last hours. It also happens when you change the password without a connection and sync later: while the files are uploaded, another device can already fetch the vault with the new password and sync a file. The first device then takes that file off the list in the cloud.
 
 **Where:** `push_vault` (`src-tauri/src/storage/cloud/sync.rs:517-549`).
 
@@ -298,16 +297,6 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 - Moving a vault to another storage.
 
 **How to test:** use a test vault without important files, and check afterwards that it can be recovered on another device.
-
-### 48. An interrupted password change can leave a copy in the cloud that nobody can open
-
-**What happens:** you change the password or key file, and the connection drops between the two files that are sent to the cloud. The vault header there then has the new keys, and the list of files (the manifest backup) the old ones. Until the next sync, the vault can't be fetched on another device, with neither password. If the computer is lost before that, so is the vault.
-
-**Why:** `try_upload_changed_keys` (`src-tauri/src/auth/ceremonies/helpers.rs`) and `push_vault` (`src-tauri/src/storage/cloud/sync.rs`) replace the two files one after the other.
-
-**Suggested fix:** keep the old pair in the cloud until both new files are there.
-
-**How to test:** let the upload of the manifest backup fail after the header was sent. The copy in the cloud must still open, with the old or the new password.
 
 ### 49. Backup copies keep the old password until the next sync
 

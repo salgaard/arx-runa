@@ -12,6 +12,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
+use super::key_upload::FetchedManifest;
 use super::manifest_backup::read_manifest_checksum;
 use super::sync::{
     CloudSnapshotState, PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, read_cloud_snapshot_state,
@@ -132,21 +133,34 @@ pub(crate) async fn remember_replaced_salt(
         .await
 }
 
-/// Saves in the database of a vault that has just been fetched which copy it is, and that the cloud has
-/// the vault's current keys.
+/// Saves in the database of a vault that has just been fetched which copy it is, and whether the cloud
+/// has everything with the vault's current keys.
 ///
-/// The backup is made before its upload is done, so after a key change it still says that the cloud
-/// needs the new keys. But it could be read with them, so the cloud has them.
+/// What the database says about that itself can be wrong. The manifest is made before its upload is
+/// done, so after a key change the usual one still says that the cloud needs the new keys. The next one
+/// means that the change isn't finished, so that a sync on this device does it. But in a backup it
+/// doesn't say so, if the storage of the vault had the new keys first. In a backup it also names the
+/// wrong copy, so the usual manifest is remembered even if it couldn't be opened: the header was only
+/// put there after a check that nothing gets lost.
 pub(crate) async fn note_fetched_copy(
     metadata_store: &SqlCipherMetadataStore,
-    manifest_checksum: &str,
+    fetched: &FetchedManifest,
 ) {
-    remember_seen_manifest(metadata_store, manifest_checksum).await;
+    if let Some(checksum) = fetched.usual_checksum() {
+        remember_seen_manifest(metadata_store, checksum).await;
+    }
+    let needs_new_keys = match fetched {
+        FetchedManifest::Usual { .. } => "0",
+        FetchedManifest::Next { .. } => "1",
+    };
     if let Err(error) = metadata_store
-        .set_meta(PENDING_POST_RECOVERY_PUSH_META_KEY, "0")
+        .set_meta(PENDING_POST_RECOVERY_PUSH_META_KEY, needs_new_keys)
         .await
     {
-        tracing::warn!(?error, "Failed to note that the cloud has the current keys");
+        tracing::warn!(
+            ?error,
+            "Failed to note whether the cloud has the current keys"
+        );
     }
 }
 
@@ -187,13 +201,17 @@ fn with_salt(salts: Option<String>, salt: &str) -> String {
     }
 }
 
-/// Returns whether the vault had `salt` earlier.
-async fn has_replaced(
+/// Returns the salts that the vault had earlier.
+pub(super) async fn replaced_salts(
     metadata_store: &SqlCipherMetadataStore,
-    salt: &str,
-) -> Result<bool, StorageError> {
+) -> Result<Vec<String>, StorageError> {
     let salts = metadata_store.get_meta(REPLACED_SALTS_META_KEY).await?;
-    Ok(salts.is_some_and(|salts| salts.split(',').any(|replaced| replaced == salt)))
+    Ok(salts
+        .unwrap_or_default()
+        .split(',')
+        .filter(|salt| !salt.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Reads what the folder holds, compared with the vault that `vault_header` and `metadata_store`
@@ -235,7 +253,10 @@ async fn read_folder_contents(
         FolderContents::AnotherVault
     } else if found.argon2_salt == vault_header.argon2_salt {
         FolderContents::CurrentKeys
-    } else if has_replaced(metadata_store, &found.argon2_salt).await? {
+    } else if replaced_salts(metadata_store)
+        .await?
+        .contains(&found.argon2_salt)
+    {
         FolderContents::ReplacedKeys
     } else {
         FolderContents::UnknownKeys
@@ -243,9 +264,14 @@ async fn read_folder_contents(
 }
 
 /// Reads what the manifest backup in the folder holds, and remembers it as seen if it has nothing new.
+///
+/// The next manifest of a key change only counts if the header in the folder has the same keys. With
+/// another header, the usual one is what others read, and it can have files that this device doesn't
+/// know.
 async fn read_manifest_contents(
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
+    header_in_folder: FolderContents,
     vault_header: &VaultHeader,
     metadata_store: &SqlCipherMetadataStore,
     manifest_key: &ManifestKey,
@@ -259,6 +285,8 @@ async fn read_manifest_contents(
         staging_dir,
         manifest_key,
         &vault_id,
+        (header_in_folder == FolderContents::CurrentKeys)
+            .then_some(vault_header.argon2_salt.as_str()),
         sqlcipher_key,
     )
     .await;
@@ -272,7 +300,9 @@ async fn read_manifest_contents(
     if state.snapshot_counter > local_counter {
         return Ok(ManifestContents::Newer(state));
     }
-    remember_seen_manifest(metadata_store, &state.manifest_checksum).await;
+    if let FetchedManifest::Usual { checksum } = &state.manifest {
+        remember_seen_manifest(metadata_store, checksum).await;
+    }
     Ok(ManifestContents::Known)
 }
 
@@ -314,6 +344,7 @@ pub(crate) async fn check_folder_before_writing(
     let manifest = read_manifest_contents(
         cloud_transport,
         staging_dir,
+        header,
         vault_header,
         metadata_store,
         manifest_key,
@@ -324,8 +355,9 @@ pub(crate) async fn check_folder_before_writing(
         (FolderContents::UnknownKeys, ManifestContents::Unreadable) => {
             Err(SyncError::KeysChangedElsewhere)
         }
-        // A key change sends the header first. If the manifest is missing or still has the keys of
-        // this device, the vault can't be fetched with the new ones yet.
+        // A key change sends the header before the usual manifest. If that one is missing or still has
+        // the keys of this device, the change isn't finished. Files that wait on the other device can be
+        // missing too, and older versions can't fetch the vault yet.
         (FolderContents::UnknownKeys, _) => Err(SyncError::KeyChangeUnfinishedElsewhere),
         (FolderContents::ReplacedKeys, ManifestContents::Unreadable)
             if !is_last_seen_manifest(cloud_transport, staging_dir, metadata_store).await? =>

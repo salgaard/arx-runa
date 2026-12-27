@@ -62,21 +62,23 @@ const FOLDER_HAS_ANOTHER_VAULT: &str = "Another vault already uses this storage 
 /// The change was usually made on another device. But the vault here can also be the newest one, for
 /// example because version 0.1.10 changed its keys and didn't save the old salt. So the user must
 /// never be told to delete it without that condition. Syncing the other device first makes sure that
-/// the vault can be fetched: an interrupted change can leave a copy that nobody can open. "Lately"
-/// and not "that aren't synced": if the other device changed the keys without a connection, files
+/// the cloud has everything, also after an interrupted change. "Lately" and not "that aren't synced": if the other device changed the keys without a connection, files
 /// that were synced since then can be missing from the cloud's list too.
 const KEYS_CHANGED_ELSEWHERE: &str = "The cloud has this vault with another password or key file, so nothing was changed there. \
      If you changed it on another device: sync that device, save the files you have added here \
      lately, delete the vault from this computer, and fetch it again. If this computer has the \
      newest vault: delete vault-header.json in the storage folder, and sync again.";
 
-/// Shown when the cloud has the header of a key change, but not the rest. Nobody can fetch the vault
-/// then, so the one on this computer may be the only copy that opens. Version 0.1.10 could leave the
-/// same behind without another device, so the user needs a way out.
+/// Shown when the cloud has the header of a key change, but not the rest. The copy there usually opens
+/// with the new login, and can have files that this computer doesn't, so the user must try that before
+/// deleting its header. If versions up to 0.1.10 left it like that, nobody can open it, and the vault on
+/// this computer may be the only one that opens. That can happen without another device, so the user
+/// needs a way out.
 const KEY_CHANGE_UNFINISHED_ELSEWHERE: &str = "The password or key file was changed on another device, but it hasn't sent everything to the \
      cloud yet. Sync that device first, and don't delete the vault from this computer until then. \
-     If no other device has this vault: delete vault-header.json in the storage folder, and sync \
-     again.";
+     If you no longer have that device: try to fetch the vault on another computer with the new \
+     password or key file. Only if that doesn't work: delete vault-header.json in the storage \
+     folder, and sync this computer again.";
 
 /// Shown when the cloud has a copy with keys that this device has replaced, but not the one that it saw
 /// last. Files in it can be missing here, so the user has to choose which copy to keep.

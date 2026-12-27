@@ -37,7 +37,7 @@ use crate::ui::sync_commands::{copy_vault_to_new_primary, pull_and_reconcile};
 use crate::ui::types::DestinationSessionConfig;
 
 /// Returns every file in the cloud with its contents.
-async fn contents_of(cloud: &MockCloudTransport) -> BTreeMap<String, Vec<u8>> {
+pub(super) async fn contents_of(cloud: &MockCloudTransport) -> BTreeMap<String, Vec<u8>> {
     let directory = temp_dir();
     let path = directory.path().join("file");
     let mut contents = BTreeMap::new();
@@ -66,7 +66,7 @@ async fn assert_unchanged(cloud: &MockCloudTransport, before: &BTreeMap<String, 
 }
 
 /// Creates a vault on one device, syncs it, and fetches it on a second one.
-async fn create_vault_on_two_devices(tier: Tier) -> (VaultOnDisk, VaultOnDisk) {
+pub(super) async fn create_vault_on_two_devices(tier: Tier) -> (VaultOnDisk, VaultOnDisk) {
     let first = create_vault_on_disk(tier).await;
     first
         .sync_with(&first.cloud)
@@ -77,7 +77,7 @@ async fn create_vault_on_two_devices(tier: Tier) -> (VaultOnDisk, VaultOnDisk) {
 }
 
 /// Puts exactly these files in the cloud.
-async fn restore(cloud: &MockCloudTransport, contents: &BTreeMap<String, Vec<u8>>) {
+pub(super) async fn restore(cloud: &MockCloudTransport, contents: &BTreeMap<String, Vec<u8>>) {
     let directory = temp_dir();
     let path = directory.path().join("file");
     for name in cloud.list_blobs("").await.expect("the cloud must answer") {
@@ -93,17 +93,17 @@ async fn restore(cloud: &MockCloudTransport, contents: &BTreeMap<String, Vec<u8>
 }
 
 /// What happens when a file is uploaded.
-enum Event {
+pub(super) enum Event {
     UploadFails,
     /// Another device writes this to the cloud first.
     OtherDeviceSyncs(BTreeMap<String, Vec<u8>>),
 }
 
 /// A cloud where something happens when a file is uploaded to a path with `path_prefix`.
-struct CloudWithEvent {
-    cloud: MockCloudTransport,
-    path_prefix: &'static str,
-    event: Event,
+pub(super) struct CloudWithEvent {
+    pub(super) cloud: MockCloudTransport,
+    pub(super) path_prefix: &'static str,
+    pub(super) event: Event,
 }
 
 #[async_trait]
@@ -416,7 +416,7 @@ async fn test_sync_is_stopped_when_the_keys_change_during_the_upload() {
 }
 
 /// Adds a file that waits to be uploaded, and returns the name of its blob.
-async fn add_waiting_file(device: &VaultOnDisk) -> String {
+pub(super) async fn add_waiting_file(device: &VaultOnDisk) -> String {
     let store = device.open_store().await;
     let key_encryption_key = device
         .session
@@ -606,7 +606,7 @@ async fn test_unfinished_change_of_an_older_version_can_be_repaired_by_the_user(
     assert!(
         IpcError::from(result)
             .to_string()
-            .contains("If no other device has this vault: delete vault-header.json"),
+            .contains("Only if that doesn't work: delete vault-header.json"),
     );
     let header_was_deleted = vault.cloud.delete_blob(VAULT_HEADER_BLOB_NAME).await;
     header_was_deleted.expect("the header must be deleted");
@@ -648,12 +648,13 @@ async fn test_backup_with_old_keys_can_become_the_storage() {
     );
 }
 
-/// After an interrupted repair, the cloud has a new header and an old manifest. A recovery phrase
-/// could not open that, so none may be given out until a sync has finished.
+/// After an interrupted repair, the cloud has a new header, and the manifest that fits it is still
+/// beside the old one. A recovery phrase that is set up then must open that copy.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_interrupted_repair_gives_out_no_recovery_phrase() {
+async fn test_recovery_phrase_from_after_an_interrupted_repair_opens_the_copy_in_the_cloud() {
     let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
+    let blob_name = add_waiting_file(&vault).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     change_test_password(&vault, &FullCloud, None)
         .await
@@ -669,16 +670,32 @@ async fn test_interrupted_repair_gives_out_no_recovery_phrase() {
         "{result:?}"
     );
 
-    let recovery = set_up_test_recovery(&vault, TEST_NEW_PASSWORD).await;
-    assert!(
-        matches!(recovery, Err(AuthenticationError::SyncNeeded)),
-        "{recovery:?}"
-    );
-
-    vault.sync_with(&vault.cloud).await.expect("sync");
-    set_up_test_recovery(&vault, TEST_NEW_PASSWORD)
+    let phrase = set_up_test_recovery(&vault, TEST_NEW_PASSWORD)
         .await
-        .expect("after a sync the phrase must be given out");
+        .expect("the phrase must be given out");
+
+    vault.session.lock().await;
+    let mut recovered = vault;
+    recovered.session = test_session_manager();
+    // The computer is lost, so the recovery fetches the vault from the cloud.
+    std::fs::remove_file(&recovered.vault_db_path).expect("the database must be removed");
+    recover_test_vault_with(
+        &recovered,
+        &phrase,
+        recovered.directory.join("unused.key"),
+        &recovered.session,
+        &recovered.cloud,
+    )
+    .await
+    .expect("the phrase must open the copy in the cloud");
+    let store = recovered.open_store().await;
+    let blobs = store.list_sync_chunks().await.expect("the list");
+    assert!(blobs.iter().any(|blob| blob.blob_name == blob_name));
+    assert_eq!(cloud_needs_new_keys(&recovered.session).await, Some(false));
+    recovered
+        .sync_with(&recovered.cloud)
+        .await
+        .expect("the cloud must have the keys from the recovery");
 }
 
 /// Versions up to 0.1.10 didn't save the old salt. So the app can't tell if the keys in the cloud are
@@ -735,7 +752,10 @@ async fn forget_replaced_salts(vault: &VaultOnDisk) {
 }
 
 /// Copies the vault to a backup.
-async fn back_up(device: &VaultOnDisk, backup: &MockCloudTransport) -> Result<u32, SyncError> {
+pub(super) async fn back_up(
+    device: &VaultOnDisk,
+    backup: &dyn CloudTransport,
+) -> Result<u32, SyncError> {
     let staging = device.directory.join("staging");
     sync_to_destination(
         "backup",
@@ -854,7 +874,6 @@ async fn test_move_to_a_folder_with_unknown_keys_is_refused_as_a_backup() {
     let folder = other.cloud.clone();
     let before = contents_of(&folder).await;
     let staging = vault.directory.join("staging");
-    let manifest_key_bytes = vault.manifest_key().await.with_exposed(|bytes| *bytes);
 
     let moved = copy_vault_to_new_primary(
         &MockCloudTransport::new(),
@@ -863,7 +882,7 @@ async fn test_move_to_a_folder_with_unknown_keys_is_refused_as_a_backup() {
         &[],
         &vault.vault_db_path,
         &vault.sqlcipher_key().await,
-        &manifest_key_bytes,
+        &vault.manifest_key().await,
         &vault.vault_id,
         &vault.saved_header(),
         &staging,
@@ -1017,7 +1036,7 @@ async fn test_key_changes_are_noted_before_they_are_uploaded() {
     change_test_password(&vault, &password_change, Some(phrase.as_bytes()))
         .await
         .expect("the password must change");
-    assert_eq!(*password_change.noted.lock().await, [Some(true); 2]);
+    assert_eq!(*password_change.noted.lock().await, [Some(true); 3]);
     assert_eq!(cloud_needs_new_keys(&vault.session).await, Some(false));
 
     vault.session.lock().await;
@@ -1032,7 +1051,7 @@ async fn test_key_changes_are_noted_before_they_are_uploaded() {
     )
     .await
     .expect("the recovery must work");
-    assert_eq!(*recovery.noted.lock().await, [Some(true); 2]);
+    assert_eq!(*recovery.noted.lock().await, [Some(true); 3]);
     assert_eq!(cloud_needs_new_keys(&session).await, Some(false));
 }
 

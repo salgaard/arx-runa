@@ -4,11 +4,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use zeroize::Zeroizing;
-
 use super::destination_session::list_destination_sessions;
 use super::folder_check::{FolderContents, check_backup_before_writing};
-use super::manifest_backup::{MANIFEST_BACKUP_BLOB_NAME, upload_manifest_backup};
+use super::key_upload::{VaultToSend, remove_next_manifests};
+use super::manifest_backup::MANIFEST_BACKUP_BLOB_NAME;
 use super::sync::{SyncError, pending_blob_path};
 use super::vault_header::VaultHeader;
 use super::vault_header_io::{VAULT_HEADER_BLOB_NAME, upload_vault_header};
@@ -331,29 +330,48 @@ pub(crate) async fn sync_to_destination(
         progress(counts.uploaded, blobs_total, Some(blob_name));
     }
 
+    // Both the manifest and the header are needed to recover the vault from this backup alone, and they
+    // must have the same keys. If the new keys can't be sent first, the old pair stays.
+    let vault_to_send = VaultToSend {
+        vault_db_path: db_path,
+        sqlcipher_key,
+        manifest_key,
+        vault_id,
+        vault_header,
+        staging_dir,
+    };
+    let replaced_keys = match folder_contents {
+        Ok(FolderContents::ReplacedKeys) => vault_to_send
+            .replace_keys_in_backup(destination_transport)
+            .await
+            .map_err(|error| error.to_string()),
+        _ => Ok(()),
+    };
     if may_replace {
-        // Both are needed to recover the vault from this backup alone.
-        let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
-        let result = upload_manifest_backup(
-            db_path,
-            sqlcipher_key,
-            &manifest_key_bytes,
-            vault_id,
-            destination_transport,
-            staging_dir,
-        )
-        .await;
+        let result = match &replaced_keys {
+            Ok(()) => vault_to_send
+                .send_manifest(destination_transport)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.clone()),
+        };
+        let has_manifest = result.is_ok();
         save_result(
             metadata_store,
             destination_id,
             MANIFEST_BACKUP_BLOB_NAME,
-            result.map(|_| ()),
+            result,
             &mut counts,
         )
         .await?;
+        if has_manifest {
+            remove_next_manifests(destination_transport, vault_header, metadata_store).await;
+        }
     }
     let header_result = match first_header {
         Some(result) => result.map_err(|error| error.to_string()),
+        None if replaced_keys.is_err() => replaced_keys,
         None if may_replace => {
             upload_vault_header(vault_header, destination_transport, staging_dir)
                 .await

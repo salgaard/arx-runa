@@ -55,7 +55,7 @@ pub enum AuthenticationError {
     #[error("the cloud has the vault with another password or key file")]
     KeysChangedElsewhere,
 
-    /// Another device has changed the keys, but the vault can't be fetched with them yet. Returned
+    /// Another device has changed the keys, but it hasn't sent everything to the cloud yet. Returned
     /// before anything has changed.
     #[error("another device has not finished changing the password or key file")]
     KeyChangeUnfinishedElsewhere,

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use arx_runa_tauri_lib::storage::{
     BackupSyncMode, CloudEndpoint, CloudTransport, DestinationSessionPublic, DestinationType,
-    RcloneTransport, SyncConfig,
+    RcloneTransport, SyncConfig, delete_vault_from_cloud,
 };
 
 fn resolve_rclone_binary() -> PathBuf {
@@ -28,12 +28,9 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         .arg("config")
         .arg("create")
         .arg(&remote_name)
-        .arg("local")
-        .arg(format!(
-            "nounc={}",
-            if cfg!(windows) { "true" } else { "false" }
-        ))
-        .arg(format!("root={}", remote_root_dir.display()))
+        // Not "local": that has no setting for a folder, and would write in the current one.
+        .arg("alias")
+        .arg(format!("remote={}", remote_root_dir.display()))
         .arg("--non-interactive")
         .arg("--config")
         .arg(&config_path)
@@ -100,4 +97,27 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         .delete_blob("round-trip/test.blob")
         .await
         .expect("delete should succeed");
+
+    // The manifest of an unfinished key change is found by its name in the list of files.
+    let users_file = "manifest/manifest-backup-old.blob";
+    for remote_path in [
+        "vault-header.json",
+        "manifest/manifest-backup.blob",
+        "manifest/manifest-backup-0123456789abcdef.blob",
+        users_file,
+        &format!("vault/{}.blob", uuid::Uuid::new_v4()),
+    ] {
+        transport
+            .upload_blob(&upload_source, remote_path)
+            .await
+            .expect("upload should succeed");
+    }
+    let report = delete_vault_from_cloud(&transport)
+        .await
+        .expect("the vault should be deleted");
+    assert!(report.manifest_backup_deleted);
+    assert_eq!(
+        transport.list_blobs("").await.expect("list should succeed"),
+        [users_file]
+    );
 }
