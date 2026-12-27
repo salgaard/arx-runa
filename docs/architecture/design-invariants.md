@@ -158,6 +158,14 @@ The code breaks this in two places: previews of files from others are written to
 
 **Tests**: all of `tests/scenarios_key_change.rs`
 
+### 19) A copy in a storage always opens
+
+**Invariant**: The header and the manifest backup in a storage folder must fit each other, but only one file can be replaced at a time. So when a copy gets other keys, the new manifest is first sent under a name that belongs to the new header's salt. Then the header follows, then the usual manifest, and last the extra file is removed. This goes for the vault's storage, backups and a folder that the vault is moved to. Whoever fetches a vault tries the usual manifest first, and then the one that belongs to the header in the storage. The next manifest of any other header must not be used, because the usual one can have newer files. A device only removes next manifests of keys that it knows, because the header of another device may need the others.
+
+**Code**: `storage/cloud/key_upload.rs`
+
+**Tests**: all of `tests/scenarios_interrupted_key_upload.rs`
+
 ---
 
 ## Limits that are chosen

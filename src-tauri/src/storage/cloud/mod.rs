@@ -10,6 +10,7 @@ pub(crate) mod cloud_config;
 pub(crate) mod destination_session;
 mod endpoint;
 pub(crate) mod folder_check;
+pub(crate) mod key_upload;
 pub mod manifest_backup;
 mod rclone;
 pub(crate) mod rclone_subprocess;

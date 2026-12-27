@@ -15,10 +15,9 @@ use crate::crypto::{
 };
 use crate::storage;
 use crate::storage::cloud::folder_check::remember_seen_manifest;
+use crate::storage::cloud::key_upload::{FetchedManifest, download_manifest_for_header};
 use crate::storage::cloud::vault_header::{VaultHeader, VaultHeaderTrustPolicy};
-use crate::storage::cloud::{
-    ManifestBackupSyncError, download_manifest_backup, download_vault_header,
-};
+use crate::storage::cloud::{ManifestBackupSyncError, download_vault_header};
 
 #[cfg(test)]
 use super::VAULT_HEADER_BLOB_NAME;
@@ -119,19 +118,20 @@ pub async fn recover_with_phrase(
 
     // Skip cloud download when a local DB copy already exists (local recovery
     // path). The existing DB will be re-keyed in place below.
-    let mut fetched_checksum = None;
+    let mut fetched = None;
     if !db_exists {
-        let manifest_checksum = download_manifest_backup(
+        let manifest = download_manifest_for_header(
             cloud_transport,
             &storage_staging_dir,
             &manifest_key_bytes,
             &vault_id,
+            &header.argon2_salt,
             &request.vault_db_path,
             &original_sqlcipher_key,
         )
         .await
         .map_err(map_manifest_backup_sync_error)?;
-        fetched_checksum = Some(manifest_checksum);
+        fetched = Some(manifest);
     }
 
     // Resolve argon2 params for the new primary slot.
@@ -223,10 +223,11 @@ pub async fn recover_with_phrase(
             &request.vault_db_path,
         )
         .await?;
-    if let (Some(store), Some(manifest_checksum)) =
-        (session_manager.get_metadata_store().await, fetched_checksum)
-    {
-        remember_seen_manifest(&store, &manifest_checksum).await;
+    if let (Some(store), Some(checksum)) = (
+        session_manager.get_metadata_store().await,
+        fetched.as_ref().and_then(FetchedManifest::usual_checksum),
+    ) {
+        remember_seen_manifest(&store, checksum).await;
     }
     // Before the vault is open, there is often no connection to the cloud. Then the first sync sends
     // the new keys, and also when the vault is being locked already. Otherwise the lock waits.

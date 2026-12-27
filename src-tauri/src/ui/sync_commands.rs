@@ -21,14 +21,15 @@ use crate::storage::cloud::destination_session::{
 use crate::storage::cloud::folder_check::{
     check_backup_before_writing, check_folder_before_writing, note_fetched_copy,
 };
-use crate::storage::cloud::manifest_backup::{download_manifest_backup, upload_manifest_backup};
+use crate::storage::cloud::key_upload::{
+    VaultToSend, download_manifest_for_header, download_manifest_to_pull,
+};
 use crate::storage::cloud::remote_path::validate_remote_name;
 use crate::storage::cloud::sync::drain_pending_deletions;
 use crate::storage::cloud::vault_header::VaultHeader;
-use crate::storage::cloud::vault_header_io::upload_vault_header;
 use crate::storage::cloud::{
     CloudEndpoint, CloudTransport, DestinationSessionPublic, PushReport, RcloneTransport,
-    SyncConfig, pull_vault, push_vault,
+    SyncConfig, SyncError, pull_vault, push_vault,
 };
 use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::metadata_store::MetadataStore;
@@ -622,7 +623,11 @@ pub async fn recover_from_cloud(
     vault_header
         .validate_structure()
         .map_err(|_| IpcError::InternalError("An error occurred".into()))?;
-    let vault_id = vault_header.vault_id;
+    let VaultHeader {
+        vault_id,
+        argon2_salt,
+        ..
+    } = vault_header;
 
     let db_path = vault_db_path(&vault_id);
     let staging_dir = vault_staging_dir(&vault_id);
@@ -642,11 +647,12 @@ pub async fn recover_from_cloud(
         .map_err(|_| IpcError::InternalError("An error occurred".into()))
         .map(VaultId::from_uuid)?;
 
-    let manifest_checksum = download_manifest_backup(
+    let fetched = download_manifest_for_header(
         &*cloud_transport,
         &staging_dir,
         &manifest_key_bytes,
         &crypto_vault_id,
+        &argon2_salt,
         &db_path,
         &sqlcipher_key,
     )
@@ -660,7 +666,7 @@ pub async fn recover_from_cloud(
     let new_store = SqlCipherMetadataStore::open(&db_path, &key_bytes)
         .await
         .map_err(IpcError::from)?;
-    note_fetched_copy(&new_store, &manifest_checksum).await;
+    note_fetched_copy(&new_store, &fetched).await;
 
     let progress_fn = {
         let progress = progress.clone();
@@ -730,7 +736,7 @@ pub async fn pull_and_reconcile(
     let vault_header = read_current_header(&header_path).await?;
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let manifest_key = extract_manifest_key(&state.session_manager).await?;
-    {
+    let stored_copy = {
         let db_store = state
             .session_manager
             .get_metadata_store()
@@ -746,8 +752,8 @@ pub async fn pull_and_reconcile(
             &manifest_key,
             &sqlcipher_key,
         )
-        .await?;
-    }
+        .await?
+    };
 
     // Capture locally pending state before the DB is replaced so re-insertion
     // can restore it into the cloud manifest afterwards.
@@ -770,17 +776,19 @@ pub async fn pull_and_reconcile(
         files_total: 1,
     });
 
-    // Remove a stale probe DB if present (download_manifest_backup errors if dest exists).
+    // Remove a stale probe DB if present (download_manifest_to_pull errors if dest exists).
     let _ = tokio::fs::remove_file(&probe_path).await;
     let crypto_vault_id = uuid::Uuid::parse_str(&vault_id)
         .map_err(|_| IpcError::InternalError("An error occurred".into()))
         .map(VaultId::from_uuid)?;
 
-    let manifest_checksum = download_manifest_backup(
+    let fetched = download_manifest_to_pull(
+        &stored_copy,
         &*cloud_transport,
         &staging_dir,
         &manifest_key_bytes,
         &crypto_vault_id,
+        &vault_header.argon2_salt,
         &probe_path,
         &sqlcipher_key,
     )
@@ -860,7 +868,7 @@ pub async fn pull_and_reconcile(
     let new_db = SqlCipherMetadataStore::open(&vault_db_path, &sqlcipher_key_bytes)
         .await
         .map_err(IpcError::from)?;
-    note_fetched_copy(&new_db, &manifest_checksum).await;
+    note_fetched_copy(&new_db, &fetched).await;
     state
         .session_manager
         .replace_metadata_store(Some(Arc::new(new_db)))
@@ -951,14 +959,16 @@ pub(crate) async fn copy_vault_to_new_primary(
     all_blob_names: &[String],
     db_path: &std::path::Path,
     sqlcipher_key: &SqlcipherKey,
-    manifest_key_bytes: &[u8; 32],
+    manifest_key: &ManifestKey,
     vault_id: &VaultId,
     vault_header: &VaultHeader,
     staging_dir: &std::path::Path,
     progress: &Channel<MigrationProgress>,
 ) -> Result<Vec<String>, IpcError> {
     // First, so that a refused move has not downloaded or changed anything.
-    check_backup_before_writing(new_transport, staging_dir, vault_header, metadata_store).await?;
+    let folder_contents =
+        check_backup_before_writing(new_transport, staging_dir, vault_header, metadata_store)
+            .await?;
 
     let blobs_total = all_blob_names.len() as u32;
 
@@ -1013,19 +1023,25 @@ pub(crate) async fn copy_vault_to_new_primary(
     }
 
     // Upload manifest backup and vault header so the new destination is independently recoverable.
-    upload_manifest_backup(
-        db_path,
+    VaultToSend {
+        vault_db_path: db_path,
         sqlcipher_key,
-        manifest_key_bytes,
+        manifest_key,
         vault_id,
-        new_transport,
+        vault_header,
         staging_dir,
-    )
+    }
+    .send_to_new_folder(new_transport, folder_contents, metadata_store)
     .await
-    .map_err(|e| IpcError::CloudError(format!("manifest backup: {e}")))?;
-    upload_vault_header(vault_header, new_transport, staging_dir)
-        .await
-        .map_err(|e| IpcError::CloudError(format!("vault header: {e}")))?;
+    .map_err(|error| match error {
+        SyncError::PushManifestBackupFailed { source } => {
+            IpcError::CloudError(format!("manifest backup: {source}"))
+        }
+        SyncError::VaultHeaderUploadFailed { source } => {
+            IpcError::CloudError(format!("vault header: {source}"))
+        }
+        error => error.into(),
+    })?;
 
     Ok(downloaded)
 }
@@ -1064,7 +1080,6 @@ pub async fn migrate_vault(
 
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let manifest_key = extract_manifest_key(&state.session_manager).await?;
-    let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
     let crypto_vault_id = uuid::Uuid::parse_str(&vault_id)
         .map_err(|_| IpcError::InternalError("An error occurred".into()))
         .map(VaultId::from_uuid)?;
@@ -1107,7 +1122,7 @@ pub async fn migrate_vault(
         &all_blob_names,
         &db_path,
         &sqlcipher_key,
-        &manifest_key_bytes,
+        &manifest_key,
         &crypto_vault_id,
         &vault_header,
         &staging_dir,

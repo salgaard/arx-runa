@@ -36,6 +36,8 @@ With more than one issue, do steps 4 and 5 for one at a time, the most important
 6. **Check it.** Run all tests and clippy. If the window is affected, also run e2e and look at the result with `run-app`.
 7. **Review it** with `/code-review`, and fix what is real. Those fixes are new code that nobody has reviewed: test them like the rest (steps 4 to 6), and review again if they changed how something works. Stop when a review finds nothing real. If the third one still does, look for one cause behind the findings and fix that instead of each of them. If there isn't one, the approach may be wrong: say so instead of going on.
 8. **Update the docs.** Delete the issue from `docs/known-issues.md`, both the section and the line in the overview, and leave the other numbers as they are. Correct the rules and pages that mention it.
+
+   If the work showed that another issue is more or less important than its place in the overview, or that its size or "How sure" is wrong, correct that. Move only issues that you learned something new about, and never while choosing. Name each move and the reason at the end.
 9. **Ask yourself if you are satisfied.** Read the whole diff once more, and be honest:
    - What do you trust least? "It should work" isn't a test: write one, or try it in the app.
    - Is there a test for each problem you fixed, also for those from the review?

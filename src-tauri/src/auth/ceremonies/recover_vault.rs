@@ -11,9 +11,10 @@ use crate::auth::session::{SessionKeys, SessionManager};
 use crate::auth::staging;
 use crate::crypto::{SqlcipherKey, VaultId};
 use crate::storage;
+use crate::storage::cloud::ManifestBackupSyncError;
 use crate::storage::cloud::folder_check::note_fetched_copy;
+use crate::storage::cloud::key_upload::download_manifest_for_header;
 use crate::storage::cloud::vault_header::{VaultHeader, VaultHeaderTrustPolicy};
-use crate::storage::cloud::{ManifestBackupSyncError, download_manifest_backup};
 
 /// Recovers a vault onto a new device by downloading its header and
 /// manifest backup, re-deriving the session keys, and importing the
@@ -98,11 +99,12 @@ pub async fn recover_vault(
     storage::staging::ensure_staging_directory(&storage_staging_dir)
         .await
         .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
-    let manifest_checksum = download_manifest_backup(
+    let fetched = download_manifest_for_header(
         cloud_transport,
         &storage_staging_dir,
         &manifest_key_bytes,
         &vault_id,
+        &header.argon2_salt,
         &request.vault_db_path,
         &sqlcipher_key,
     )
@@ -118,7 +120,7 @@ pub async fn recover_vault(
         )
         .await?;
     if let Some(store) = session_manager.get_metadata_store().await {
-        note_fetched_copy(&store, &manifest_checksum).await;
+        note_fetched_copy(&store, &fetched).await;
     }
 
     drop(key_file_bytes);

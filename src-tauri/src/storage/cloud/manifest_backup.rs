@@ -123,6 +123,28 @@ pub async fn upload_manifest_backup(
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
 ) -> Result<String, ManifestBackupSyncError> {
+    upload_manifest_to(
+        MANIFEST_BACKUP_BLOB_NAME,
+        vault_db_path,
+        sqlcipher_key,
+        manifest_key,
+        vault_id,
+        cloud_transport,
+        staging_dir,
+    )
+    .await
+}
+
+/// Like [`upload_manifest_backup`], to another path in the cloud.
+pub(super) async fn upload_manifest_to(
+    remote_path: &str,
+    vault_db_path: &Path,
+    sqlcipher_key: &SqlcipherKey,
+    manifest_key: &[u8; 32],
+    vault_id: &VaultId,
+    cloud_transport: &dyn CloudTransport,
+    staging_dir: &Path,
+) -> Result<String, ManifestBackupSyncError> {
     ensure_staging_directory(staging_dir)
         .await
         .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
@@ -161,7 +183,7 @@ pub async fn upload_manifest_backup(
         .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
 
     if let Err(error) = cloud_transport
-        .upload_blob(&upload_staging_path, MANIFEST_BACKUP_BLOB_NAME)
+        .upload_blob(&upload_staging_path, remote_path)
         .await
     {
         let _ = remove_file_if_present(&upload_staging_path).await;
@@ -179,7 +201,7 @@ pub async fn upload_manifest_backup(
 }
 
 /// Tells one manifest backup from another without decrypting it.
-fn checksum_of(wire: &[u8]) -> String {
+pub(super) fn checksum_of(wire: &[u8]) -> String {
     blake3::hash(wire).to_hex().to_string()
 }
 
@@ -188,12 +210,14 @@ pub(crate) async fn read_manifest_checksum(
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
 ) -> Result<String, ManifestBackupSyncError> {
-    let wire = download_encrypted_manifest(cloud_transport, staging_dir).await?;
+    let wire = download_encrypted_manifest(MANIFEST_BACKUP_BLOB_NAME, cloud_transport, staging_dir)
+        .await?;
     Ok(checksum_of(&wire))
 }
 
-/// Downloads the encrypted manifest backup into memory.
-async fn download_encrypted_manifest(
+/// Downloads the encrypted manifest backup at `remote_path` into memory.
+pub(super) async fn download_encrypted_manifest(
+    remote_path: &str,
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
 ) -> Result<Vec<u8>, ManifestBackupSyncError> {
@@ -207,7 +231,7 @@ async fn download_encrypted_manifest(
         .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
 
     if let Err(error) = cloud_transport
-        .download_blob(MANIFEST_BACKUP_BLOB_NAME, &download_staging_path)
+        .download_blob(remote_path, &download_staging_path)
         .await
     {
         let _ = remove_file_if_present(&download_staging_path).await;
@@ -258,6 +282,24 @@ pub async fn download_manifest_backup(
     destination_db_path: &Path,
     sqlcipher_key: &SqlcipherKey,
 ) -> Result<String, ManifestBackupSyncError> {
+    refuse_existing_database(destination_db_path).await?;
+    let wire = download_encrypted_manifest(MANIFEST_BACKUP_BLOB_NAME, cloud_transport, staging_dir)
+        .await?;
+    open_encrypted_manifest(
+        &wire,
+        manifest_key,
+        vault_id,
+        destination_db_path,
+        sqlcipher_key,
+    )
+    .await?;
+    Ok(checksum_of(&wire))
+}
+
+/// Fails if there is already a file where a manifest backup will be saved. Call it before the download.
+pub(super) async fn refuse_existing_database(
+    destination_db_path: &Path,
+) -> Result<(), ManifestBackupSyncError> {
     if tokio::fs::try_exists(destination_db_path)
         .await
         .map_err(|error| ManifestBackupSyncError::DbPersistIo(error.to_string()))?
@@ -266,10 +308,20 @@ pub async fn download_manifest_backup(
             "destination exists".to_owned(),
         ));
     }
+    Ok(())
+}
 
-    let wire = download_encrypted_manifest(cloud_transport, staging_dir).await?;
-    let checksum = checksum_of(&wire);
-    let plaintext = decrypt_manifest_backup(&wire, manifest_key, vault_id)
+/// Decrypts, persists, and integrity-checks a manifest backup that has been downloaded.
+///
+/// Call [`refuse_existing_database`] first: this replaces a file at the destination.
+pub(super) async fn open_encrypted_manifest(
+    wire: &[u8],
+    manifest_key: &[u8; 32],
+    vault_id: &VaultId,
+    destination_db_path: &Path,
+    sqlcipher_key: &SqlcipherKey,
+) -> Result<(), ManifestBackupSyncError> {
+    let plaintext = decrypt_manifest_backup(wire, manifest_key, vault_id)
         .map_err(|_| ManifestBackupSyncError::CryptoFailed)?;
 
     if let Some(parent) = destination_db_path.parent() {
@@ -308,7 +360,7 @@ pub async fn download_manifest_backup(
         return Err(ManifestBackupSyncError::IntegrityCheckFailed);
     }
 
-    Ok(checksum)
+    Ok(())
 }
 
 /// Exports the vault manifest as a SQLCipher snapshot using `VACUUM INTO`.
@@ -1047,7 +1099,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let wire = download_encrypted_manifest(&cloud, &staging).await.unwrap();
+        let wire = download_encrypted_manifest(MANIFEST_BACKUP_BLOB_NAME, &cloud, &staging)
+            .await
+            .unwrap();
         let sent = decrypt_manifest_backup(&wire, &manifest_key, &vault_id).unwrap();
 
         let copy = directory.path().join("copy.db");

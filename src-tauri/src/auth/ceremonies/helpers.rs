@@ -25,11 +25,9 @@ use crate::storage::cloud::folder_check::{
     ManifestContents, StoredCopy, check_folder_before_writing, note_key_change,
     remember_seen_manifest,
 };
+use crate::storage::cloud::key_upload::{VaultToSend, remove_next_manifests};
 use crate::storage::cloud::vault_header::{Argon2ParametersJson, VaultHeader};
-use crate::storage::cloud::{
-    PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, VaultHeaderSyncError, upload_manifest_backup,
-    upload_vault_header,
-};
+use crate::storage::cloud::{PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, VaultHeaderSyncError};
 use crate::storage::metadata_store::MetadataStore;
 
 /// Fails if the storage folder holds another vault, or keys or files that this device doesn't know, or
@@ -597,14 +595,17 @@ pub(super) async fn upload_changed_keys(
         .await;
     if cloud_has_new_keys {
         note_cloud_keys(session_manager, true).await;
+        if let Some(store) = session_manager.get_metadata_store().await {
+            remove_next_manifests(cloud_transport, vault_header, &store).await;
+        }
     }
     cloud_has_new_keys
 }
 
-/// Uploads the header first and then the manifest backup, and returns whether both worked.
+/// Uploads the header and the manifest backup, and returns whether both worked.
 ///
-/// If the header fails, the backup isn't sent. The two in the cloud then still fit each other,
-/// and open with the old password.
+/// Wherever it stops, the copy in the cloud opens with the old or the new password, see
+/// [`crate::storage::cloud::key_upload`].
 async fn try_upload_changed_keys(
     vault_header: &VaultHeader,
     vault_db_path: &Path,
@@ -612,14 +613,15 @@ async fn try_upload_changed_keys(
     cloud_transport: &dyn TransportProvider,
     vault_id: &VaultId,
 ) -> bool {
-    let (Ok(staging_dir), Ok(manifest_key), Ok(sqlcipher_key)) = (
+    let (Ok(staging_dir), Ok(manifest_key), Ok(sqlcipher_key), Some(store)) = (
         staging::staging_directory().await,
         session_manager
-            .with_manifest_key(|key| Zeroizing::new(*key))
+            .with_manifest_key(|key| ManifestKey::from_secret_box(secret_box_from_array(key)))
             .await,
         session_manager
             .with_sqlcipher_key(SqlcipherKey::from_slice)
             .await,
+        session_manager.get_metadata_store().await,
     ) else {
         tracing::warn!("Could not prepare the upload of the new keys; next sync will repair");
         return false;
@@ -631,27 +633,24 @@ async fn try_upload_changed_keys(
         );
         return false;
     }
-    if let Err(error) = upload_vault_header(vault_header, cloud_transport, &staging_dir).await {
+    let vault_to_send = VaultToSend {
+        vault_db_path,
+        sqlcipher_key: &sqlcipher_key,
+        manifest_key: &manifest_key,
+        vault_id,
+        vault_header,
+        staging_dir: &staging_dir,
+    };
+    if let Err(error) = vault_to_send.replace_keys(cloud_transport, &store).await {
         tracing::warn!(
             ?error,
             "Failed to upload the vault header with the new keys; next sync will repair"
         );
         return false;
     }
-    let uploaded = upload_manifest_backup(
-        vault_db_path,
-        &sqlcipher_key,
-        &manifest_key,
-        vault_id,
-        cloud_transport,
-        &staging_dir,
-    )
-    .await;
-    match uploaded {
+    match vault_to_send.send_manifest(cloud_transport).await {
         Ok(checksum) => {
-            if let Some(store) = session_manager.get_metadata_store().await {
-                remember_seen_manifest(&store, &checksum).await;
-            }
+            remember_seen_manifest(&store, &checksum).await;
             true
         }
         Err(error) => {
