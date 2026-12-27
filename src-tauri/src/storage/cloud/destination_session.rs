@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
+use super::remote_path::validate_remote_name;
 use crate::storage::cloud::CloudTransportError;
 use crate::storage::error::StorageError;
 use crate::storage::sqlcipher::{DestinationSessionRow, SqlCipherMetadataStore};
@@ -398,6 +399,22 @@ fn stanza_header_regex() -> &'static Regex {
     REGEX.get_or_init(|| {
         Regex::new(r"(?m)^\s*\[([^\]\r\n]+)\]\s*$").expect("stanza-header regex should compile")
     })
+}
+
+/// Returns the rclone config that connects to this storage. A folder or drive has no login, so its
+/// config is made here.
+pub(crate) fn connection_config(destination: &DestinationSession) -> Result<String, StorageError> {
+    let remote_name = &destination.rclone_remote_name;
+    match destination.destination_type {
+        DestinationType::LocalPath | DestinationType::ExternalDrive => {
+            validate_remote_name(remote_name)
+                .map_err(|error| StorageError::ConstraintViolation(error.to_string()))?;
+            Ok(format!("[{remote_name}]\ntype = local\n"))
+        }
+        DestinationType::Cloud => {
+            validate_single_remote_stanza(&destination.rclone_config_blob, remote_name)
+        }
+    }
 }
 
 pub(crate) fn validate_single_remote_stanza(

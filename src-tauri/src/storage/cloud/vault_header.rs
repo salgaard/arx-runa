@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 const SCHEMA_VERSION: u32 = 1;
 const ARGON2_MIN_MEMORY_COST_KIB: u32 = 19_456;
@@ -97,6 +98,10 @@ impl VaultHeader {
                 self.schema_version,
             ));
         }
+        // The ID is also the name of the vault's folder on this computer, so it may be nothing else.
+        if !Uuid::parse_str(&self.vault_id).is_ok_and(|id| id.to_string() == self.vault_id) {
+            return Err(VaultHeaderError::InvalidVaultId);
+        }
         match self.tier {
             1 | 2 => {
                 // key_file_blake3 is a local-only hint field stripped before cloud upload;
@@ -168,6 +173,9 @@ pub enum VaultHeaderError {
     /// Schema version field does not match [`VaultHeader::SCHEMA_VERSION`].
     #[error("unsupported vault header schema version: {0}")]
     UnsupportedSchemaVersion(u32),
+    /// The `vault_id` field is not a UUID as the app writes it.
+    #[error("vault_id is not a valid UUID")]
+    InvalidVaultId,
     /// Tier field is neither `1` nor `2`.
     #[error("unsupported tier: {0}")]
     UnsupportedTier(u8),

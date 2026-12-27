@@ -57,6 +57,37 @@ pub enum IpcError {
 const FOLDER_HAS_ANOTHER_VAULT: &str = "Another vault already uses this storage folder, so nothing was changed there. \
      Give each vault its own folder.";
 
+/// Shown when the cloud has keys that this device never had.
+///
+/// The change was usually made on another device. But the vault here can also be the newest one, for
+/// example because version 0.1.10 changed its keys and didn't save the old salt. So the user must
+/// never be told to delete it without that condition. Syncing the other device first makes sure that
+/// the vault can be fetched: an interrupted change can leave a copy that nobody can open. "Lately"
+/// and not "that aren't synced": if the other device changed the keys without a connection, files
+/// that were synced since then can be missing from the cloud's list too.
+const KEYS_CHANGED_ELSEWHERE: &str = "The cloud has this vault with another password or key file, so nothing was changed there. \
+     If you changed it on another device: sync that device, save the files you have added here \
+     lately, delete the vault from this computer, and fetch it again. If this computer has the \
+     newest vault: delete vault-header.json in the storage folder, and sync again.";
+
+/// Shown when the cloud has the header of a key change, but not the rest. Nobody can fetch the vault
+/// then, so the one on this computer may be the only copy that opens. Version 0.1.10 could leave the
+/// same behind without another device, so the user needs a way out.
+const KEY_CHANGE_UNFINISHED_ELSEWHERE: &str = "The password or key file was changed on another device, but it hasn't sent everything to the \
+     cloud yet. Sync that device first, and don't delete the vault from this computer until then. \
+     If no other device has this vault: delete vault-header.json in the storage folder, and sync \
+     again.";
+
+/// Shown when the cloud has a copy with keys that this device has replaced, but not the one that it saw
+/// last. Files in it can be missing here, so the user has to choose which copy to keep.
+///
+/// Usually another device has synced. But after a recovery from a backup there may be no other device.
+/// The text must fit in the message without scrolling.
+const OLD_KEYS_SYNCED_ELSEWHERE: &str = "The cloud has another copy of this vault, with your old password or key file, so nothing was \
+     changed there. To keep the new one: save the files you have added on other devices lately, \
+     delete vault-header.json in the storage folder, and sync again. To keep the old one: save the \
+     files you have added here lately, delete the vault from this computer, and fetch it again.";
+
 impl From<crate::auth::AuthenticationError> for IpcError {
     /// Maps authentication errors to sanitised IPC error variants without leaking internal details.
     fn from(error: crate::auth::AuthenticationError) -> Self {
@@ -79,6 +110,16 @@ impl From<crate::auth::AuthenticationError> for IpcError {
                 IpcError::InvalidInput("No recovery slot configured for this vault".into())
             }
             A::FolderHasAnotherVault => IpcError::InvalidInput(FOLDER_HAS_ANOTHER_VAULT.into()),
+            A::KeysChangedElsewhere => IpcError::InvalidInput(KEYS_CHANGED_ELSEWHERE.into()),
+            A::KeyChangeUnfinishedElsewhere => {
+                IpcError::InvalidInput(KEY_CHANGE_UNFINISHED_ELSEWHERE.into())
+            }
+            A::OldKeysSyncedElsewhere => IpcError::InvalidInput(OLD_KEYS_SYNCED_ELSEWHERE.into()),
+            A::CloudHasNewerFiles => IpcError::InvalidInput(
+                "Another device has synced newer files, so nothing was changed. Sync this computer \
+                 first, and then try again."
+                    .into(),
+            ),
             A::StorageUnreachable => IpcError::CloudError(
                 "The storage for this vault can't be reached, so nothing was changed. \
                  Check your connection and try again."
@@ -183,6 +224,17 @@ impl From<crate::storage::SyncError> for IpcError {
             }
             Sy::Storage { source } => return IpcError::from(source),
             Sy::FolderHasAnotherVault => IpcError::InvalidInput(FOLDER_HAS_ANOTHER_VAULT.into()),
+            Sy::KeysChangedElsewhere => IpcError::InvalidInput(KEYS_CHANGED_ELSEWHERE.into()),
+            Sy::KeyChangeUnfinishedElsewhere => {
+                IpcError::InvalidInput(KEY_CHANGE_UNFINISHED_ELSEWHERE.into())
+            }
+            Sy::OldKeysSyncedElsewhere => IpcError::InvalidInput(OLD_KEYS_SYNCED_ELSEWHERE.into()),
+            Sy::BackupHasUnknownKeys => IpcError::InvalidInput(
+                "A backup has this vault with another password or key file, so nothing was changed \
+                 there. If you are sure that it is an old copy, delete vault-header.json in its \
+                 folder and sync again."
+                    .into(),
+            ),
             Sy::Transport {
                 source: source @ crate::storage::CloudTransportError::GoogleDriveApiDisabled { .. },
             } => return IpcError::from(source),

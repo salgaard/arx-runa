@@ -36,7 +36,7 @@ pub async fn change_password(
     if session_manager.state().await != crate::auth::LifecycleState::Active {
         return Err(AuthenticationError::SessionNotActive);
     }
-    check_storage_folder(cloud_transport, vault_header).await?;
+    check_storage_before_key_change(cloud_transport, session_manager, vault_header).await?;
 
     let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
     let current_params = argon2_parameters_from_json(&vault_header.argon2_params);
@@ -115,6 +115,7 @@ pub async fn change_password(
         &request.vault_db_path,
         &current_session_keys,
         &new_session_keys,
+        std::slice::from_ref(&vault_header.argon2_salt),
         &new_header,
         vault_id,
     )

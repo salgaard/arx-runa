@@ -51,6 +51,25 @@ pub enum AuthenticationError {
     #[error("the storage folder holds another vault")]
     FolderHasAnotherVault,
 
+    /// The cloud has keys that this device never had. Returned before anything has changed.
+    #[error("the cloud has the vault with another password or key file")]
+    KeysChangedElsewhere,
+
+    /// Another device has changed the keys, but the vault can't be fetched with them yet. Returned
+    /// before anything has changed.
+    #[error("another device has not finished changing the password or key file")]
+    KeyChangeUnfinishedElsewhere,
+
+    /// Another device has synced the vault with keys that this one has replaced. Returned before
+    /// anything has changed.
+    #[error("another device has synced the vault with the old password or key file")]
+    OldKeysSyncedElsewhere,
+
+    /// The cloud has files that this device doesn't know yet. New keys would remove them from the
+    /// cloud's list. Returned before anything has changed.
+    #[error("the cloud has newer files")]
+    CloudHasNewerFiles,
+
     /// The storage couldn't be reached. Returned before anything has changed.
     #[error("the storage could not be reached")]
     StorageUnreachable,
@@ -93,6 +112,10 @@ impl AuthenticationError {
             Self::InvalidRecoveryPhrase => "InvalidRecoveryPhrase",
             Self::NoRecoverySlot => "NoRecoverySlot",
             Self::FolderHasAnotherVault => "FolderHasAnotherVault",
+            Self::KeysChangedElsewhere => "KeysChangedElsewhere",
+            Self::KeyChangeUnfinishedElsewhere => "KeyChangeUnfinishedElsewhere",
+            Self::OldKeysSyncedElsewhere => "OldKeysSyncedElsewhere",
+            Self::CloudHasNewerFiles => "CloudHasNewerFiles",
             Self::StorageUnreachable => "StorageUnreachable",
             Self::KeyChangeUnfinished => "KeyChangeUnfinished",
             Self::SyncNeeded => "SyncNeeded",

@@ -39,9 +39,9 @@ pub async fn setup_recovery(
     if session_manager.state().await != crate::auth::LifecycleState::Active {
         return Err(AuthenticationError::SessionNotActive);
     }
-    check_storage_folder(cloud_transport, vault_header).await?;
+    let stored_copy = check_storage_folder(cloud_transport, session_manager, vault_header).await?;
     // Only the header is sent here. It must fit the manifest backup that is already in the cloud.
-    if cloud_transport.is_configured() && cloud_may_have_old_keys(session_manager).await {
+    if stored_copy.is_some_and(|stored_copy| !stored_copy.fits_current_keys()) {
         return Err(AuthenticationError::SyncNeeded);
     }
 

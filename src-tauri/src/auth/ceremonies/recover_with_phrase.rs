@@ -14,15 +14,11 @@ use crate::crypto::{
     wrap_master_key_for_recovery,
 };
 use crate::storage;
-use crate::storage::SqlCipherMetadataStore;
-use crate::storage::cloud::PENDING_POST_RECOVERY_PUSH_META_KEY;
-use crate::storage::cloud::upload_vault_header;
+use crate::storage::cloud::folder_check::remember_seen_manifest;
 use crate::storage::cloud::vault_header::{VaultHeader, VaultHeaderTrustPolicy};
 use crate::storage::cloud::{
     ManifestBackupSyncError, download_manifest_backup, download_vault_header,
-    upload_manifest_backup,
 };
-use crate::storage::metadata_store::MetadataStore;
 
 #[cfg(test)]
 use super::VAULT_HEADER_BLOB_NAME;
@@ -88,6 +84,7 @@ pub async fn recover_with_phrase(
         _ => return Err(AuthenticationError::VaultHeaderInvalid),
     };
 
+    let mut replaced_salts = Vec::new();
     let mut opened = open_recovery_slot(&header, &canonical, &vault_id);
     if db_exists {
         // An interrupted key change can leave the header that fits the database under another name.
@@ -98,6 +95,7 @@ pub async fn recover_with_phrase(
                 let other_opened = open_recovery_slot(&other.header, &canonical, &vault_id);
                 if fits_database(&other_opened, &request.vault_db_path).await {
                     local_header::adopt_header(&header_path, &other).await?;
+                    replaced_salts.push(header.argon2_salt);
                     header = other.header;
                     opened = other_opened;
                     break;
@@ -121,8 +119,9 @@ pub async fn recover_with_phrase(
 
     // Skip cloud download when a local DB copy already exists (local recovery
     // path). The existing DB will be re-keyed in place below.
+    let mut fetched_checksum = None;
     if !db_exists {
-        download_manifest_backup(
+        let manifest_checksum = download_manifest_backup(
             cloud_transport,
             &storage_staging_dir,
             &manifest_key_bytes,
@@ -132,6 +131,7 @@ pub async fn recover_with_phrase(
         )
         .await
         .map_err(map_manifest_backup_sync_error)?;
+        fetched_checksum = Some(manifest_checksum);
     }
 
     // Resolve argon2 params for the new primary slot.
@@ -174,6 +174,7 @@ pub async fn recover_with_phrase(
     let new_session_keys = SessionKeys::from_master_key_bytes(&new_master_key)?;
 
     // Update vault header with new credentials.
+    replaced_salts.push(header.argon2_salt);
     header.argon2_salt = encode_base64(new_salt.as_slice());
     header.argon2_params = argon2_parameters_to_json(&resolved_argon2_params);
     if let Some(key_file) = new_key_file_bytes.as_ref() {
@@ -199,6 +200,7 @@ pub async fn recover_with_phrase(
         &request.vault_db_path,
         &original_session_keys,
         &new_session_keys,
+        &replaced_salts,
         &header,
         &vault_id,
     )
@@ -213,69 +215,6 @@ pub async fn recover_with_phrase(
     }
     drop(original_session_keys);
 
-    // Best-effort cloud upload: when transport is unavailable (e.g. NoOp during
-    // local recovery), warn and continue. The next sync will push it to cloud.
-    let mut cloud_repair_complete = true;
-    if let Err(error) = upload_vault_header(&header, cloud_transport, &staging_dir).await {
-        tracing::warn!(
-            ?error,
-            "Failed to upload rekeyed vault header to cloud after phrase recovery; will sync later"
-        );
-        cloud_repair_complete = false;
-    }
-
-    // Re-upload manifest backup under the new manifest key. Without this,
-    // push_vault would fail to decrypt the stale cloud manifest (still
-    // encrypted with the old key) when checking the snapshot counter.
-    {
-        let new_manifest_key_bytes = Zeroizing::new(*new_session_keys.manifest_key.expose());
-        let new_sqlcipher_for_upload =
-            SqlcipherKey::from_slice(new_session_keys.sqlcipher_key.expose());
-        if let Err(error) = upload_manifest_backup(
-            &request.vault_db_path,
-            &new_sqlcipher_for_upload,
-            &new_manifest_key_bytes,
-            &vault_id,
-            cloud_transport,
-            &storage_staging_dir,
-        )
-        .await
-        {
-            tracing::warn!(
-                ?error,
-                "Failed to upload re-keyed manifest backup after phrase recovery; next sync will repair"
-            );
-            cloud_repair_complete = false;
-        }
-    }
-
-    // Record whether the cloud still needs the re-keyed snapshot. When the
-    // in-ceremony uploads could not reach a live transport (pre-auth recovery
-    // runs against NoOpCloudTransport), flag the vault so the first post-login
-    // sync re-pushes manifest/header/blobs under the new key. Until then a file
-    // read can surface a decryption error against the stale cloud snapshot.
-    {
-        let sqlcipher_key_bytes = Zeroizing::new(*new_session_keys.sqlcipher_key.expose());
-        let flag_value = if cloud_repair_complete { "0" } else { "1" };
-        match SqlCipherMetadataStore::open(&request.vault_db_path, &sqlcipher_key_bytes).await {
-            Ok(flag_store) => {
-                let result = flag_store
-                    .set_meta(PENDING_POST_RECOVERY_PUSH_META_KEY, flag_value)
-                    .await;
-                drop(flag_store);
-                if let Err(error) = result {
-                    tracing::warn!(?error, "Failed to record post-recovery push flag");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    "Failed to open vault DB to record post-recovery push flag"
-                );
-            }
-        }
-    }
-
     session_manager
         .finalize_session_install(
             install_reservation,
@@ -284,6 +223,23 @@ pub async fn recover_with_phrase(
             &request.vault_db_path,
         )
         .await?;
+    if let (Some(store), Some(manifest_checksum)) =
+        (session_manager.get_metadata_store().await, fetched_checksum)
+    {
+        remember_seen_manifest(&store, &manifest_checksum).await;
+    }
+    // Before the vault is open, there is often no connection to the cloud. Then the first sync sends
+    // the new keys, and also when the vault is being locked already. Otherwise the lock waits.
+    if let Ok(_operation_guard) = session_manager.begin_operation() {
+        upload_changed_keys(
+            &header,
+            &request.vault_db_path,
+            session_manager,
+            cloud_transport,
+            &vault_id,
+        )
+        .await;
+    }
 
     drop(new_salt);
     drop(new_key_file_bytes);
@@ -385,6 +341,7 @@ mod tests {
     use crate::storage::cloud::CloudTransport;
     use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport};
     use crate::storage::cloud::vault_header::VaultHeader;
+    use crate::storage::metadata_store::MetadataStore;
 
     /// Builds a [`RecoverWithPhraseRequest`] with default new-credential fields
     /// (Tier 1, `TEST_NEW_PASSWORD`, no key file).

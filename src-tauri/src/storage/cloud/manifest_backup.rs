@@ -113,7 +113,8 @@ pub(crate) fn decrypt_manifest_backup(
     Ok(plaintext)
 }
 
-/// Exports, encrypts, and uploads a manifest backup to the canonical cloud path.
+/// Exports, encrypts, and uploads a manifest backup to the canonical cloud path. Returns the checksum
+/// of what was uploaded.
 pub async fn upload_manifest_backup(
     vault_db_path: &Path,
     sqlcipher_key: &SqlcipherKey,
@@ -121,7 +122,7 @@ pub async fn upload_manifest_backup(
     vault_id: &VaultId,
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
-) -> Result<(), ManifestBackupSyncError> {
+) -> Result<String, ManifestBackupSyncError> {
     ensure_staging_directory(staging_dir)
         .await
         .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
@@ -174,30 +175,31 @@ pub async fn upload_manifest_backup(
         );
     }
 
-    Ok(())
+    Ok(checksum_of(&wire))
 }
 
-/// Downloads, decrypts, persists, and integrity-checks a manifest backup.
-pub async fn download_manifest_backup(
+/// Tells one manifest backup from another without decrypting it.
+fn checksum_of(wire: &[u8]) -> String {
+    blake3::hash(wire).to_hex().to_string()
+}
+
+/// Returns the checksum of the manifest backup in the cloud, also if it can't be decrypted.
+pub(crate) async fn read_manifest_checksum(
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
-    manifest_key: &[u8; 32],
-    vault_id: &VaultId,
-    destination_db_path: &Path,
-    sqlcipher_key: &SqlcipherKey,
-) -> Result<(), ManifestBackupSyncError> {
+) -> Result<String, ManifestBackupSyncError> {
+    let wire = download_encrypted_manifest(cloud_transport, staging_dir).await?;
+    Ok(checksum_of(&wire))
+}
+
+/// Downloads the encrypted manifest backup into memory.
+async fn download_encrypted_manifest(
+    cloud_transport: &dyn CloudTransport,
+    staging_dir: &Path,
+) -> Result<Vec<u8>, ManifestBackupSyncError> {
     ensure_staging_directory(staging_dir)
         .await
         .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
-
-    if tokio::fs::try_exists(destination_db_path)
-        .await
-        .map_err(|error| ManifestBackupSyncError::DbPersistIo(error.to_string()))?
-    {
-        return Err(ManifestBackupSyncError::DbPersistIo(
-            "destination exists".to_owned(),
-        ));
-    }
 
     let download_staging_path = staging_dir.join(MANIFEST_BACKUP_DOWNLOAD_STAGING_FILE_NAME);
     remove_file_if_present(&download_staging_path)
@@ -227,7 +229,7 @@ pub async fn download_manifest_backup(
         }
     }
 
-    let wire = match tokio::fs::read(&download_staging_path).await {
+    match tokio::fs::read(&download_staging_path).await {
         Ok(bytes) => {
             if let Err(cleanup_error) = remove_file_if_present(&download_staging_path).await {
                 tracing::warn!(
@@ -235,14 +237,38 @@ pub async fn download_manifest_backup(
                     "manifest-backup download staging cleanup failed after read"
                 );
             }
-            bytes
+            Ok(bytes)
         }
         Err(error) => {
             let _ = remove_file_if_present(&download_staging_path).await;
-            return Err(ManifestBackupSyncError::StagingIo(error.to_string()));
+            Err(ManifestBackupSyncError::StagingIo(error.to_string()))
         }
-    };
+    }
+}
 
+/// Downloads, decrypts, persists, and integrity-checks a manifest backup. Returns its checksum.
+///
+/// Changes nothing in the downloaded database. If it becomes the database of the vault, call
+/// [`super::folder_check::note_fetched_copy`] once it is open.
+pub async fn download_manifest_backup(
+    cloud_transport: &dyn CloudTransport,
+    staging_dir: &Path,
+    manifest_key: &[u8; 32],
+    vault_id: &VaultId,
+    destination_db_path: &Path,
+    sqlcipher_key: &SqlcipherKey,
+) -> Result<String, ManifestBackupSyncError> {
+    if tokio::fs::try_exists(destination_db_path)
+        .await
+        .map_err(|error| ManifestBackupSyncError::DbPersistIo(error.to_string()))?
+    {
+        return Err(ManifestBackupSyncError::DbPersistIo(
+            "destination exists".to_owned(),
+        ));
+    }
+
+    let wire = download_encrypted_manifest(cloud_transport, staging_dir).await?;
+    let checksum = checksum_of(&wire);
     let plaintext = decrypt_manifest_backup(&wire, manifest_key, vault_id)
         .map_err(|_| ManifestBackupSyncError::CryptoFailed)?;
 
@@ -282,7 +308,7 @@ pub async fn download_manifest_backup(
         return Err(ManifestBackupSyncError::IntegrityCheckFailed);
     }
 
-    Ok(())
+    Ok(checksum)
 }
 
 /// Exports the vault manifest as a SQLCipher snapshot using `VACUUM INTO`.
@@ -996,6 +1022,50 @@ mod tests {
             !download_staging_dir
                 .join(MANIFEST_BACKUP_DOWNLOAD_STAGING_FILE_NAME)
                 .exists()
+        );
+    }
+
+    /// The check before a sync downloads the manifest to a temporary file. If it wrote there, a full
+    /// disk or a crash could make a newer manifest look like a damaged one, and a sync replaces those.
+    #[tokio::test]
+    async fn test_download_manifest_backup_changes_nothing_in_the_copy() {
+        let directory = tempdir().unwrap();
+        let sqlcipher_key = [0x51; 32];
+        let manifest_key = [0x52; 32];
+        let vault_id = VaultId::from_uuid(Uuid::new_v4());
+        let database = directory.path().join("vault.db");
+        create_manifest_database(&database, &sqlcipher_key).await;
+        let cloud = MockCloudTransport::new();
+        let staging = directory.path().join("staging");
+        let uploaded_checksum = upload_manifest_backup(
+            &database,
+            &sqlcipher_key_from_bytes(sqlcipher_key),
+            &manifest_key,
+            &vault_id,
+            &cloud,
+            &staging,
+        )
+        .await
+        .unwrap();
+        let wire = download_encrypted_manifest(&cloud, &staging).await.unwrap();
+        let sent = decrypt_manifest_backup(&wire, &manifest_key, &vault_id).unwrap();
+
+        let copy = directory.path().join("copy.db");
+        let checksum = download_manifest_backup(
+            &cloud,
+            &staging,
+            &manifest_key,
+            &vault_id,
+            &copy,
+            &sqlcipher_key_from_bytes(sqlcipher_key),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(checksum, uploaded_checksum);
+        assert!(
+            std::fs::read(&copy).unwrap() == *sent,
+            "the copy must be what was sent"
         );
     }
 }

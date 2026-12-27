@@ -36,7 +36,7 @@ use crate::storage::{
 ///
 /// Blobs are written to `staging_pending` (`staging_dir/pending/`) so that
 /// `push_vault` (called with `staging_dir`) can locate them.
-async fn stage_one_file(
+pub(super) async fn stage_one_file(
     store: &SqlCipherMetadataStore,
     kek: &KeyEncryptionKey,
     staging_pending: &std::path::Path,
@@ -364,7 +364,7 @@ async fn test_sync_failure_on_one_destination_does_not_prevent_other_destination
 
 const BACKUP_ID: &str = "backup-destination";
 
-fn destination(destination_id: &str, is_primary: bool) -> DestinationSession {
+pub(super) fn destination(destination_id: &str, is_primary: bool) -> DestinationSession {
     DestinationSession {
         destination_id: destination_id.to_owned(),
         label: destination_id.to_owned(),
@@ -716,7 +716,13 @@ async fn test_files_missing_from_backup_are_counted_once_and_without_waiting_fil
     let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     let missing = async || {
-        count_files_missing_from_backup(&vault.store, vault.staging.path(), &vault.backup).await
+        count_files_missing_from_backup(
+            &vault.store,
+            vault.staging.path(),
+            &vault.backup,
+            &vault.vault.header,
+        )
+        .await
     };
 
     let small = vault.add_file().await;
@@ -765,15 +771,16 @@ struct SilentCloud {
 #[async_trait::async_trait]
 impl CloudTransport for SilentCloud {
     async fn upload_blob(&self, _: &Path, _: &str) -> Result<(), CloudTransportError> {
-        unreachable!("the check only lists files")
+        unreachable!("the check changes nothing")
     }
 
     async fn download_blob(&self, _: &str, _: &Path) -> Result<(), CloudTransportError> {
-        unreachable!("the check only lists files")
+        self.asked.notify_one();
+        std::future::pending().await
     }
 
     async fn delete_blob(&self, _: &str) -> Result<(), CloudTransportError> {
-        unreachable!("the check only lists files")
+        unreachable!("the check changes nothing")
     }
 
     async fn list_blobs(&self, _: &str) -> Result<Vec<String>, CloudTransportError> {
@@ -801,7 +808,13 @@ async fn test_lock_stops_the_check_of_a_backup_and_removes_its_login() {
     let backup = SilentCloud::default();
     let check = session.run_until_locked(async {
         let _config = config;
-        count_files_missing_from_backup(&vault.store, vault.staging.path(), &backup).await
+        count_files_missing_from_backup(
+            &vault.store,
+            vault.staging.path(),
+            &backup,
+            &vault.vault.header,
+        )
+        .await
     });
     let lock = async {
         backup.asked.notified().await;

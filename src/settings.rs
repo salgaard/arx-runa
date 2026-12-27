@@ -741,7 +741,7 @@ fn DeleteVaultForm() -> impl IntoView {
             <h3 class="text-lg font-semibold text-danger mb-4">"Delete Vault"</h3>
 
             <p class="text-sm text-bone mb-4">
-                "This action is permanent and cannot be undone. All local and remote data will be deleted."
+                "This deletes the vault from this computer, including files that aren't synced yet, and can't be undone. What is already in your cloud or backup folders stays there."
             </p>
 
             {move || {

@@ -132,7 +132,8 @@ impl SyncActions {
                     )
                     .await
                     {
-                        use_toast().warning(format!("Backup failed: {e}"));
+                        // Stays open: the text can say what the user has to do.
+                        use_toast().error(format!("Backup failed: {e}"));
                     }
 
                     let health =

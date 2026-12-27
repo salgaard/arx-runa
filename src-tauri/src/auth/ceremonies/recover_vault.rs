@@ -11,6 +11,7 @@ use crate::auth::session::{SessionKeys, SessionManager};
 use crate::auth::staging;
 use crate::crypto::{SqlcipherKey, VaultId};
 use crate::storage;
+use crate::storage::cloud::folder_check::note_fetched_copy;
 use crate::storage::cloud::vault_header::{VaultHeader, VaultHeaderTrustPolicy};
 use crate::storage::cloud::{ManifestBackupSyncError, download_manifest_backup};
 
@@ -97,7 +98,7 @@ pub async fn recover_vault(
     storage::staging::ensure_staging_directory(&storage_staging_dir)
         .await
         .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
-    download_manifest_backup(
+    let manifest_checksum = download_manifest_backup(
         cloud_transport,
         &storage_staging_dir,
         &manifest_key_bytes,
@@ -116,6 +117,9 @@ pub async fn recover_vault(
             &request.vault_db_path,
         )
         .await?;
+    if let Some(store) = session_manager.get_metadata_store().await {
+        note_fetched_copy(&store, &manifest_checksum).await;
+    }
 
     drop(key_file_bytes);
     Ok(vault_id)

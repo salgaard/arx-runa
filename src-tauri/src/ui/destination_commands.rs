@@ -7,6 +7,7 @@ use zeroize::{Zeroize, Zeroizing};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::auth::local_header::read_current_header;
 use crate::auth::session::VaultOperation;
 use crate::storage::cloud::backup::count_files_missing_from_backup;
 use crate::storage::cloud::destination_session::{
@@ -32,7 +33,7 @@ use crate::ui::types::{
     BeginOauthSetupResponse, DestinationEntry, DestinationSessionConfig, DriveChoice,
     OauthPollResponse, SetPrimaryResult,
 };
-use crate::ui::vault_paths::vault_staging_dir;
+use crate::ui::vault_paths::{resolve_vault_by_id, vault_staging_dir};
 
 /// Validate a local `path_prefix` before creating a destination session.
 ///
@@ -466,10 +467,14 @@ async fn count_files_missing_from(
         .find(|session| session.destination_id == destination_id)
         .ok_or_else(|| IpcError::NotFound("Destination not found".into()))?;
 
+    let (_, _, header_path) = resolve_vault_by_id(vault_id)?;
+    let vault_header = read_current_header(&header_path).await?;
+
     let config = TemporaryRcloneConfig::create().await?;
     let binary_path = rclone_binary_path(state.app_handle.get());
     let transport = build_destination_transport(binary_path, &config.path(), &destination).await?;
-    match count_files_missing_from_backup(&db, &vault_staging_dir(vault_id), &transport).await {
+    let staging_dir = vault_staging_dir(vault_id);
+    match count_files_missing_from_backup(&db, &staging_dir, &transport, &vault_header).await {
         Ok(count) => Ok(Some(count)),
         Err(SyncError::Transport { source }) => {
             tracing::warn!(error = %source, "could not check the new primary destination");

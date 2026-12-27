@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 77.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 81.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -24,8 +24,7 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 2 | A device with the old password overwrites the vault in the cloud | Tested | Medium |
-| 48 | A password change during a sync can leave the wrong files in the cloud | Read | Small |
+| 48 | An interrupted password change can leave a copy in the cloud that nobody can open | Tested | Medium |
 | 49 | Backup copies keep the old password until the next sync | Read | Medium |
 | 5 | "Pull & Sync" throws away local changes | Partly tested | Large |
 | 4 | Shared files stop working after a new password, new key file or recovery | Tested | Medium |
@@ -39,11 +38,14 @@ The most important issues are first, both the groups and the issues in each grou
 |-----|-------|----------|------|
 | 6 | Key file vaults can't be managed from Settings after unlocking | Read | Small |
 | 58 | The automatic lock stops a long sync | Read | Medium |
-| 56 | A vault can't be fetched from a folder or drive with the password | Partly tested | Small |
 | 57 | The OneDrive login stops working after about 90 days | Read | Medium |
+| 2 | After a password change, other devices must fetch the vault again | Read | Large |
 | 70 | Dropped files can end up in another vault | Read | Small |
 | 52 | A fetched vault doesn't use the storage you chose | Read | Medium |
 | 72 | A backup to a drive that isn't mounted lands on the computer's own disk | Partly tested | Small |
+| 78 | A new backup says "In sync" before anything was copied to it | Partly tested | Small |
+| 79 | Errors on the Settings page can appear out of sight | Tested | Small |
+| 80 | A recovery says that it worked, also if the cloud refused the vault | Read | Small |
 | 39 | A vault can be created without choosing a folder | Tested | Small |
 | 76 | Inside a folder, the path shows an ID instead of the folder's name | Tested | Small |
 | 68 | The upload window can stay open after an upload | Read | Small |
@@ -100,22 +102,20 @@ Numbers 26-37 are [ideas for later](#ideas-for-later).
 
 ## Bugs
 
-### 2. A device with the old password overwrites the vault in the cloud
+### 2. After a password change, other devices must fetch the vault again
 
-**What happens:** you use the same vault on two devices and change the password on device A. Device B still has the old password and an older copy of the vault. When B syncs, it replaces the vault in the cloud with its own. The password change is undone in the cloud, and new files from A disappear from the cloud's file list. When A syncs again, it overwrites B in the same way. Neither device says anything.
+**What happens:** you use the same vault on two devices and change the password or key file on device A, or recover the vault there. Device B still has the old keys. When B syncs, it is stopped, and the cloud isn't changed. But you can't enter the new password on B, or choose in the app which copy to keep. You have to save the files that you added there lately, delete the vault from B, and fetch it again. If you forget to save them, they are lost. If B has the newest vault instead, for example after a change with version 0.1.10 or older, you have to delete `vault-header.json` in the storage folder by hand. The same goes for A, if B synced new files with the old keys before the change reached the cloud: A is stopped too, and you have to choose.
 
-A new key file or a recovery should give the same result, because they also change the keys. Only the password change was tested.
+**Why:** `check_folder_before_writing` (`src-tauri/src/storage/cloud/folder_check.rs`) finds keys that the vault never had, or a copy with old keys that it hasn't seen, and stops. But nothing can take that copy over. "Recover Vault from Cloud" refuses a vault that is already on the computer.
 
-**Why:** normally B is stopped with a conflict, because the cloud has a newer snapshot counter. After the password change, B can't decrypt the cloud's manifest. `push_vault` treats that as "nothing in the cloud yet" (`CloudManifestUnreadable`, `src-tauri/src/storage/cloud/sync.rs:536`) and uploads its own manifest and header. That rule exists so a device can repair the cloud after a recovery, but it applies to every device.
+**Suggested fix:** a window with two buttons instead of the long messages (`KEYS_CHANGED_ELSEWHERE` and `OLD_KEYS_SYNCED_ELSEWHERE` in `src-tauri/src/ui/error.rs`). The app does the rest, and no files get lost with either button:
 
-**Tested:** without a password change, B gets a conflict as it should. After the change, B's sync succeeds, the cloud's backup opens with the old password and not the new one, and A's new file is gone from the list.
+- **"Keep the one on this computer":** the sync replaces the copy in the cloud, as it does now when `vault-header.json` has been deleted by hand.
+- **"Use the one in the cloud":** the app asks for the password or key file of that copy, because it can't open it without. It fetches the copy and puts it in place of the vault here. The files that only this computer has must come along: their keys are encrypted again with the new key. "Pull & Sync" does something similar for files that wait to be uploaded, but it loses other changes (issue 5). The new header and database must be put in place so that the vault opens wherever it stops, as `change_vault_keys` does.
 
-**Suggested fix:**
+If the other device hasn't sent everything yet (`KEY_CHANGE_UNFINISHED_ELSEWHERE`), nobody can open the copy in the cloud. Then the window can't offer the second button.
 
-- Only allow the overwrite when this device has a repair waiting. The flag exists (`PENDING_POST_RECOVERY_PUSH_META_KEY`), and all three ways of changing the keys set it when the upload fails. So does unlocking, when it finishes a change that was interrupted. But the flag is saved in the database, and a sync uploads the database before it clears the flag. A device that fetches the vault then gets the flag too, so it must be cleared there.
-- Otherwise compare the salt in the cloud's header with the local one. If they differ, stop and say "The password was changed on another device", and let the user enter the new one and fetch the vault.
-
-**How to test:** two devices with one shared test cloud, for all three ways of changing the keys. B must be stopped, and the cloud must be unchanged. The test `test_push_vault_treats_stale_manifest_from_rekey_as_first_push_and_succeeds` expects today's behaviour and has to change.
+**How to test:** two devices with one shared test cloud, as in `scenarios_two_devices.rs`. After a change on A, use the copy in the cloud on B: B must open with the new password, a file that only B has must be there, and the next sync must work. With a wrong password, nothing may change on B. Then the same with "Keep the one on this computer": the cloud must have B's copy, and A must get the window.
 
 ### 4. Shared files stop working after a new password, new key file or recovery
 
@@ -213,7 +213,7 @@ Three smaller problems in the same place:
 
 **Where:** `push_vault` (`src-tauri/src/storage/cloud/sync.rs:517-549`).
 
-**Suggested fix:** read the cloud's manifest again after the upload and warn if it isn't the one just sent. A real lock is hard, because the cloud services work differently.
+**Suggested fix:** `push_vault` checks the folder a second time when the files are uploaded, and then sees that the cloud is newer (`ManifestContents::Newer`), but goes on. It can't just report a conflict there: the uploaded files are no longer in `pending`, so "Pull & Sync" would lose them. Keep them in `pending` until the manifest is sent, or let the pull bring them along. Between that check and the upload of the manifest, a few seconds are left. A real lock is hard, because the cloud services work differently.
 
 **How to test:** let a second device sync between the read and the upload in a test cloud.
 
@@ -285,7 +285,7 @@ Google Drive uses a client ID that each user makes, so nobody else can cut off t
 
 ### 45. A vault header that can't be read is replaced
 
-Before writing to a storage folder, the app checks which vault is in it (`refuse_another_vaults_folder` in `src-tauri/src/storage/cloud/sync.rs`). If the header there can't be read, the app takes it for a damaged one and replaces it, because that repairs the vault. But it could also belong to another vault, made by a newer version of the app.
+Before writing to a storage folder, the app checks which vault is in it (`read_folder_contents` in `src-tauri/src/storage/cloud/folder_check.rs`). If the header there can't be read, the app takes it for a damaged one and replaces it, because that repairs the vault. But it could also belong to another vault, made by a newer version of the app.
 
 There is no newer header format today, so this can't happen yet. **Fix it before the format changes:** stop if the header has an unknown `schema_version`, and only replace it if it isn't valid JSON. **Test:** a header with a higher version must still be there afterwards.
 
@@ -299,17 +299,15 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 **How to test:** use a test vault without important files, and check afterwards that it can be recovered on another device.
 
-### 48. A password change during a sync can leave the wrong files in the cloud
+### 48. An interrupted password change can leave a copy in the cloud that nobody can open
 
-**What happens:** you change the password or key file while a sync is running. The sync started with the old keys, and can finish by putting the old vault header back in the cloud. The old password then works there again, or the header no longer fits the list of files (the manifest backup). In that case the vault can't be fetched on another device at all. The app thinks that the cloud is up to date. The next sync repairs it, but if the computer is lost before that, so is the vault.
+**What happens:** you change the password or key file, and the connection drops between the two files that are sent to the cloud. The vault header there then has the new keys, and the list of files (the manifest backup) the old ones. Until the next sync, the vault can't be fetched on another device, with neither password. If the computer is lost before that, so is the vault.
 
-**Why:** `sync_to_cloud` and `sync_backup` hold `sync_mutex`, so only one of them runs at a time. `change_password` and `rotate_key_file` (`src-tauri/src/ui/auth_commands.rs`) don't take it.
+**Why:** `try_upload_changed_keys` (`src-tauri/src/auth/ceremonies/helpers.rs`) and `push_vault` (`src-tauri/src/storage/cloud/sync.rs`) replace the two files one after the other.
 
-The header and the manifest backup are also two files. If the connection drops after the first one, they don't fit each other until the next sync.
+**Suggested fix:** keep the old pair in the cloud until both new files are there.
 
-**Suggested fix:** hold `sync_mutex` during both commands, and say that a sync is running if it is taken. For the two files: keep the old pair in the cloud until both new ones are there.
-
-**How to test:** start a sync against a slow simulated cloud, change the password, and let both finish. The copy in the cloud must open with the new password.
+**How to test:** let the upload of the manifest backup fail after the header was sent. The copy in the cloud must still open, with the old or the new password.
 
 ### 49. Backup copies keep the old password until the next sync
 
@@ -384,18 +382,6 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 
 **How to test:** preview a shared file, and check that no file is created in the temporary folder. Save one next to an existing `.tmp` file, which must still be there. `security_audit.rs` should cover previews of shared files too.
 
-### 56. A vault can't be fetched from a folder or drive with the password
-
-**What happens:** "Recover Vault from Cloud" lets you choose "Local Filesystem" and "External Drive". With the password, both stop with "Invalid rclone config". So a backup on an external drive can only be used with the recovery phrase, and a vault without a phrase can't be fetched from it in the app.
-
-**Why:** `recover_vault_from_cloud` (`src-tauri/src/ui/auth_commands.rs:1134`) always expects a cloud login, and a folder has none. `recover_vault_from_cloud_with_phrase` handles both. The two are almost the same code, and only one of them got the fix.
-
-**Tested:** only the check that stops it, with the empty login that a folder has. The rest was read.
-
-**Suggested fix:** share the code that connects to the storage and prepares the vault's folder, so there is only one version. Issues 50, 51 and 52 are in the same two functions, so fix them together.
-
-**How to test:** make a backup in a folder, and fetch the vault from it on a new device, both with the password and with the phrase.
-
 ### 57. The OneDrive login stops working after about 90 days
 
 **What happens:** about 90 days after you signed in to OneDrive, the app can't reach your files, also if you use it every day. There is no button to sign in again, as there is for Google Drive. The files are still in OneDrive.
@@ -445,7 +431,7 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 
 - `sync_commands.rs`, `sharing_commands.rs` and `auth_commands.rs` have 1,500 to 1,700 lines each without tests. Twelve commands in them are longer than 100 lines, and `check_share_receipts` is 283.
 - `sharing_commands.rs` has its own SQL in eight places, and its own decryption (issue 55).
-- The code that builds a cloud connection is repeated six times, and the two ways to fetch a vault are nearly the same (issue 56).
+- The code that builds a cloud connection is repeated six times, and the two ways to fetch a vault are nearly the same. Issues 50, 51 and 52 are in those two functions, so fix them together.
 - Commands are hard to test. `tauri::test::mock_app()` lets a scenario test call them, but not the ones that start rclone or need the real window. Issues 5, 51, 52 and 54-56 are all in such code.
 
 Smaller points about the structure:
@@ -589,6 +575,40 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 **Tested:** seen in the app, in a folder two levels down.
 
 **Suggested fix:** keep a list of the opened folders with both ID and name in the vault state, and show the names. The list must be cleared when the vault is locked. **How to test:** a unit test for the list, and open a folder in a folder with `run-app`.
+
+### 78. A new backup says "In sync" before anything was copied to it
+
+**What happens:** you add a backup on the Destinations page. It says "In sync" right away, although nothing has been copied to it. If you don't sync after that, you may think that you have a backup while the folder is empty.
+
+**Why:** `get_backup_health` (`src-tauri/src/ui/sync_commands.rs`) only returns backups with failed or waiting files. Files from before the backup was added are only found missing at the next sync. The page (`src/destinations.rs`) shows "In sync" for every backup that isn't in that list.
+
+**Partly tested:** seen in the app with an empty vault. That it's the same for a vault with files comes from reading the code.
+
+**Suggested fix:** save when a backup last finished without failures. Until then, show "Not synced yet".
+
+**How to test:** sync a file, add a backup, and check that its health says that it has never been synced. After a sync it must say "In sync".
+
+### 79. Errors on the Settings page can appear out of sight
+
+**What happens:** you enter a new password and press "Change Password". If it fails, for example because the current password is wrong, the fields become empty and nothing else seems to happen. The error is above the fields, and in a window of the normal size you have scrolled past it when you press the button.
+
+**Why:** the four cards in `src/settings.rs` show their error under the title, and nothing scrolls to it.
+
+**Tested:** seen in the app at 800 by 600, the size it opens with.
+
+**Suggested fix:** show the error next to the button, where the user is looking.
+
+**How to test:** enter a wrong current password in a window of the normal size. The error must be visible without scrolling.
+
+### 80. A recovery says that it worked, also if the cloud refused the vault
+
+**What happens:** you change the password on device A, and then recover the vault with the phrase on device B. The vault on B opens, and the app says "Vault recovered successfully". But the cloud keeps the copy from A, and nothing says so until you sync. Until then, you may think that the files you added on B are in the cloud.
+
+**Why:** `recover_vault_with_phrase` (`src-tauri/src/ui/auth_commands.rs`) only writes the error of the sync after the recovery to the log, because the next sync would normally repair it. But `KeysChangedElsewhere`, `KeyChangeUnfinishedElsewhere` and `OldKeysSyncedElsewhere` stay until the user has chosen a copy.
+
+**Suggested fix:** return the refusal together with the result, and show it in the window. It belongs with the two buttons from issue 2.
+
+**How to test:** change the password on one device, and recover the vault with the phrase on another one. The app must say that the cloud wasn't changed.
 
 ## Security and privacy improvements
 

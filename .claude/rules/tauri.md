@@ -16,7 +16,7 @@ paths:
 - UI knows: `vault_id`, status, display metadata — never raw keys
 - Decrypted files stay in memory, also for previews and for files from others: never a temporary file. Only a file that the user saves is written, and only to the folder they chose
 - Long commands (sync, backup, upload, download, sharing) must hold back the automatic lock, but not the lock button: see `begin_operation()` in `.claude/rules/auth.md`
-- Commands that sync, replace the database or change the primary storage take `sync_mutex` with `lock_out_sync(&state)?`, so they never run at the same time
+- Commands that sync, replace the database, or change the primary storage, the keys or the recovery phrase take `sync_mutex` with `lock_out_sync(&state)?`, so they never run at the same time
 - All I/O commands `async`; long-running ops use `tauri::ipc::Channel<T>` for streaming
 - `get_file_content` non-streaming; reject files > 50 MiB with `InvalidInput`
 - Validate vault-relative paths: allowlist + explicit traversal/absolute-path rejection (not denylist-only)

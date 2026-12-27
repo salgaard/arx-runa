@@ -59,6 +59,24 @@ Storing the header in the cloud is what makes new-device recovery possible witho
 
 If the upload fails while you change your password or key file, the change still counts on this computer, and the app asks you to sync to update the cloud. Until then, you can't fetch the vault on another device with the new password or key file.
 
+A new password or key file also replaces the list of files in the cloud. So if another device has synced files that this one doesn't have yet, Arx Runa refuses the change until you have synced.
+
+If you use the vault on several devices, the others still have the old password or key file after a change. They can't read what is in the cloud any more, so Arx Runa stops them before they overwrite it. It sees this from the salt in the vault header, which is new after every change. Each vault remembers the salts it had earlier, and if the cloud has one that it never had, nothing there is changed. You then choose which copy to keep:
+
+- **You changed it on another device:** sync that device, so that the cloud has everything. Then save the files you have added on this one lately, delete the vault from this computer, and fetch it again with the new password or key file.
+- **This computer has the newest vault:** delete `vault-header.json` in the storage folder, and sync again. The vault on this computer then replaces the one in the cloud. This can be needed after a change with version 0.1.10 or older, because those didn't save the old salt.
+
+If the other device was interrupted before it had sent everything, nobody can open the copy in the cloud yet. Arx Runa then asks you to sync that device first, and not to delete the vault from this computer. If no other device has the vault, or you no longer have that device, keep the vault here as described above.
+
+The device with the new password or key file is careful too. It may replace a copy with the old one, but only the copy that it saw there last. Each vault remembers a checksum of that copy. If it's another one, a device with the old password has probably synced since: maybe it added files before the change reached the cloud, or you chose to keep its copy. It can also happen after a recovery from a backup, because the cloud can have newer files than the backup. Arx Runa then changes nothing, and you choose:
+
+- **Keep the new password or key file:** save the files you have added on the other device lately, delete `vault-header.json` in the storage folder, and sync this computer again. Then fetch the vault again on the other device.
+- **Keep the old one:** save the files you have added on this computer lately, delete the vault from it, and fetch it again.
+
+A backup is often an older copy, so there Arx Runa only looks at the salt. A backup with a salt that the vault never had isn't changed. If you are sure that it is an old copy, delete `vault-header.json` in its folder and sync again. The files in it don't have to be copied again.
+
+Every device needs a version of Arx Runa with this check: 0.1.10 and older versions overwrite the cloud.
+
 ## Sync sequence
 
 The diagram below shows a complete push and pull cycle, including conflict detection. All blob uploads are randomised in order and parallelised; the manifest backup is uploaded last, after all chunks are confirmed.
@@ -75,6 +93,13 @@ sequenceDiagram
     note over User,Cloud: Push Flow (upload local changes)
     User->>Sync: push()
     Sync->>Meta: get_meta("snapshot_counter") #45;#62; local_counter
+    Sync->>RT: download_blob("vault-header.json", temp)
+    RT->>Cloud: rclone copyto vault-header.json
+    Cloud-->>RT: vault-header.json
+    RT-->>Sync: temp file
+    break another vault, or keys that this vault never had
+        Sync-->>User: STOPPED - nothing is changed in the cloud
+    end
     Sync->>RT: download_blob("manifest/manifest-backup.blob", temp)
     RT->>Cloud: rclone copyto manifest/manifest-backup.blob
     Cloud-->>RT: manifest-backup.blob
@@ -83,8 +108,8 @@ sequenceDiagram
     break cloud_counter #62; local_counter
         Sync-->>User: CONFLICT - pull first
     end
-    break cloud_counter #60; local_counter
-        Sync-->>User: CONFLICT - cloud manifest older than local
+    break old keys, and not the copy that this device saw last
+        Sync-->>User: STOPPED - nothing is changed in the cloud
     end
 
     Sync->>Meta: get all staged blob_names

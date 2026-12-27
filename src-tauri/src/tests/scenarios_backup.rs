@@ -697,6 +697,7 @@ mod sync_to_destination_tests {
                 copy_vault_to_new_primary(
                     &MockCloudTransport::new(),
                     &folder,
+                    &ctx.store,
                     std::slice::from_ref(blob_name),
                     &ctx.vault.vault_db_path,
                     &ctx.sqlcipher_key,
