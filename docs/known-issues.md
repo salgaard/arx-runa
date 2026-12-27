@@ -780,11 +780,11 @@ Issues 94 and 95 then use the first function for keyrings and lists. A folder on
 
 **What happens today:** the password makes the keys that encrypt everything. So a new password encrypts all file keys and the list again. Other devices are locked out (issue 2), shares stop working (issue 4), backups keep the old password (issue 49), and a recovery can be refused without a message (issue 80).
 
-**What to build:** the part "Keys" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules K1 to K13. The trial (issue 91) and issue 93 must be done first. It works without issue 95: the one list that there is now is then encrypted with the newest vault key.
+**What to build:** the part "Keys" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules K1 to K13, and F1 to F3 for the keyrings in backups. The trial (issue 91) and issue 93 must be done first. It works without issue 95: the one list that there is now is then encrypted with the newest vault key.
 
 - A random vault key, and a new one for each password change. File keys are no longer encrypted with something that a password change touches.
 - A keyring with all keys so far, locked with the password (and the key file on the USB drive), and a second time with the recovery phrase. It replaces `vault-header.json`. The decision has a table of what goes in and where the rest goes.
-- A password change asks for the 24 words, as it does now. Without them the old phrase stops working. The window says so clearly, and offers a new phrase right away (K13).
+- A password change asks for the 24 words, as it does now. Without them the old phrase stops working. The window says so clearly, and offers a new phrase right away. After two password changes at the same moment, it always does (K13).
 - The rule for keyrings: read all, write one that has everything, remove the others. Issue 95 needs the same one for lists. So build it once, in `storage`, and let `auth` only say what a keyring has. The waiting (K1 and K8) belongs to keyrings alone.
 - A window that asks for the new password when it was changed on another device, and for both if two were changed at the same moment.
 - When a device waits before it syncs, the window says why: the password was changed on another device and must be typed here (K1), or the keyring isn't in the cloud, and another device may have changed it (K8).
@@ -793,13 +793,13 @@ Issues 94 and 95 then use the first function for keyrings and lists. A folder on
 
 **Decide first** with `/interactive-design`:
 
-- **The exact format of the keyring:** how the password, the phrase and the first vault key lock and prove it (K12). Try to use only what the app already uses today. Issues 22 and 38 are about what can be read without the password.
-- **What the window offers if a keyring stops the sync and nobody knows its password.** It can be a fake by someone with an old password, or the user has forgotten it.
+- **The exact format of the keyring:** how the password and the phrase lock it, and how each vault key proves it (K12). Try to use only what the app already uses today. Issues 22 and 38 are about what can be read without the password.
+- **What the window offers if a keyring stops the sync and nobody knows its password.** It can be a fake by someone with an old password, or the user has forgotten it. If it is a fake and somebody types the old password, the attacker can read everything new. Refusing every password that was replaced isn't enough as a rule: adding a phrase also makes a new vault key, but keeps the password (K13).
 - How the local database is locked.
 
-Someone who knows encryption must check the finished design, if possible before it is built, and the code before version 1.0.
+Then check it as the decision describes under "How the keyring is checked": the list of attacks before it is built, a test for each of them, and at the end a new session that tries to break it.
 
-**How to test:** a scenario test for each of the rules K1 to K11, with the same steps as the situation in the simulation, and the check that fails there when the rule is broken. For K12, put faked keyrings in the cloud: one with a vault key of its own that says that it replaces all others, a real one in which one byte was changed, and one with the readable part of one keyring and the locked part of another. A device that has the vault must ignore them without asking for a password, and a new device must refuse them, with the password and with the phrase. For K13: after a password change with the 24 words, the phrase opens the vault. After one without them, it doesn't, and the window says so. A phrase that was added on one device works after the other ones have synced.
+**How to test:** a scenario test for each of the rules K1 to K11, with the same steps as the situation in the simulation, and the check that fails there when the rule is broken. For K12, put faked keyrings in the cloud: one with a vault key of its own that says that it replaces all others, a real one in which one byte was changed, and one with the readable part of one keyring and the locked part of another. A device that has the vault must ignore them without asking for a password, and a new device must refuse them, with the password and with the phrase. Also one that was made with an old password, and says that it has all keys but can only prove the old ones: a device with the newest key must ignore it. A device that was off during the password change asks for the new password once, opens the real keyring with it, and ignores the fake after that. For K4: copy a computer, and change the password on both at the same moment. Files from both must still open. For K11: a device that has seen a keyring in the folder must not ask before the waiting time is over. For K13: after a password change with the 24 words, the phrase opens the vault. After one without them, it doesn't, and the window says so. A phrase that was added on one device works after the other ones have synced. After two password changes at the same moment, no phrase works, and the window offers a new one. For F1 to F3: a backup gets the new keyring without waiting, also if its drive was connected days later, and nothing is written to a backup that was filled and is now empty.
 
 Also: a file that was shared before the change opens afterwards, and the phrase opens files from before two password changes. Update the invariants 9, 14, 18 and 19, `docs/how-it-works`, the glossary and `.claude/rules`.
 
@@ -807,13 +807,13 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 
 **What happens today:** all devices share one list, and each sync replaces it. So "Pull & Sync" has to exchange the whole database, and loses what it doesn't know about (issues 5, 23, 52, 54, 71, 84, 85 and 87).
 
-**What to build:** the parts "Lists and blobs" and "Merging" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules L1 to L11 and M1 to M9. Issues 94 and 99 must be done first. If it is too much for one session, build it in this order. Each step works on its own:
+**What to build:** the parts "Lists and blobs" and "Merging" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules L1 to L12 and M1 to M9, and F1 to F3 for the lists in backups. Issues 94 and 99 must be done first. If it is too much for one session, build it in this order. Each step works on its own:
 
 1. **Versions and merging in the database:** a version for each field, marks for deleted files and revoked shares, and one function that merges rows into any table. "Pull & Sync" uses it instead of exchanging the database.
 2. **Lists with new names:** the sync reads all, merges, writes one and removes the others, with the part that issue 94 built for keyrings. Don't build it a second time. "Pull & Sync", the checks for conflicts and the history from Decision-012 go away.
-3. **Backups** (L11): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again.
+3. **Backups** (L11 and F1 to F3): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again.
 
-**How to test:** a scenario test for each of the rules L1 to L11 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. Update the invariants 10 and 20 and `.claude/rules`.
+**How to test:** a scenario test for each of the rules L1 to L12 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. For L12, let a blob never show up in the mock cloud: its copy must stay on the device, and it must be sent again. For M5, pack two files together and delete one on each device. After the first deletion the other file must still open, and after both devices have synced, the key must be gone. For F1, sync a file to the vault's storage and let its upload to the backup fail: the list in the backup must not have the file. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. Update the invariants 10 and 20 and `.claude/rules`.
 
 ### 99. Files in a backup that keeps deleted files can't be opened
 
@@ -821,7 +821,7 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 
 **Why:** `sync_backup` (`src-tauri/src/ui/sync_commands.rs`) sends the same list to both kinds of backup, and deleting a file removes its key from the database.
 
-**Suggested fix:** remove the mode (chosen on 27 December 2026). Rule M5 of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md) makes sure that the key of a deleted file is gone, so the mode can't do what it promises. All backups then work like "Mirror", so the choice disappears from the window, the database and `docs/use-cases`. A backup that had the mode loses the contents of deleted files at its next sync. Nobody could open them. Idea 100 is the better way to get a deleted file back.
+**Suggested fix:** remove the mode (chosen on 27 December 2026). Rule M5 of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md) makes sure that the key of a deleted file is gone, so the mode can't do what it promises. All backups then work like "Mirror", so the choice disappears from the window, the database and `docs/use-cases`. A backup that had the mode loses the contents of deleted files at its next sync. Nobody could open them.
 
 **How to test:** delete a file and sync a backup: its blobs must be gone there too. A vault with a backup in the old mode must still open and sync.
 
@@ -942,11 +942,11 @@ When you connect Backblaze B2, the window says where to make a key, but not whic
 | 34 | Shares that update | Today a share is a copy from the moment it was made. |
 | 35 | Sharing from OneDrive | Not possible today without an account for the receiver. See `docs/notes/gdrive-onedrive-sharing-feasibility.md`. |
 | 36 | A written manual test | Creating a key file vault, recovery and picking files can't be tested automatically, and no scan replaces trying the app. |
-| 37 | A security test by someone else | Nobody outside the project has tested the app. The keyring of issue 94 must be checked before version 1.0, see Decision-013. |
+| 37 | A security test by someone else | Nobody outside the project has tested the app. Until then, we check the keyring of issue 94 ourselves, see Decision-013. |
 | 86 | One list of files for each device | Decided: not this, but lists that are never overwritten. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). |
 | 96 | Encrypt everything again | For when somebody else knows the password and may have copied the old lists. New keys for all files, and every file is uploaded again. Builds on idea 29 and issue 94. |
 | 97 | Send only the changes in a sync | Makes syncs of very large vaults faster. The simulation of it found no mistakes, but each device must remember what it has sent. Lists already say whether they are complete (rule L10 in Decision-013), so it can be added later. |
-| 100 | Recently deleted | A deleted file can be brought back for 30 days. Until then, "deleted" is a normal field that can be undone. The final mark (rule M4 in Decision-013) and removing the key (M5) come after that. |
+| 100 | Recently deleted | Decided on 27 December 2026: not this. Deleted means deleted (rules M4 and M5 in Decision-013). |
 
 **Limits that are chosen, not bugs:**
 
