@@ -1,4 +1,4 @@
-"""Simulates devices that share a vault through a cloud folder in which no list or key file is ever overwritten.
+"""Simulates devices that share a vault through a cloud folder in which no list or keyring is ever overwritten.
 
 It checks the rules in docs/architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md. Three
 devices add, rename, delete and share files, and change contacts, settings and the password. Their syncs overlap and
@@ -29,7 +29,7 @@ PATIENCE = 10  # must be longer than that
 DEVICES = 3
 
 
-class KeyFile:
+class Keyring:
     """Holds all vault keys so far, locked with one password. New lists use the key `current`.
 
     A key is (counter, device, number), so any two can be compared. Which keys a file holds can be seen without the
@@ -60,8 +60,8 @@ class Device:
         self.outbox = set()  # blobs that wait for their upload
         self.keys = set()
         self.passwords = set()  # typed on this device, each named after the key that came with it
-        self.key_file = None  # the newest that it knows, also if it isn't visible yet. It can always be sent again
-        self.missing_since = None  # when it first looked and didn't find that key file
+        self.keyring = None  # the newest that it knows, also if it isn't visible yet. It can always be sent again
+        self.missing_since = None  # when it first looked and didn't find that keyring
         self.waits_for_password = False
         self.listed_at = 0
         self.sent = {}  # what it uploaded, by name
@@ -71,7 +71,7 @@ class Device:
 class Cloud:
     def __init__(self, simulation):
         self.simulation = simulation
-        self.lists, self.key_files = {}, {}
+        self.lists, self.keyrings = {}, {}
         self.blobs, self.trash = set(), set()
         self.visible_from, self.uploaded_at, self.damaged = {}, {}, set()
         self.delay, self.damages = None, False  # what happens to the next uploads, if it isn't left to chance
@@ -187,18 +187,18 @@ class Design:
         key = (max(device.keys)[0] + 1, device.identity, self.new_id())
         device.keys.add(key)
         device.passwords.add(key)
-        self.send_key_file(device, key)
+        self.send_keyring(device, key)
 
-    def send_key_file(self, device, current):
-        name, content = self.new_id(), KeyFile(device.keys, current)
-        if self.broken != "forgets a new key file that isn't visible yet":
-            device.key_file, device.missing_since = content, None
+    def send_keyring(self, device, current):
+        name, content = self.new_id(), Keyring(device.keys, current)
+        if self.broken != "forgets a new keyring that isn't visible yet":
+            device.keyring, device.missing_since = content, None
         device.sent[name] = content
-        self.cloud.upload(self.cloud.key_files, name, content)
+        self.cloud.upload(self.cloud.keyrings, name, content)
 
     def sync(self, slot):
         device = self.devices[slot]
-        if not (yield from self.sync_key_files(slot)):
+        if not (yield from self.sync_keyrings(slot)):
             return
         found = yield from self.merge_lists(slot)
         list_first = self.broken == "sends the list before the blobs"
@@ -208,17 +208,17 @@ class Design:
         if list_first:
             yield from self.send_blobs(device)
 
-    def sync_key_files(self, slot):
-        """If one key file has everything, removes the others. If none does, writes one. True if lists can be sent."""
+    def sync_keyrings(self, slot):
+        """If one keyring has everything, removes the others. If none does, writes one. True if lists can be sent."""
         device, cloud = self.devices[slot], self.cloud
         device.listed_at = self.now
-        seen = {name: cloud.key_files[name] for name in cloud.visible(cloud.key_files, slot)}
+        seen = {name: cloud.keyrings[name] for name in cloud.visible(cloud.keyrings, slot)}
         yield
-        trusts_names = self.broken == "removes key files after seeing only the name of the new one"
+        trusts_names = self.broken == "removes keyrings after seeing only the name of the new one"
         for name in [name for name in seen if name in cloud.damaged and not (trusts_names and name in device.sent)]:
             del seen[name]
             if name in device.sent:
-                cloud.key_files.pop(name, None)
+                cloud.keyrings.pop(name, None)
                 yield
 
         closed = []
@@ -234,56 +234,56 @@ class Design:
         for name in closed:
             del seen[name]
         if not seen:  # the real app asks the user, because this can also be the wrong folder
-            if self.broken == "puts a missing key file back at once" and device.key_file:
+            if self.broken == "puts a missing keyring back at once" and device.keyring:
                 device.missing_since = self.now
-                self.check_key_file(slot, device.key_file.current)
-                self.send_key_file(device, device.key_file.current)
+                self.check_keyring(slot, device.keyring.current)
+                self.send_keyring(device, device.keyring.current)
             return False
 
         for found in seen.values():
             device.keys |= found.keys
         known = list(seen.values())
-        if device.key_file and self.broken != "never puts a missing key file back":
-            known.append(device.key_file)
+        if device.keyring and self.broken != "never puts a missing keyring back":
+            known.append(device.keyring)
         newest = max(found.current for found in known)
         usable = [name for name, found in seen.items() if found.current == newest]
         best = [name for name in usable if all(seen[name].has_all_of(other) for other in known)]
-        if self.broken == "the newest key file always wins":
+        if self.broken == "the newest keyring always wins":
             best = usable
         if best:
             keep = min(best)
-            device.key_file, device.missing_since = seen[keep], None
+            device.keyring, device.missing_since = seen[keep], None
             for name in seen:
                 if name != keep:
-                    cloud.key_files.pop(name, None)
+                    cloud.keyrings.pop(name, None)
                     yield
             return True
 
-        two_changes = usable and not (device.key_file and all(device.key_file.has_all_of(other) for other in known))
-        if not two_changes:  # its own key file has everything, but isn't there: not yet, not any more, or it was lost
+        two_changes = usable and not (device.keyring and all(device.keyring.has_all_of(other) for other in known))
+        if not two_changes:  # its own keyring has everything, but isn't there: not yet, not any more, or it was lost
             if device.missing_since is None:
                 device.missing_since = self.now
-            if self.now - device.missing_since <= PATIENCE and self.broken != "puts a missing key file back at once":
-                return bool(usable) or self.broken == "uses a key before its key file is visible"
+            if self.now - device.missing_since <= PATIENCE and self.broken != "puts a missing keyring back at once":
+                return bool(usable) or self.broken == "uses a key before its keyring is visible"
         if self.nothing_changed(slot, seen):
-            self.check_key_file(slot, newest)
-            self.send_key_file(device, newest)
+            self.check_keyring(slot, newest)
+            self.send_keyring(device, newest)
             yield
         return False  # the next sync uses it
 
     def was_replaced(self, device, found, seen):
-        """Whether another key file has everything of this one. That can be seen without the password."""
+        """Whether another keyring has everything of this one. That can be seen without the password."""
         if self.broken == "asks for passwords that were replaced":
             return False
-        others = list(seen.values()) + ([device.key_file] if device.key_file else [])
+        others = list(seen.values()) + ([device.keyring] if device.keyring else [])
         return any(other.has_all_of(found) and other.current > found.current for other in others)
 
     def nothing_changed(self, slot, seen):
-        """Looks again right before writing a key file. The first look can be old, if the computer was asleep since."""
-        visible = self.cloud.visible(self.cloud.key_files, slot)
+        """Looks again right before writing a keyring. The first look can be old, if the computer was asleep since."""
+        visible = self.cloud.visible(self.cloud.keyrings, slot)
         same = {name for name in visible if name not in self.cloud.damaged} == set(seen)
         self.devices[slot].listed_at = self.now
-        return same or self.broken == "doesn't look again before writing a key file"
+        return same or self.broken == "doesn't look again before writing a keyring"
 
     def merge_lists(self, slot):
         """Downloads and opens every visible list, and merges them in one transaction. Returns those that it opened."""
@@ -329,7 +329,7 @@ class Design:
     def sync_lists(self, slot, found):
         """If one list has everything, removes the others. If none does, writes one."""
         device, cloud = self.devices[slot], self.cloud
-        rows, current = self.rows_to_send(device), device.key_file.current
+        rows, current = self.rows_to_send(device), device.keyring.current
         complete = {name: saved.key for name, saved in found.items() if saved.rows == rows}
         newest = max([current] + [saved.key for saved in found.values()])
         best = [name for name, key in complete.items() if key == newest or self.broken == "keeps lists with an old key"]
@@ -372,11 +372,11 @@ class Simulation(Design):
         self.now, self.last_id, self.calm = 0, 0, False
         self.cloud = Cloud(self)
         first, name = (0, 0, self.new_id()), self.new_id()
-        self.cloud.key_files[name] = KeyFile([first], first)
+        self.cloud.keyrings[name] = Keyring([first], first)
         self.cloud.visible_from[name], self.cloud.uploaded_at[name] = [0] * DEVICES, 0
         self.devices = [Device(self.new_id()) for _ in range(DEVICES)]
         for device in self.devices:
-            device.key_file = self.cloud.key_files[name]
+            device.keyring = self.cloud.keyrings[name]
             device.keys, device.passwords = {first}, {first}
         self.running = [None] * DEVICES
         self.wrong_clock = [self.random.randrange(60) for _ in range(DEVICES)]
@@ -399,11 +399,11 @@ class Simulation(Design):
     def user_types_password(self, slot, found):
         """Sometimes only after a long time. Until then this device doesn't sync."""
         device = self.devices[slot]
-        key_files = self.cloud.intact(self.cloud.key_files)
-        seen = [content for name, content in key_files.items() if self.could_see(slot, name)]
+        keyrings = self.cloud.intact(self.cloud.keyrings)
+        seen = [content for name, content in keyrings.items() if self.could_see(slot, name)]
         if any(other.has_all_of(found) and other.current > found.current for other in seen):
             self.problem("asks for a password that was replaced")
-        typed = self.calm or device.key_file is None or self.random.random() < 0.05
+        typed = self.calm or device.keyring is None or self.random.random() < 0.05
         self.waits += not typed
         return typed
 
@@ -513,7 +513,7 @@ class Simulation(Design):
             ["device lost", "vault folder copied", "computer saved", "computer restored"]
             + ["cloud saved", "old files back", "cloud restored", "blob back"]
         )
-        if kind == "device lost" and cloud.visible(cloud.key_files, slot):
+        if kind == "device lost" and cloud.visible(cloud.keyrings, slot):
             self.lose(lambda: self.replace_device(slot, Device(self.new_id()), fetch=True))
         elif kind == "vault folder copied" and other != slot:
             self.lose(lambda: self.replace_device(slot, copy.deepcopy(self.devices[other])))
@@ -522,10 +522,10 @@ class Simulation(Design):
         elif kind == "computer restored" and self.saved_device:
             self.lose(lambda: self.replace_device(self.saved_device[0], copy.deepcopy(self.saved_device[1])))
         elif kind == "cloud saved":
-            self.saved_cloud = (dict(cloud.lists), dict(cloud.key_files))
+            self.saved_cloud = (dict(cloud.lists), dict(cloud.keyrings))
         elif kind == "old files back" and self.saved_cloud:
             cloud.lists.update(self.saved_cloud[0])
-            cloud.key_files.update(self.saved_cloud[1])
+            cloud.keyrings.update(self.saved_cloud[1])
         elif kind == "cloud restored" and self.saved_cloud:
             self.lose(self.restore_cloud)
         elif kind == "blob back" and cloud.trash:
@@ -534,7 +534,7 @@ class Simulation(Design):
     def replace_device(self, slot, device, fetch=False):
         self.devices[slot], self.running[slot] = device, None
         if fetch:
-            for _ in self.sync_key_files(slot):
+            for _ in self.sync_keyrings(slot):
                 pass
             for _ in self.merge_lists(slot):
                 pass
@@ -542,7 +542,7 @@ class Simulation(Design):
     def restore_cloud(self):
         """Not during a sync: a device that is cleaning up can't notice it. The next sync repairs that, but no rule
         prevents it."""
-        self.cloud.lists, self.cloud.key_files = dict(self.saved_cloud[0]), dict(self.saved_cloud[1])
+        self.cloud.lists, self.cloud.keyrings = dict(self.saved_cloud[0]), dict(self.saved_cloud[1])
         self.running = [None] * DEVICES
 
     def lose(self, event):
@@ -558,8 +558,8 @@ class Simulation(Design):
 
     def held(self):
         cloud, rows, changes = self.cloud, set(), set()
-        key_files = cloud.intact(cloud.key_files).values()
-        keys = set().union(*[device.keys for device in self.devices], *[found.keys for found in key_files])
+        keyrings = cloud.intact(cloud.keyrings).values()
+        keys = set().union(*[device.keys for device in self.devices], *[found.keys for found in keyrings])
         states = [device.state for device in self.devices]
         states += [saved.rows for saved in cloud.intact(cloud.lists).values() if saved.key in keys]
         blobs = cloud.blobs.union(*[device.outbox for device in self.devices])
@@ -577,14 +577,14 @@ class Simulation(Design):
         self.problems.append((self.now, text))
 
     def could_see(self, slot, name):
-        """Whether the last look of this device at the key files showed this one."""
+        """Whether the last look of this device at the keyrings showed this one."""
         listed_at = self.devices[slot].listed_at
         return self.cloud.visible_from[name][slot] <= listed_at and self.cloud.uploaded_at[name] < listed_at
 
-    def check_key_file(self, slot, current):
-        """A device is about to write a key file. Its password must not be one that was replaced."""
+    def check_keyring(self, slot, current):
+        """A device is about to write a keyring. Its password must not be one that was replaced."""
         cloud, device = self.cloud, self.devices[slot]
-        for name, found in cloud.intact(cloud.key_files).items():
+        for name, found in cloud.intact(cloud.keyrings).items():
             if current in found.keys and found.current > current:
                 was_there = device.missing_since is not None and cloud.uploaded_at[name] <= device.missing_since
                 if was_there or self.could_see(slot, name):
@@ -593,7 +593,7 @@ class Simulation(Design):
                     self.races += 1  # sent in the last moments, so nobody can know. The next sync removes the old one
 
     def check_list(self, slot, key, rows):
-        for name, found in self.cloud.intact(self.cloud.key_files).items():
+        for name, found in self.cloud.intact(self.cloud.keyrings).items():
             newer = key in found.keys and found.current > key
             if newer and self.could_see(slot, name):
                 self.problem("a new list opens with an old password")
@@ -603,7 +603,7 @@ class Simulation(Design):
     def cloud_state(self):
         """What a new device gets if the user knows all passwords."""
         cloud, state = self.cloud, {}
-        keys = set().union(*[found.keys for found in cloud.intact(cloud.key_files).values()])
+        keys = set().union(*[found.keys for found in cloud.intact(cloud.keyrings).values()])
         for saved in cloud.intact(cloud.lists).values():
             if saved.key in keys:
                 merge(state, saved.rows, self.broken)
@@ -670,12 +670,12 @@ class Simulation(Design):
                     self.problem("an old value won over a newer one")
                     break
                 before = self.changes[before][1]
-        key_files, lists = list(cloud.intact(cloud.key_files).values()), cloud.intact(cloud.lists).values()
-        if len(key_files) != 1:
-            self.problem(f"{len(key_files)} passwords open the vault")
-        elif key_files[0].current != max(key for device in self.devices for key in device.keys):
+        keyrings, lists = list(cloud.intact(cloud.keyrings).values()), cloud.intact(cloud.lists).values()
+        if len(keyrings) != 1:
+            self.problem(f"{len(keyrings)} passwords open the vault")
+        elif keyrings[0].current != max(key for device in self.devices for key in device.keys):
             self.problem("an old password is back")
-        elif any(saved.key != key_files[0].current for saved in lists if saved.key in key_files[0].keys):
+        elif any(saved.key != keyrings[0].current for saved in lists if saved.key in keyrings[0].keys):
             self.problem("a list still opens with an old password")
 
     # --- the run ---
@@ -694,7 +694,7 @@ class Simulation(Design):
             if luck < 0.16:
                 self.act(slot)  # also while this device syncs
             elif luck < 0.17:
-                if self.running[slot] is None and device.key_file and not device.waits_for_password:
+                if self.running[slot] is None and device.keyring and not device.waits_for_password:
                     self.change_password(device)
             elif luck < 0.185:
                 self.bad_luck(slot)
@@ -714,11 +714,11 @@ class Simulation(Design):
 
     def finished(self):
         cloud, state = self.cloud, self.devices[0].state
-        key_files, lists = list(cloud.intact(cloud.key_files).values()), cloud.intact(cloud.lists).values()
+        keyrings, lists = list(cloud.intact(cloud.keyrings).values()), cloud.intact(cloud.lists).values()
         return (
-            len(key_files) == 1
+            len(keyrings) == 1
             and all(device.state == state and not device.outbox for device in self.devices)
-            and all(saved.key == key_files[0].current and saved.rows == state for saved in lists)
+            and all(saved.key == keyrings[0].current and saved.rows == state for saved in lists)
         )
 
 
@@ -796,17 +796,17 @@ def two_passwords_one_after_the_other(s):
 def two_passwords_at_the_same_moment(s):
     s.change_password(s.devices[0])
     s.add(0)
-    s.sync_all_of(0, 0)  # its list needs the key that only its own key file has
+    s.sync_all_of(0, 0)  # its list needs the key that only its own keyring has
     s.change_password(s.devices[1])  # hasn't seen the other one yet
     s.sync_all_of(2)
 
 
-def new_key_file_never_arrives(s):
+def new_keyring_never_arrives(s):
     s.cloud.delay = [NEVER] * DEVICES
     s.change_password(s.devices[0])
 
 
-def new_key_file_never_arrives_but_the_list_does(s):
+def new_keyring_never_arrives_but_the_list_does(s):
     s.add(0)
     s.sync_all_of(0, 0)
     s.cloud.delay = [NEVER] * DEVICES
@@ -815,7 +815,7 @@ def new_key_file_never_arrives_but_the_list_does(s):
     s.sync_all_of(0, 0)
 
 
-def new_key_file_arrives_damaged(s):
+def new_keyring_arrives_damaged(s):
     s.add(0)
     s.sync_all_of(0, 0)
     s.cloud.damages = True
@@ -823,22 +823,22 @@ def new_key_file_arrives_damaged(s):
     s.sync_all_of(0)
 
 
-def new_key_file_shows_up_late(s):
+def new_keyring_shows_up_late(s):
     s.cloud.delay = [0, LATEST, 0]
     s.change_password(s.devices[0])
-    s.sync_all_of(0)  # removes the old key file
-    s.sync_all_of(1)  # finds no key file at all
+    s.sync_all_of(0)  # removes the old keyring
+    s.sync_all_of(1)  # finds no keyring at all
 
 
-def provider_puts_the_old_key_file_back(s):
-    old = dict(s.cloud.key_files)
+def provider_puts_the_old_keyring_back(s):
+    old = dict(s.cloud.keyrings)
     s.change_password(s.devices[0])
     s.sync_all_of(0, 1, 2)
-    s.cloud.key_files = old
+    s.cloud.keyrings = old
 
 
-def computer_sleeps_before_it_writes_a_key_file(s):
-    provider_puts_the_old_key_file_back(s)
+def computer_sleeps_before_it_writes_a_keyring(s):
+    provider_puts_the_old_keyring_back(s)
     s.sync_all_of(0, 1)
     s.now += PATIENCE + 1
     asleep = s.sync(1)
@@ -868,10 +868,10 @@ def new_list_arrives_damaged(s):
     s.sync_all_of(0, 0)
 
 
-def list_is_visible_before_its_key_file(s):
+def list_is_visible_before_its_keyring(s):
     s.cloud.delay = [0, LATEST, 0]
     work = s.sync(1)
-    s.step(work)  # has looked at the key files
+    s.step(work)  # has looked at the keyrings
     s.change_password(s.devices[0])
     s.cloud.delay = [0] * DEVICES
     s.add(0)
@@ -981,17 +981,17 @@ SITUATIONS = {
     # keys
     "syncs without the new password": new_password_not_typed_yet,
     "asks for passwords that were replaced": two_passwords_one_after_the_other,
-    "the newest key file always wins": two_passwords_at_the_same_moment,
-    "forgets a new key file that isn't visible yet": new_key_file_never_arrives,
-    "uses a key before its key file is visible": new_key_file_never_arrives_but_the_list_does,
-    "removes key files after seeing only the name of the new one": new_key_file_arrives_damaged,
-    "puts a missing key file back at once": new_key_file_shows_up_late,
-    "never puts a missing key file back": provider_puts_the_old_key_file_back,
-    "doesn't look again before writing a key file": computer_sleeps_before_it_writes_a_key_file,
+    "the newest keyring always wins": two_passwords_at_the_same_moment,
+    "forgets a new keyring that isn't visible yet": new_keyring_never_arrives,
+    "uses a key before its keyring is visible": new_keyring_never_arrives_but_the_list_does,
+    "removes keyrings after seeing only the name of the new one": new_keyring_arrives_damaged,
+    "puts a missing keyring back at once": new_keyring_shows_up_late,
+    "never puts a missing keyring back": provider_puts_the_old_keyring_back,
+    "doesn't look again before writing a keyring": computer_sleeps_before_it_writes_a_keyring,
     # lists and blobs
     "removes lists before the new one is visible": new_list_never_arrives,
     "removes lists after seeing only the name of the new one": new_list_arrives_damaged,
-    "removes lists that it can't open": list_is_visible_before_its_key_file,
+    "removes lists that it can't open": list_is_visible_before_its_keyring,
     "keeps lists with an old key": password_changed_after_the_last_list,
     "equal lists have no order": two_devices_clean_up_equal_lists,
     "sends the list before the blobs": a_new_file,
@@ -1049,7 +1049,7 @@ def main():
             if not rule:
                 as_expected &= not failed
                 print(f"  {waits} times a sync waited for a password")
-                print(f"  {races} times an old key file was written in the same moment as a newer one")
+                print(f"  {races} times an old keyring was written in the same moment as a newer one")
     print("as expected" if as_expected else "NOT AS EXPECTED")
     sys.exit(not as_expected)
 

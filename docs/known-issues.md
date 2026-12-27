@@ -27,7 +27,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 51 | Fetching a vault from the cloud can delete files that haven't been synced | Read | Small |
 | 91 | Trial: sync without overwriting files, on real clouds | Not tried | Medium |
 | 93 | Deleted and replaced files stay readable in the cloud | Tested | Medium |
-| 94 | A vault key of its own, in key files that are never overwritten | Read | Large |
+| 94 | A vault key of its own, in keyrings that are never overwritten | Read | Large |
 | 95 | Lists of files that are never overwritten, and one way to merge them | Read | Large |
 | 49 | Backup copies keep the old password until the next sync (94 will solve it) | Read | Medium |
 | 5 | "Pull & Sync" throws away local changes (95 will solve it) | Read | Large |
@@ -94,7 +94,7 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 45 | A vault header that can't be read is replaced | Read | Small |
+| 45 | A vault header that can't be read is replaced (94 will solve it) | Read | Small |
 | 61 | The command files hold logic that belongs in the backend | Read | Large |
 | 62 | Two test runs at the same time make each other fail | Tested | Small |
 | 92 | The real cloud tests say "ok" without a login | Tested | Small |
@@ -285,6 +285,8 @@ Google Drive uses a client ID that each user makes, so nobody else can cut off t
 **Suggested fix:** let users enter their own Microsoft client ID, as for Google Drive. **How to test:** the same tests as for Google Drive.
 
 ### 45. A vault header that can't be read is replaced
+
+**Don't fix this on its own:** issue 94 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). Nothing is replaced any more, and a device stops when it finds a newer format (rule L10).
 
 Before writing to a storage folder, the app checks which vault is in it (`read_folder_contents` in `src-tauri/src/storage/cloud/folder_check.rs`). If the header there can't be read, the app takes it for a damaged one and replaces it, because that repairs the vault. But it could also belong to another vault, made by a newer version of the app.
 
@@ -727,7 +729,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 - One of the checks of the simulation fails.
 - A file that was listed once is missing in a later listing, although nobody removed it, or it takes longer than an hour until a new one is listed.
-- A list or key file that was deleted for good can still be read.
+- A list or keyring that was deleted for good can still be read.
 - The sync in point 3 takes more than a minute at 20 Mbit/s, or more than 500 MB of memory. Then the small files with only the changes (idea 97) must be part of the design from the start.
 
 **What the user must do:** load the login variables in a terminal, as described in `docs/guides/development.md`, and start the trial with one command. The rest runs by itself, in folders with random names that it removes afterwards.
@@ -770,33 +772,36 @@ After a password change, the old header and the old list of files are still ther
 - On B2, remove blobs for good that were hidden more than 30 days ago. The app already talks to B2 directly (`src-tauri/src/sharing/b2_api.rs`). `b2_list_file_versions` shows when a file was hidden, and works with a key for one bucket. Only in the vault's own folder, with the time of B2, and at most once a day. Old versions of files that were replaced go too, until 94 and 95 no longer replace any.
 - Never call `rclone cleanup`: on Google Drive it empties the user's whole trash.
 
-Issues 94 and 95 then use the first function for key files and lists. A folder on the computer and S3-compatible storages have no trash. If an S3 bucket keeps versions, the app can't change that, so say it in `docs/guides`.
+Issues 94 and 95 then use the first function for keyrings and lists. A folder on the computer and S3-compatible storages have no trash. If an S3 bucket keeps versions, the app can't change that, so say it in `docs/guides`.
 
 **How to test:** one test for each rule. With a mock B2: a blob that was hidden 31 days ago goes, one of 29 days stays, one that was uploaded again stays, and so does everything outside the vault's folder. On the real clouds: a file that was deleted for good can't be read or listed any more, and a deleted blob is in the trash.
 
-### 94. A vault key of its own, in key files that are never overwritten
+### 94. A vault key of its own, in keyrings that are never overwritten
 
 **What happens today:** the password makes the keys that encrypt everything. So a new password encrypts all file keys and the list again. Other devices are locked out (issue 2), shares stop working (issue 4), backups keep the old password (issue 49), and a recovery can be refused without a message (issue 80).
 
-**What to build:** the part "Keys" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules K1 to K12. The trial (issue 91) and issue 93 must be done first. It works without issue 95: the one list that there is now is then encrypted with the newest vault key.
+**What to build:** the part "Keys" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules K1 to K13. The trial (issue 91) and issue 93 must be done first. It works without issue 95: the one list that there is now is then encrypted with the newest vault key.
 
 - A random vault key, and a new one for each password change. File keys are no longer encrypted with something that a password change touches.
-- A key file with all keys so far, locked with the password (and the key file on the USB drive), and with a public key that belongs to the recovery phrase.
-- The rule for key files: read all, write one that has everything, remove the others. Issue 95 needs the same one for lists. So build it once, in `storage`, and let `auth` only say what a key file has. The waiting (K1 and K8) belongs to key files alone.
+- A keyring with all keys so far, locked with the password (and the key file on the USB drive), and a second time with the recovery phrase. It replaces `vault-header.json`. The decision has a table of what goes in and where the rest goes.
+- A password change asks for the 24 words, as it does now. Without them the old phrase stops working. The window says so clearly, and offers a new phrase right away (K13).
+- The rule for keyrings: read all, write one that has everything, remove the others. Issue 95 needs the same one for lists. So build it once, in `storage`, and let `auth` only say what a keyring has. The waiting (K1 and K8) belongs to keyrings alone.
 - A window that asks for the new password when it was changed on another device, and for both if two were changed at the same moment.
-- When a device waits before it syncs, the window says why: the password was changed on another device and must be typed here (K1), or the key file isn't in the cloud, and another device may have changed it (K8).
-- A password change sends the key file to the vault's storage and all backups of this device, and starts a sync there. The window names the backups that still open with the old password, also those that another device updates.
+- When a device waits before it syncs, the window says why: the password was changed on another device and must be typed here (K1), or the keyring isn't in the cloud, and another device may have changed it (K8).
+- A password change sends the keyring to the vault's storage and all backups of this device, and starts a sync there. The window names the backups that still open with the old password, also those that another device updates.
 - After a password change, the window also says that someone who knows the old password must lose their access to the cloud folder. Otherwise they can still put faked files in it (see the consequences in the decision).
 
 **Decide first** with `/interactive-design`:
 
-- **How a device knows that a key file is real** (rule K12). The decision proposes a proof over the whole file, with a secret that is in every key file and can also be calculated from the phrase. Still open: how the other devices accept a new secret when a phrase is added or replaced, and whether the app offers a new phrase with a password change, because someone with the old password knows the old secret. The standard that sharing uses (HPKE, RFC 9180) has a mode for a shared secret (PSK) that may fit the phrase's part. But the app has its own code for HPKE, without that mode.
-- What in the key file can be read without the password (see issues 22 and 38).
+- **The exact format of the keyring:** how the password, the phrase and the first vault key lock and prove it (K12). Try to use only what the app already uses today. Issues 22 and 38 are about what can be read without the password.
+- **What the window offers if a keyring stops the sync and nobody knows its password.** It can be a fake by someone with an old password, or the user has forgotten it.
 - How the local database is locked.
 
-Someone who knows encryption must check the result before version 1.0.
+Someone who knows encryption must check the finished design, if possible before it is built, and the code before version 1.0.
 
-**How to test:** a scenario test for each of the rules K1 to K11, with the same steps as the situation in the simulation, and the check that fails there when the rule is broken. For K12, put a faked key file in the cloud: with a vault key of its own, locked with the real public key of the phrase, and saying that it replaces all others. A recovery with the phrase on a new device must refuse it, and a device that has the vault must ignore it without asking for a password. Do the same with a real key file in which one byte was changed. Also: a file that was shared before the change opens afterwards, and the phrase opens the vault after two password changes. Update the invariants 14, 18 and 19 and `.claude/rules`.
+**How to test:** a scenario test for each of the rules K1 to K11, with the same steps as the situation in the simulation, and the check that fails there when the rule is broken. For K12, put faked keyrings in the cloud: one with a vault key of its own that says that it replaces all others, a real one in which one byte was changed, and one with the readable part of one keyring and the locked part of another. A device that has the vault must ignore them without asking for a password, and a new device must refuse them, with the password and with the phrase. For K13: after a password change with the 24 words, the phrase opens the vault. After one without them, it doesn't, and the window says so. A phrase that was added on one device works after the other ones have synced.
+
+Also: a file that was shared before the change opens afterwards, and the phrase opens files from before two password changes. Update the invariants 9, 14, 18 and 19, `docs/how-it-works`, the glossary and `.claude/rules`.
 
 ### 95. Lists of files that are never overwritten, and one way to merge them
 
@@ -805,7 +810,7 @@ Someone who knows encryption must check the result before version 1.0.
 **What to build:** the parts "Lists and blobs" and "Merging" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules L1 to L11 and M1 to M9. Issues 94 and 99 must be done first. If it is too much for one session, build it in this order. Each step works on its own:
 
 1. **Versions and merging in the database:** a version for each field, marks for deleted files and revoked shares, and one function that merges rows into any table. "Pull & Sync" uses it instead of exchanging the database.
-2. **Lists with new names:** the sync reads all, merges, writes one and removes the others, with the part that issue 94 built for key files. Don't build it a second time. "Pull & Sync", the checks for conflicts and the history from Decision-012 go away.
+2. **Lists with new names:** the sync reads all, merges, writes one and removes the others, with the part that issue 94 built for keyrings. Don't build it a second time. "Pull & Sync", the checks for conflicts and the history from Decision-012 go away.
 3. **Backups** (L11): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again.
 
 **How to test:** a scenario test for each of the rules L1 to L11 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. Update the invariants 10 and 20 and `.claude/rules`.
@@ -937,7 +942,7 @@ When you connect Backblaze B2, the window says where to make a key, but not whic
 | 34 | Shares that update | Today a share is a copy from the moment it was made. |
 | 35 | Sharing from OneDrive | Not possible today without an account for the receiver. See `docs/notes/gdrive-onedrive-sharing-feasibility.md`. |
 | 36 | A written manual test | Creating a key file vault, recovery and picking files can't be tested automatically, and no scan replaces trying the app. |
-| 37 | A security test by someone else | Nobody outside the project has tested the app. The key file of issue 94 must be checked before version 1.0, see Decision-013. |
+| 37 | A security test by someone else | Nobody outside the project has tested the app. The keyring of issue 94 must be checked before version 1.0, see Decision-013. |
 | 86 | One list of files for each device | Decided: not this, but lists that are never overwritten. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). |
 | 96 | Encrypt everything again | For when somebody else knows the password and may have copied the old lists. New keys for all files, and every file is uploaded again. Builds on idea 29 and issue 94. |
 | 97 | Send only the changes in a sync | Makes syncs of very large vaults faster. The simulation of it found no mistakes, but each device must remember what it has sent. Lists already say whether they are complete (rule L10 in Decision-013), so it can be added later. |
