@@ -15,13 +15,14 @@ use zeroize::Zeroizing;
 use crate::auth::types::user::{AuthUser, AuthUserStore};
 use crate::crypto::SqlcipherKey;
 use crate::storage::error::StorageError;
+use crate::storage::list_history::{ListHistory, add_sync, read_list_history};
 use crate::storage::metadata_store::MetadataStore;
 use crate::storage::schema::{
     apply_backup_v5_migration, apply_canonical_schema, apply_device_id_v7_migration,
     apply_epoch_v2_migration, apply_file_shares_v10_migration, apply_gdrive_sharing_v8_migration,
-    apply_pending_backup_v6_migration, apply_shares_cascade_v9_migration,
-    apply_sharing_v3_migration, apply_sharing_v4_migration, seed_manifest_meta,
-    validate_manifest_meta, validate_schema_integrity, verify_sqlcipher_key,
+    apply_list_history_v11_migration, apply_pending_backup_v6_migration,
+    apply_shares_cascade_v9_migration, apply_sharing_v3_migration, apply_sharing_v4_migration,
+    seed_manifest_meta, validate_manifest_meta, validate_schema_integrity, verify_sqlcipher_key,
 };
 use crate::storage::types::{
     ChunkRecord, EpochBlobRecord, EpochBufferEntry, Node, NodeId, NodeType, SyncChunkRecord,
@@ -31,6 +32,15 @@ use crate::storage::validation::{
     validate_blob_name_uuid_v4, validate_chunk_target_node,
     validate_immutable_meta_matches_expected, validate_size_padded_matches_chunk_size,
 };
+
+/// Which sync a copy of the vault is from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotState {
+    pub(crate) snapshot_counter: u64,
+    /// `None` if the copy is from version 0.1.10 or older.
+    pub(crate) history: Option<ListHistory>,
+    pub(crate) last_synced_at: Option<i64>,
+}
 
 /// Errors produced while opening and keying a SQLCipher connection.
 #[derive(Debug, Error)]
@@ -81,6 +91,7 @@ impl SqlCipherMetadataStore {
             apply_gdrive_sharing_v8_migration(&conn)?;
             apply_shares_cascade_v9_migration(&conn)?;
             apply_file_shares_v10_migration(&conn)?;
+            apply_list_history_v11_migration(&conn)?;
             validate_schema_integrity(&conn)?;
             validate_manifest_meta(&conn)?;
             Ok(conn)
@@ -116,6 +127,7 @@ impl SqlCipherMetadataStore {
             apply_gdrive_sharing_v8_migration(&conn)?;
             apply_shares_cascade_v9_migration(&conn)?;
             apply_file_shares_v10_migration(&conn)?;
+            apply_list_history_v11_migration(&conn)?;
             validate_schema_integrity(&conn)?;
             validate_manifest_meta(&conn)?;
             validate_create_immutable_meta_matches(
@@ -357,69 +369,6 @@ impl SqlCipherMetadataStore {
         .await
     }
 
-    /// Inserts an epoch blob row and its chunk rows without clearing `epoch_buffer`.
-    ///
-    /// This is the reconcile-time counterpart to `commit_epoch_flush`: it
-    /// re-registers a previously-built epoch blob — whose blob file still exists
-    /// in the staging pending directory — into a freshly-replaced manifest DB.
-    /// Nodes referenced by `extents` must already exist in the database.
-    ///
-    /// `extents` is `(node_id, chunk_index, byte_offset, byte_length)` per file
-    /// packed into the epoch blob.  Intentionally SQLCipher-specific; this method
-    /// is not exposed on [`MetadataStore`].
-    pub(crate) async fn reinsert_epoch_blob(
-        &self,
-        record: &EpochBlobRecord,
-        extents: &[(Uuid, u32, u64, u64)],
-    ) -> Result<(), StorageError> {
-        let record = record.clone();
-        let extents = extents.to_vec();
-        self.with_connection_blocking(move |conn| {
-            let tx = conn.transaction().map_err(StorageError::from_rusqlite)?;
-            let epoch_blob_id_text = record.epoch_blob_id.hyphenated().to_string();
-            tx.execute(
-                "INSERT INTO epoch_blobs (epoch_blob_id, blob_name, file_key_wrapped, size_padded, blake3_checksum)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    epoch_blob_id_text,
-                    record.blob_name,
-                    record.file_key_wrapped,
-                    i64::try_from(record.size_padded)
-                        .map_err(|e| StorageError::Database(e.to_string()))?,
-                    record.blake3_checksum.to_vec()
-                ],
-            )
-            .map_err(StorageError::from_rusqlite)?;
-            let size_padded_i64 = i64::try_from(record.size_padded)
-                .map_err(|error| StorageError::Database(error.to_string()))?;
-            let checksum_blob = record.blake3_checksum.to_vec();
-            for (node_id, chunk_index, byte_offset, byte_length) in &extents {
-                let chunk_id = Uuid::new_v4().hyphenated().to_string();
-                let node_id_text = node_id.hyphenated().to_string();
-                tx.execute(
-                    "INSERT INTO chunks (chunk_id, node_id, chunk_index, blob_name, size_padded, blake3_checksum, epoch_blob_id, byte_offset, byte_length)
-                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        chunk_id,
-                        node_id_text,
-                        i64::from(*chunk_index),
-                        size_padded_i64,
-                        checksum_blob,
-                        epoch_blob_id_text,
-                        i64::try_from(*byte_offset)
-                            .map_err(|e| StorageError::Database(e.to_string()))?,
-                        i64::try_from(*byte_length)
-                            .map_err(|e| StorageError::Database(e.to_string()))?
-                    ],
-                )
-                .map_err(StorageError::from_rusqlite)?;
-            }
-            tx.commit().map_err(StorageError::from_rusqlite)?;
-            Ok(())
-        })
-        .await
-    }
-
     /// Rolls back `snapshot_counter` to `previous_value` when and only when the
     /// currently stored value is `previous_value + 1`.
     ///
@@ -654,7 +603,8 @@ impl SqlCipherMetadataStore {
         .await
     }
 
-    /// Atomically promotes `new_primary_id` to primary, demoting all others.
+    /// Atomically promotes `new_primary_id` to primary, demoting all others. Changes nothing if it is the
+    /// only primary already.
     ///
     /// Returns `StorageError::NotFound` if `new_primary_id` does not exist.
     /// Intentionally SQLCipher-specific; this method is not exposed on
@@ -665,6 +615,19 @@ impl SqlCipherMetadataStore {
     ) -> Result<(), StorageError> {
         self.with_connection_blocking(move |conn| {
             let tx = conn.transaction().map_err(StorageError::from_rusqlite)?;
+            // The vault must still know which copy it saw last there.
+            let is_same_storage: bool = tx
+                .query_row(
+                    "SELECT COUNT(*) = 1 AND MAX(destination_id) = ?1
+                     FROM destination_sessions WHERE is_primary = 1",
+                    params![new_primary_id],
+                    |row| row.get::<_, Option<bool>>(0),
+                )
+                .map_err(StorageError::from_rusqlite)?
+                .unwrap_or(false);
+            if is_same_storage {
+                return Ok(());
+            }
             tx.execute(
                 "UPDATE destination_sessions SET backup_mode = 'mirror' WHERE is_primary = 1 AND backup_mode IS NULL",
                 [],
@@ -1063,37 +1026,28 @@ pub(crate) fn open_sqlcipher(
     Ok(conn)
 }
 
-/// Reads `snapshot_counter` and optional `last_synced_at` from a SQLCipher DB.
+/// Reads from a SQLCipher DB which sync it is from.
 pub(crate) fn read_snapshot_state_from_database(
     path: &Path,
     sqlcipher_key: &SqlcipherKey,
-) -> Result<(u64, Option<i64>), StorageError> {
+) -> Result<SnapshotState, StorageError> {
     let conn = open_sqlcipher(path, sqlcipher_key)
         .map_err(|error| StorageError::Database(error.to_string()))?;
-    let snapshot_counter_raw = conn
-        .query_row(
-            "SELECT value FROM manifest_meta WHERE key = 'snapshot_counter'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(StorageError::from_rusqlite)?
+    let snapshot_counter = manifest_meta_value(&conn, "snapshot_counter")?
         .ok_or_else(|| {
             StorageError::Database("missing manifest_meta key: snapshot_counter".to_owned())
+        })?
+        .parse::<u64>()
+        .map_err(|_| {
+            StorageError::Database("invalid snapshot_counter: not an unsigned integer".to_owned())
         })?;
-    let snapshot_counter = snapshot_counter_raw.parse::<u64>().map_err(|_| {
-        StorageError::Database("invalid snapshot_counter: not an unsigned integer".to_owned())
-    })?;
-    let last_synced_at = conn
-        .query_row(
-            "SELECT value FROM manifest_meta WHERE key = 'last_synced_at'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(StorageError::from_rusqlite)?
-        .and_then(|value| value.parse::<i64>().ok());
-    Ok((snapshot_counter, last_synced_at))
+    let last_synced_at =
+        manifest_meta_value(&conn, "last_synced_at")?.and_then(|value| value.parse::<i64>().ok());
+    Ok(SnapshotState {
+        snapshot_counter,
+        history: read_list_history(&conn)?,
+        last_synced_at,
+    })
 }
 
 fn manifest_meta_value(conn: &Connection, key: &str) -> Result<Option<String>, StorageError> {
@@ -1399,7 +1353,11 @@ fn unix_timestamp_now() -> Result<i64, StorageError> {
     i64::try_from(duration.as_secs()).map_err(|error| StorageError::Database(error.to_string()))
 }
 
-fn insert_node_tx(tx: &rusqlite::Transaction<'_>, node: &Node) -> Result<(), StorageError> {
+/// Inserts a node row.
+pub(crate) fn insert_node_tx(
+    tx: &rusqlite::Transaction<'_>,
+    node: &Node,
+) -> Result<(), StorageError> {
     ensure_parent_is_directory_for_insert(tx, node)?;
     tx.execute(
         "INSERT INTO nodes (node_id, parent_id, node_type, name, created_at, modified_at, size_bytes, file_key_wrapped)
@@ -1416,6 +1374,103 @@ fn insert_node_tx(tx: &rusqlite::Transaction<'_>, node: &Node) -> Result<(), Sto
         ],
     )
     .map_err(StorageError::from_rusqlite)?;
+    Ok(())
+}
+
+/// Inserts a file node and its chunk rows.
+pub(crate) fn insert_file_with_chunks_tx(
+    tx: &rusqlite::Transaction<'_>,
+    node: &Node,
+    chunks: &[ChunkRecord],
+) -> Result<(), StorageError> {
+    insert_node_tx(tx, node)?;
+    let chunk_size_text = tx
+        .query_row(
+            "SELECT value FROM manifest_meta WHERE key = 'chunk_size_bytes'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(StorageError::from_rusqlite)?
+        .ok_or_else(|| {
+            StorageError::Database("missing manifest_meta key: chunk_size_bytes".to_owned())
+        })?;
+    let chunk_size_bytes = parse_chunk_size_bytes(&chunk_size_text)?;
+
+    for chunk in chunks {
+        if chunk.node_id != node.node_id {
+            return Err(StorageError::ConstraintViolation(
+                "chunk node_id does not match inserted file node".to_owned(),
+            ));
+        }
+        validate_blob_name_uuid_v4(&chunk.blob_name)?;
+        validate_size_padded_matches_chunk_size(chunk.size_padded, chunk_size_bytes)?;
+        validate_chunk_target_node(Some(node.node_type))?;
+        tx.execute(
+            "INSERT INTO chunks (chunk_id, node_id, chunk_index, blob_name, size_padded, blake3_checksum)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                chunk.chunk_id.hyphenated().to_string(),
+                chunk.node_id.to_string(),
+                i64::from(chunk.chunk_index),
+                chunk.blob_name,
+                i64::try_from(chunk.size_padded)
+                    .map_err(|error| StorageError::Database(error.to_string()))?,
+                chunk.blake3_checksum.to_vec()
+            ],
+        )
+        .map_err(StorageError::from_rusqlite)?;
+    }
+    Ok(())
+}
+
+/// Inserts an epoch blob row and its chunk rows without changing `epoch_buffer`.
+///
+/// `extents` is `(node_id, chunk_index, byte_offset, byte_length)` per file packed into the epoch blob. The
+/// nodes must already exist.
+pub(crate) fn insert_epoch_blob_tx(
+    tx: &rusqlite::Transaction<'_>,
+    record: &EpochBlobRecord,
+    extents: &[(Uuid, u32, u64, u64)],
+) -> Result<(), StorageError> {
+    let epoch_blob_id_text = record.epoch_blob_id.hyphenated().to_string();
+    tx.execute(
+        "INSERT INTO epoch_blobs (epoch_blob_id, blob_name, file_key_wrapped, size_padded, blake3_checksum)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            epoch_blob_id_text,
+            record.blob_name,
+            record.file_key_wrapped,
+            i64::try_from(record.size_padded)
+                .map_err(|e| StorageError::Database(e.to_string()))?,
+            record.blake3_checksum.to_vec()
+        ],
+    )
+    .map_err(StorageError::from_rusqlite)?;
+    let size_padded_i64 = i64::try_from(record.size_padded)
+        .map_err(|error| StorageError::Database(error.to_string()))?;
+    let checksum_blob = record.blake3_checksum.to_vec();
+    for (node_id, chunk_index, byte_offset, byte_length) in extents {
+        let chunk_id = Uuid::new_v4().hyphenated().to_string();
+        let node_id_text = node_id.hyphenated().to_string();
+        tx.execute(
+            "INSERT INTO chunks (chunk_id, node_id, chunk_index, blob_name, size_padded, blake3_checksum, epoch_blob_id, byte_offset, byte_length)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                chunk_id,
+                node_id_text,
+                i64::from(*chunk_index),
+                size_padded_i64,
+                checksum_blob,
+                epoch_blob_id_text,
+                i64::try_from(*byte_offset)
+                    .map_err(|e| StorageError::Database(e.to_string()))?,
+                i64::try_from(*byte_length)
+                    .map_err(|e| StorageError::Database(e.to_string()))?
+            ],
+        )
+        .map_err(StorageError::from_rusqlite)?;
+    }
     Ok(())
 }
 
@@ -1506,62 +1561,7 @@ impl MetadataStore for SqlCipherMetadataStore {
         let chunks = chunks.to_vec();
         self.with_connection_blocking(move |conn| {
             let tx = conn.transaction().map_err(StorageError::from_rusqlite)?;
-            ensure_parent_is_directory_for_insert(&tx, &node)?;
-            tx.execute(
-                "INSERT INTO nodes (node_id, parent_id, node_type, name, created_at, modified_at, size_bytes, file_key_wrapped)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    node.node_id.to_string(),
-                    node.parent_id.map(|id| id.to_string()),
-                    node.node_type.as_ref(),
-                    node.name,
-                    node.created_at,
-                    node.modified_at,
-                    i64::try_from(node.size_bytes)
-                        .map_err(|error| StorageError::Database(error.to_string()))?,
-                    node.file_key_wrapped.map(|bytes| bytes.to_vec())
-                ],
-            )
-            .map_err(StorageError::from_rusqlite)?;
-
-            let chunk_size_text = tx
-                .query_row(
-                    "SELECT value FROM manifest_meta WHERE key = 'chunk_size_bytes'",
-                    [],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(StorageError::from_rusqlite)?
-                .ok_or_else(|| {
-                    StorageError::Database("missing manifest_meta key: chunk_size_bytes".to_owned())
-                })?;
-            let chunk_size_bytes = parse_chunk_size_bytes(&chunk_size_text)?;
-
-            for chunk in chunks {
-                if chunk.node_id != node.node_id {
-                    return Err(StorageError::ConstraintViolation(
-                        "chunk node_id does not match inserted file node".to_owned(),
-                    ));
-                }
-                validate_blob_name_uuid_v4(&chunk.blob_name)?;
-                validate_size_padded_matches_chunk_size(chunk.size_padded, chunk_size_bytes)?;
-                validate_chunk_target_node(Some(node.node_type))?;
-                tx.execute(
-                    "INSERT INTO chunks (chunk_id, node_id, chunk_index, blob_name, size_padded, blake3_checksum)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        chunk.chunk_id.hyphenated().to_string(),
-                        chunk.node_id.to_string(),
-                        i64::from(chunk.chunk_index),
-                        chunk.blob_name,
-                        i64::try_from(chunk.size_padded)
-                            .map_err(|error| StorageError::Database(error.to_string()))?,
-                        chunk.blake3_checksum.to_vec()
-                    ],
-                )
-                .map_err(StorageError::from_rusqlite)?;
-            }
-
+            insert_file_with_chunks_tx(&tx, &node, &chunks)?;
             tx.commit().map_err(StorageError::from_rusqlite)?;
             Ok(())
         })
@@ -1822,7 +1822,7 @@ impl MetadataStore for SqlCipherMetadataStore {
         .await
     }
 
-    /// Atomically increments and returns `snapshot_counter`.
+    /// Atomically increments and returns `snapshot_counter`, and gives the list the ID of a new sync.
     async fn increment_snapshot_counter(&self) -> Result<u64, StorageError> {
         self.with_connection_blocking(move |conn| {
             let tx = conn.transaction().map_err(StorageError::from_rusqlite)?;
@@ -1848,6 +1848,7 @@ impl MetadataStore for SqlCipherMetadataStore {
                 params![next_value.to_string()],
             )
             .map_err(StorageError::from_rusqlite)?;
+            add_sync(&tx)?;
             tx.commit().map_err(StorageError::from_rusqlite)?;
             Ok(next_value)
         })
@@ -2022,7 +2023,7 @@ impl MetadataStore for SqlCipherMetadataStore {
         .await
     }
 
-    /// Atomically inserts an epoch blob record, chunk rows, and clears the buffer.
+    /// Atomically inserts an epoch blob record and chunk rows, and removes the packed files from the buffer.
     async fn commit_epoch_flush(
         &self,
         record: &EpochBlobRecord,
@@ -2071,10 +2072,14 @@ impl MetadataStore for SqlCipherMetadataStore {
                     ],
                 )
                 .map_err(StorageError::from_rusqlite)?;
+                // Only this file: the buffer has the only copy of those that aren't packed yet.
+                tx.execute(
+                    "DELETE FROM epoch_buffer WHERE node_id = ?1",
+                    params![node_id_text],
+                )
+                .map_err(StorageError::from_rusqlite)?;
             }
 
-            tx.execute("DELETE FROM epoch_buffer", [])
-                .map_err(StorageError::from_rusqlite)?;
             tx.commit().map_err(StorageError::from_rusqlite)?;
             Ok(())
         })

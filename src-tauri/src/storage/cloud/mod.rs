@@ -12,6 +12,8 @@ mod endpoint;
 pub(crate) mod folder_check;
 pub(crate) mod key_upload;
 pub mod manifest_backup;
+pub(crate) mod missing_files;
+pub(crate) mod pull;
 mod rclone;
 pub(crate) mod rclone_subprocess;
 pub(crate) mod remote_path;

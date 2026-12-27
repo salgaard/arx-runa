@@ -6,6 +6,9 @@ use uuid::Uuid;
 use crate::storage::error::StorageError;
 use crate::storage::validation::parse_chunk_size_bytes;
 
+/// The version that a vault has after all migrations.
+const LATEST_SCHEMA_VERSION: u32 = 11;
+
 /// Canonical SQL schema for Phase 3 manifest storage.
 pub(crate) const CANONICAL_SCHEMA: &str = r#"
 -- Phase 3 core
@@ -151,16 +154,7 @@ pub(crate) fn apply_epoch_v2_migration(conn: &Connection) -> Result<(), StorageE
             StorageError::Database("missing manifest_meta key: schema_version".to_owned())
         })?;
 
-    if version == "2"
-        || version == "3"
-        || version == "4"
-        || version == "5"
-        || version == "6"
-        || version == "7"
-        || version == "8"
-        || version == "9"
-        || version == "10"
-    {
+    if is_at_least(&version, 2) {
         conn.execute_batch("COMMIT")
             .map_err(StorageError::from_rusqlite)?;
         return Ok(());
@@ -245,15 +239,7 @@ pub(crate) fn apply_sharing_v3_migration(conn: &Connection) -> Result<(), Storag
             StorageError::Database("missing manifest_meta key: schema_version".to_owned())
         })?;
 
-    if version == "3"
-        || version == "4"
-        || version == "5"
-        || version == "6"
-        || version == "7"
-        || version == "8"
-        || version == "9"
-        || version == "10"
-    {
+    if is_at_least(&version, 3) {
         conn.execute_batch("COMMIT")
             .map_err(StorageError::from_rusqlite)?;
         return Ok(());
@@ -294,14 +280,7 @@ pub(crate) fn apply_sharing_v4_migration(conn: &Connection) -> Result<(), Storag
             StorageError::Database("missing manifest_meta key: schema_version".to_owned())
         })?;
 
-    if version == "4"
-        || version == "5"
-        || version == "6"
-        || version == "7"
-        || version == "8"
-        || version == "9"
-        || version == "10"
-    {
+    if is_at_least(&version, 4) {
         conn.execute_batch("COMMIT")
             .map_err(StorageError::from_rusqlite)?;
         return Ok(());
@@ -345,13 +324,7 @@ pub(crate) fn apply_backup_v5_migration(conn: &Connection) -> Result<(), Storage
             StorageError::Database("missing manifest_meta key: schema_version".to_owned())
         })?;
 
-    if version == "5"
-        || version == "6"
-        || version == "7"
-        || version == "8"
-        || version == "9"
-        || version == "10"
-    {
+    if is_at_least(&version, 5) {
         conn.execute_batch("COMMIT")
             .map_err(StorageError::from_rusqlite)?;
         return Ok(());
@@ -401,7 +374,7 @@ pub(crate) fn apply_pending_backup_v6_migration(conn: &Connection) -> Result<(),
             StorageError::Database("missing manifest_meta key: schema_version".to_owned())
         })?;
 
-    if version == "6" || version == "7" || version == "8" || version == "9" || version == "10" {
+    if is_at_least(&version, 6) {
         conn.execute_batch("COMMIT")
             .map_err(StorageError::from_rusqlite)?;
         return Ok(());
@@ -449,7 +422,7 @@ pub(crate) fn apply_device_id_v7_migration(conn: &Connection) -> Result<(), Stor
             StorageError::Database("missing manifest_meta key: schema_version".to_owned())
         })?;
 
-    if version == "7" || version == "8" || version == "9" || version == "10" {
+    if is_at_least(&version, 7) {
         conn.execute_batch("COMMIT")
             .map_err(StorageError::from_rusqlite)?;
         return Ok(());
@@ -492,7 +465,7 @@ pub(crate) fn apply_gdrive_sharing_v8_migration(conn: &Connection) -> Result<(),
             StorageError::Database("missing manifest_meta key: schema_version".to_owned())
         })?;
 
-    if version == "8" || version == "9" || version == "10" {
+    if is_at_least(&version, 8) {
         conn.execute_batch("COMMIT")
             .map_err(StorageError::from_rusqlite)?;
         return Ok(());
@@ -547,7 +520,7 @@ pub(crate) fn apply_shares_cascade_v9_migration(conn: &Connection) -> Result<(),
             StorageError::Database("missing manifest_meta key: schema_version".to_owned())
         })?;
 
-    if version == "9" || version == "10" {
+    if is_at_least(&version, 9) {
         conn.execute_batch("COMMIT")
             .map_err(StorageError::from_rusqlite)?;
         return Ok(());
@@ -621,7 +594,7 @@ pub(crate) fn apply_file_shares_v10_migration(conn: &Connection) -> Result<(), S
             StorageError::Database("missing manifest_meta key: schema_version".to_owned())
         })?;
 
-    if version == "10" {
+    if is_at_least(&version, 10) {
         conn.execute_batch("COMMIT")
             .map_err(StorageError::from_rusqlite)?;
         return Ok(());
@@ -649,6 +622,64 @@ pub(crate) fn apply_file_shares_v10_migration(conn: &Connection) -> Result<(), S
         .map_err(StorageError::from_rusqlite)?;
 
     Ok(())
+}
+
+/// Adds the history of the list of files (schema v11), see [`crate::storage::list_history`].
+///
+/// Idempotent: if `schema_version` is already `'11'`, commits immediately and returns.
+/// Must be called after `apply_file_shares_v10_migration` on any vault opened from disk.
+///
+/// Migration steps (single `BEGIN IMMEDIATE` transaction):
+/// 1. Create `syncs` and `deleted_nodes`.
+/// 2. Create the trigger that records deletions. It also runs for everything in a deleted folder.
+/// 3. Bump `schema_version` to `'11'`.
+pub(crate) fn apply_list_history_v11_migration(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(StorageError::from_rusqlite)?;
+
+    let version = conn
+        .query_row(
+            "SELECT value FROM manifest_meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(StorageError::from_rusqlite)?
+        .ok_or_else(|| {
+            StorageError::Database("missing manifest_meta key: schema_version".to_owned())
+        })?;
+
+    if is_at_least(&version, 11) {
+        conn.execute_batch("COMMIT")
+            .map_err(StorageError::from_rusqlite)?;
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        "
+        CREATE TABLE syncs (sync_id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE deleted_nodes (node_id TEXT PRIMARY KEY) WITHOUT ROWID;
+
+        CREATE TRIGGER record_deletion AFTER DELETE ON nodes BEGIN
+            INSERT OR IGNORE INTO deleted_nodes (node_id) VALUES (OLD.node_id);
+        END;
+
+        UPDATE manifest_meta SET value = '11' WHERE key = 'schema_version';
+        ",
+    )
+    .map_err(StorageError::from_rusqlite)?;
+
+    conn.execute_batch("COMMIT")
+        .map_err(StorageError::from_rusqlite)?;
+
+    Ok(())
+}
+
+/// Returns whether the vault already has this version of the schema, or a later one.
+fn is_at_least(schema_version: &str, minimum: u32) -> bool {
+    schema_version
+        .parse::<u32>()
+        .is_ok_and(|version| version >= minimum)
 }
 
 /// Verifies the active SQLCipher key by reading `sqlite_master`.
@@ -736,20 +767,13 @@ pub(crate) fn seed_manifest_meta(
 /// Validates immutable `manifest_meta` constraints required by design invariants.
 pub(crate) fn validate_manifest_meta(conn: &Connection) -> Result<(), StorageError> {
     let schema_version = manifest_meta_value(conn, "schema_version")?;
-    if schema_version != "1"
-        && schema_version != "2"
-        && schema_version != "3"
-        && schema_version != "4"
-        && schema_version != "5"
-        && schema_version != "6"
-        && schema_version != "7"
-        && schema_version != "8"
-        && schema_version != "9"
-        && schema_version != "10"
+    if !schema_version
+        .parse::<u32>()
+        .is_ok_and(|version| (1..=LATEST_SCHEMA_VERSION).contains(&version))
     {
-        return Err(StorageError::Database(
-            "invalid schema_version: expected 1, 2, 3, 4, 5, 6, 7, 8, 9, or 10".to_owned(),
-        ));
+        return Err(StorageError::Database(format!(
+            "invalid schema_version: expected 1 to {LATEST_SCHEMA_VERSION}"
+        )));
     }
 
     let vault_id = manifest_meta_value(conn, "vault_id")?;

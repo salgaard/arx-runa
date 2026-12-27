@@ -9,6 +9,7 @@ use tauri::State;
 use tauri::ipc::Channel;
 use zeroize::Zeroizing;
 
+use crate::auth::OperationGuard;
 use crate::auth::local_header::read_current_header;
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::SqlCipherMetadataStore;
@@ -22,10 +23,13 @@ use crate::storage::cloud::folder_check::{
     check_backup_before_writing, check_folder_before_writing, note_fetched_copy,
 };
 use crate::storage::cloud::key_upload::{
-    VaultToSend, download_manifest_for_header, download_manifest_to_pull,
+    FetchedManifest, VaultToSend, download_manifest_for_header, download_manifest_to_pull,
+};
+use crate::storage::cloud::pull::{
+    complete_pulled_database, discard_pulled_database, pulled_database_path,
+    remove_pulled_database, reopen_after_failed_replacement, replace_database,
 };
 use crate::storage::cloud::remote_path::validate_remote_name;
-use crate::storage::cloud::sync::drain_pending_deletions;
 use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{
     CloudEndpoint, CloudTransport, DestinationSessionPublic, PushReport, RcloneTransport,
@@ -34,7 +38,6 @@ use crate::storage::cloud::{
 use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::metadata_store::MetadataStore;
 use crate::storage::staging::write_owner_only;
-use crate::storage::types::{ChunkRecord, EpochBlobRecord, Node, NodeId, NodeType};
 use crate::ui::commands_common::{
     ProgressChannel, extract_kek, lock_out_sync, rclone_binary_path, require_active_session,
 };
@@ -77,23 +80,7 @@ pub(crate) async fn push_active_vault(
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let manifest_key = extract_manifest_key(&state.session_manager).await?;
 
-    // Flush any epoch-buffered files before pushing to the cloud.
-    {
-        let kek = extract_kek(state).await?;
-        let chunk_size_bytes = crate::storage::pipeline::read_chunk_size_bytes(db)
-            .await
-            .map_err(IpcError::from)?;
-        let _flush_guard = state.flush_mutex.lock().await;
-        crate::storage::vault_ops::flush_epoch_buffer(
-            db,
-            &kek,
-            &staging_dir.join("pending"),
-            chunk_size_bytes,
-            None,
-        )
-        .await
-        .map_err(IpcError::from)?;
-    }
+    pack_small_files(state, db, &staging_dir).await?;
 
     push_vault(
         db_path,
@@ -110,316 +97,27 @@ pub(crate) async fn push_active_vault(
     .map_err(IpcError::from)
 }
 
-// ---------------------------------------------------------------------------
-// Conflict-reconcile helpers
-// ---------------------------------------------------------------------------
-
-/// A locally pending file with standalone chunks awaiting upload.
-struct PendingStandaloneFile {
-    /// Full path from vault root, e.g. `["docs", "report.txt"]`.
-    path: Vec<String>,
-    node: Node,
-    chunks: Vec<ChunkRecord>,
-}
-
-/// All locally pending files that share a single epoch blob awaiting upload.
-struct PendingEpochBlob {
-    epoch_blob: EpochBlobRecord,
-    /// `(path, node, chunk_index, byte_offset, byte_length)` per packed file.
-    files: Vec<(Vec<String>, Node, u32, u64, u64)>,
-}
-
-/// Locally pending state captured before a manifest DB replacement.
-struct PendingLocalState {
-    standalone: Vec<PendingStandaloneFile>,
-    epoch_blobs: Vec<PendingEpochBlob>,
-}
-
-/// Walks up the node tree to build the path from the vault root.
-///
-/// Returns path components not including the invisible root node name, e.g.
-/// `["docs", "report.txt"]` for a file inside a `docs/` directory.
-async fn build_node_path(
-    db: &SqlCipherMetadataStore,
-    node: &Node,
-) -> Result<Vec<String>, IpcError> {
-    let mut path = vec![node.name.clone()];
-    let mut parent_id = node.parent_id;
-    while let Some(pid) = parent_id {
-        let parent = db.get_node(*pid.as_uuid()).await.map_err(IpcError::from)?;
-        if parent.parent_id.is_none() {
-            break; // reached root; root name is not a user-visible path component
-        }
-        path.push(parent.name.clone());
-        parent_id = parent.parent_id;
-    }
-    path.reverse();
-    Ok(path)
-}
-
-/// Resolves the `NodeId` of a directory in `db` matching `dir_path`, creating
-/// missing intermediate directories as needed.
-async fn resolve_or_create_parent(
-    db: &SqlCipherMetadataStore,
-    dir_path: &[String],
-) -> Result<NodeId, IpcError> {
-    let root_id_str = db
-        .get_meta("root_id")
-        .await
-        .map_err(IpcError::from)?
-        .ok_or_else(|| IpcError::InternalError("root_id missing from manifest".into()))?;
-    let root_uuid = uuid::Uuid::parse_str(&root_id_str)
-        .map_err(|e| IpcError::InternalError(format!("invalid root_id: {e}")))?;
-    let mut current_id = NodeId::new(root_uuid);
-
-    for component in dir_path {
-        let children = db
-            .list_children(*current_id.as_uuid())
-            .await
-            .map_err(IpcError::from)?;
-        match children.into_iter().find(|n| &n.name == component) {
-            Some(child) if child.node_type == NodeType::Directory => {
-                current_id = child.node_id;
-            }
-            Some(_) => {
-                return Err(IpcError::InternalError(format!(
-                    "path conflict: '{component}' exists as a file in the cloud manifest"
-                )));
-            }
-            None => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let new_dir = Node {
-                    node_id: NodeId::new(uuid::Uuid::new_v4()),
-                    parent_id: Some(current_id),
-                    node_type: NodeType::Directory,
-                    name: component.clone(),
-                    created_at: now,
-                    modified_at: now,
-                    size_bytes: 0,
-                    file_key_wrapped: None,
-                };
-                db.insert_node(&new_dir).await.map_err(IpcError::from)?;
-                current_id = new_dir.node_id;
-            }
-        }
-    }
-    Ok(current_id)
-}
-
-/// Appends `" (conflicted copy)"` before the extension, or at the end when no
-/// extension is present.
-pub(crate) fn conflict_name(original: &str) -> String {
-    match original.rfind('.') {
-        Some(dot) => format!("{} (conflicted copy){}", &original[..dot], &original[dot..]),
-        None => format!("{original} (conflicted copy)"),
-    }
-}
-
-/// Scans `staging_dir/pending/` and returns the locally pending state that
-/// must be preserved across a manifest DB replacement.
-async fn collect_pending_local_state(
+/// Packs the small files that are only in the database so far into blobs, so that they can be uploaded.
+async fn pack_small_files(
+    state: &AppState,
     db: &SqlCipherMetadataStore,
     staging_dir: &std::path::Path,
-) -> Result<PendingLocalState, IpcError> {
-    use std::collections::HashMap;
-    use uuid::Uuid;
-
-    let pending_dir = staging_dir.join("pending");
-    let mut blob_names: Vec<String> = Vec::new();
-
-    match tokio::fs::read_dir(&pending_dir).await {
-        Ok(mut entries) => {
-            while let Some(entry) = entries
-                .next_entry()
-                .await
-                .map_err(|e| IpcError::InternalError(format!("read pending dir: {e}")))?
-            {
-                let file_name = entry.file_name();
-                let file_name_str = file_name.to_string_lossy();
-                if let Some(stem) = file_name_str.strip_suffix(".blob")
-                    && Uuid::parse_str(stem).is_ok()
-                {
-                    blob_names.push(stem.to_owned());
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PendingLocalState {
-                standalone: Vec::new(),
-                epoch_blobs: Vec::new(),
-            });
-        }
-        Err(e) => {
-            return Err(IpcError::InternalError(format!("open pending dir: {e}")));
-        }
-    }
-
-    let mut standalone_by_node: HashMap<NodeId, (Vec<String>, Node, Vec<ChunkRecord>)> =
-        HashMap::new();
-    type EpochFiles = Vec<(Vec<String>, Node, u32, u64, u64)>;
-    let mut epoch_map: HashMap<Uuid, (EpochBlobRecord, EpochFiles)> = HashMap::new();
-
-    for blob_name in blob_names {
-        if let Some(chunk) = db
-            .get_chunk_by_blob_name(&blob_name)
-            .await
-            .map_err(IpcError::from)?
-        {
-            let node_id = chunk.node_id;
-            if standalone_by_node.contains_key(&node_id) {
-                continue;
-            }
-            let node = db
-                .get_node(*node_id.as_uuid())
-                .await
-                .map_err(IpcError::from)?;
-            let path = build_node_path(db, &node).await?;
-            let chunks = db
-                .get_chunks(*node_id.as_uuid())
-                .await
-                .map_err(IpcError::from)?;
-            standalone_by_node.insert(node_id, (path, node, chunks));
-        } else if let Some(epoch_blob) = db
-            .get_epoch_blob_by_blob_name(&blob_name)
-            .await
-            .map_err(IpcError::from)?
-        {
-            let epoch_blob_id = epoch_blob.epoch_blob_id;
-            if epoch_map.contains_key(&epoch_blob_id) {
-                continue;
-            }
-            let packed_chunks = db
-                .get_chunks_for_epoch_blob(epoch_blob_id)
-                .await
-                .map_err(IpcError::from)?;
-            let mut files = Vec::new();
-            for chunk in packed_chunks {
-                let node = db
-                    .get_node(*chunk.node_id.as_uuid())
-                    .await
-                    .map_err(IpcError::from)?;
-                let path = build_node_path(db, &node).await?;
-                let byte_offset = chunk.byte_offset.unwrap_or(0);
-                let byte_length = chunk.byte_length.unwrap_or(0);
-                files.push((path, node, chunk.chunk_index, byte_offset, byte_length));
-            }
-            epoch_map.insert(epoch_blob_id, (epoch_blob, files));
-        }
-        // Orphaned blob with no DB entry — skip silently.
-    }
-
-    let standalone = standalone_by_node
-        .into_values()
-        .map(|(path, node, chunks)| PendingStandaloneFile { path, node, chunks })
-        .collect();
-    let epoch_blobs = epoch_map
-        .into_values()
-        .map(|(epoch_blob, files)| PendingEpochBlob { epoch_blob, files })
-        .collect();
-
-    Ok(PendingLocalState {
-        standalone,
-        epoch_blobs,
-    })
-}
-
-/// Re-inserts `pending` into `db` (which now holds the cloud manifest) so the
-/// subsequent sync picks them up and uploads the still-present staging blobs.
-///
-/// Files whose name collides with an existing cloud entry are renamed with a
-/// `" (conflicted copy)"` suffix.
-async fn reinsert_pending_state(
-    db: &SqlCipherMetadataStore,
-    pending: &PendingLocalState,
-) -> Result<Vec<String>, IpcError> {
-    let mut conflicts_renamed: Vec<String> = Vec::new();
-
-    for file in &pending.standalone {
-        let dir_path = if file.path.len() > 1 {
-            &file.path[..file.path.len() - 1]
-        } else {
-            &[]
-        };
-        let parent_id = resolve_or_create_parent(db, dir_path).await?;
-        let filename = file.path.last().cloned().unwrap_or_default();
-
-        let final_name = {
-            let children = db
-                .list_children(*parent_id.as_uuid())
-                .await
-                .map_err(IpcError::from)?;
-            if children.iter().any(|n| n.name == filename) {
-                conflict_name(&filename)
-            } else {
-                filename.clone()
-            }
-        };
-
-        if final_name != filename {
-            conflicts_renamed.push(final_name.clone());
-        }
-
-        let new_node = Node {
-            parent_id: Some(parent_id),
-            name: final_name,
-            ..file.node.clone()
-        };
-        db.insert_file_with_chunks(&new_node, &file.chunks)
-            .await
-            .map_err(IpcError::from)?;
-    }
-
-    for epoch_entry in &pending.epoch_blobs {
-        let mut extents: Vec<(uuid::Uuid, u32, u64, u64)> = Vec::new();
-
-        for (path, node, chunk_index, byte_offset, byte_length) in &epoch_entry.files {
-            let dir_path = if path.len() > 1 {
-                &path[..path.len() - 1]
-            } else {
-                &[]
-            };
-            let parent_id = resolve_or_create_parent(db, dir_path).await?;
-            let filename = path.last().cloned().unwrap_or_default();
-
-            let final_name = {
-                let children = db
-                    .list_children(*parent_id.as_uuid())
-                    .await
-                    .map_err(IpcError::from)?;
-                if children.iter().any(|n| n.name == filename) {
-                    conflict_name(&filename)
-                } else {
-                    filename.clone()
-                }
-            };
-
-            if final_name != filename {
-                conflicts_renamed.push(final_name.clone());
-            }
-
-            let new_node = Node {
-                parent_id: Some(parent_id),
-                name: final_name,
-                ..node.clone()
-            };
-            db.insert_node(&new_node).await.map_err(IpcError::from)?;
-            extents.push((
-                *node.node_id.as_uuid(),
-                *chunk_index,
-                *byte_offset,
-                *byte_length,
-            ));
-        }
-
-        db.reinsert_epoch_blob(&epoch_entry.epoch_blob, &extents)
-            .await
-            .map_err(IpcError::from)?;
-    }
-
-    Ok(conflicts_renamed)
+) -> Result<(), IpcError> {
+    let kek = extract_kek(state).await?;
+    let chunk_size_bytes = crate::storage::pipeline::read_chunk_size_bytes(db)
+        .await
+        .map_err(IpcError::from)?;
+    let _flush_guard = state.flush_mutex.lock().await;
+    crate::storage::vault_ops::flush_epoch_buffer(
+        db,
+        &kek,
+        &staging_dir.join("pending"),
+        chunk_size_bytes,
+        None,
+    )
+    .await
+    .map_err(IpcError::from)?;
+    Ok(())
 }
 
 /// Formats the current instant as an ISO 8601 UTC timestamp string.
@@ -706,10 +404,34 @@ pub async fn recover_from_cloud(
     Ok(())
 }
 
-/// Download the cloud manifest backup, merge it into the local metadata store,
-/// pull any missing blobs, and advance the local snapshot counter to match
-/// the cloud.  Call this after `sync_to_cloud` returns a `Conflict` error to
-/// un-block a multi-device push.
+/// Adds the files that only this device has to the list that was downloaded.
+///
+/// Returns the files that got another name, and a guard: the lock waits for it, so that it doesn't come in
+/// the middle of the replacement.
+///
+/// The user can have opened another vault during the download, or have given this one new keys with a
+/// recovery. Both must fail here. So this uses the key that the vault has now, which doesn't open a list
+/// with the old one.
+async fn complete_pull(
+    state: &AppState,
+    vault_id: &str,
+    fetched: &FetchedManifest,
+    staging_dir: &std::path::Path,
+) -> Result<(Vec<String>, OperationGuard), IpcError> {
+    let operation = state.session_manager.begin_vault_operation(vault_id);
+    let operation = operation.await?;
+    let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
+    let sqlcipher_key = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
+    // A pull only brings along files that have blobs.
+    pack_small_files(state, operation.store(), staging_dir).await?;
+    let conflicts_renamed =
+        complete_pulled_database(fetched, operation.store(), &sqlcipher_key, staging_dir).await?;
+    Ok((conflicts_renamed, operation.close_store()))
+}
+
+/// Replaces the list of files on this device with the one from the cloud, and adds the files that only
+/// this device has. Blobs are downloaded later, when a file is opened. Call this after `sync_to_cloud`
+/// returns a `Conflict` error, so that the next sync works again.
 ///
 /// Progress is streamed via `progress` channel.
 #[tauri::command]
@@ -731,19 +453,16 @@ pub async fn pull_and_reconcile(
     let (vault_id, vault_db_path, header_path) = resolve_vault_by_id(&vault_id)?;
 
     let staging_dir = vault_staging_dir(&vault_id);
-    let probe_path = staging_dir.join("probe-reconcile.db");
+    let probe_path = pulled_database_path(&staging_dir);
 
     let vault_header = read_current_header(&header_path).await?;
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let manifest_key = extract_manifest_key(&state.session_manager).await?;
+    let cloud_transport = state.cloud_transport.read().await.clone();
     let stored_copy = {
-        let db_store = state
-            .session_manager
-            .get_metadata_store()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+        let operation = state.session_manager.begin_vault_operation(&vault_id);
+        let db_store = operation.await?.into_store();
         // Nothing is written here, but with other keys in the cloud nothing can be read either.
-        let cloud_transport = state.cloud_transport.read().await.clone();
         check_folder_before_writing(
             &*cloud_transport,
             &staging_dir,
@@ -755,18 +474,6 @@ pub async fn pull_and_reconcile(
         .await?
     };
 
-    // Capture locally pending state before the DB is replaced so re-insertion
-    // can restore it into the cloud manifest afterwards.
-    let pending_local_state = {
-        let db_store = state
-            .session_manager
-            .get_metadata_store()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        collect_pending_local_state(&db_store, &staging_dir).await?
-    };
-
-    let cloud_transport = state.cloud_transport.read().await.clone();
     let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
 
     let _ = progress.send(SyncProgressUpdate {
@@ -776,8 +483,8 @@ pub async fn pull_and_reconcile(
         files_total: 1,
     });
 
-    // Remove a stale probe DB if present (download_manifest_to_pull errors if dest exists).
-    let _ = tokio::fs::remove_file(&probe_path).await;
+    // One from a pull that was stopped halfway.
+    remove_pulled_database(&staging_dir).await?;
     let crypto_vault_id = uuid::Uuid::parse_str(&vault_id)
         .map_err(|_| IpcError::InternalError("An error occurred".into()))
         .map(VaultId::from_uuid)?;
@@ -802,11 +509,18 @@ pub async fn pull_and_reconcile(
         files_total: 1,
     });
 
+    // Before the replacement, so that a failure leaves the vault as it was.
+    let completed = complete_pull(&state, &vault_id, &fetched, &staging_dir).await;
+    if completed.is_err() {
+        discard_pulled_database(&staging_dir).await;
+    }
+    let (conflicts_renamed, replacement_guard) = completed?;
+    let sqlcipher_key_bytes = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
+
     // Replace the local vault DB with the downloaded cloud manifest so that
     // device2 adopts the authoritative cloud state (including its root node
     // UUID and complete file hierarchy) rather than attempting a partial merge
     // that fails when devices have divergent root UUIDs.
-    let sqlcipher_key_bytes = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
     // Drop the existing store — signals WAL checkpoint intent; outstanding Arc
     // clones release naturally as handlers complete their in-flight ops.
     state
@@ -815,111 +529,49 @@ pub async fn pull_and_reconcile(
         .await
         .map_err(IpcError::from)?;
 
-    // Remove stale WAL/SHM files that a dirty shutdown may have left.
-    let _ = tokio::fs::remove_file(vault_db_path.with_extension("db-wal")).await;
-    let _ = tokio::fs::remove_file(vault_db_path.with_extension("db-shm")).await;
-
-    // Replace the vault DB atomically.  Rust's rename on Windows uses
-    // MoveFileExW(MOVEFILE_REPLACE_EXISTING), which handles an existing
-    // destination without a separate delete step.
-    //
-    // On Windows, antivirus or search-indexer processes may hold the file
-    // open after SQLite closes it.  Retry on SHARING_VIOLATION (os error
-    // 32) with exponential backoff totalling ~34 s before giving up.  On
-    // failure the existing vault.db is still intact, so the vault is
-    // re-opened to avoid leaving the database handle in a broken state.
-    let mut last_replace_err: Option<std::io::Error> = None;
-    'replace: for delay_ms in [0u64, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 15_000] {
-        if delay_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-        }
-        match tokio::fs::rename(&probe_path, &vault_db_path).await {
-            Ok(()) => {
-                last_replace_err = None;
-                break 'replace;
-            }
-            Err(e) if e.raw_os_error() == Some(32) => {
-                last_replace_err = Some(e);
-            }
-            Err(_cross_device_err) => {
-                match tokio::fs::copy(&probe_path, &vault_db_path).await {
-                    Ok(_) => {
-                        let _ = tokio::fs::remove_file(&probe_path).await;
-                        last_replace_err = None;
-                    }
-                    Err(e) => last_replace_err = Some(e),
-                }
-                break 'replace;
-            }
-        }
-    }
-    if let Some(e) = last_replace_err {
-        if let Ok(recovered) =
-            SqlCipherMetadataStore::open(&vault_db_path, &sqlcipher_key_bytes).await
+    // A lock waits for the guard, but not until a virus scanner has closed the file.
+    let lock_is_waiting = || state.session_manager.begin_operation().is_err();
+    if let Err(error) = replace_database(&vault_db_path, &staging_dir, lock_is_waiting).await {
+        match reopen_after_failed_replacement(&vault_db_path, &sqlcipher_key_bytes, &staging_dir)
+            .await
         {
-            let _ = state
-                .session_manager
-                .replace_metadata_store(Some(Arc::new(recovered)))
-                .await;
+            Ok(recovered) => {
+                let _ = state
+                    .session_manager
+                    .replace_metadata_store(Some(Arc::new(recovered)))
+                    .await;
+            }
+            Err(open_error) => {
+                tracing::error!(?open_error, "the vault's database can't be opened any more");
+            }
         }
-        return Err(IpcError::InternalError(format!("replace vault DB: {e}")));
+        return Err(IpcError::InternalError(format!(
+            "replace vault DB: {error}"
+        )));
     }
 
-    let new_db = SqlCipherMetadataStore::open(&vault_db_path, &sqlcipher_key_bytes)
-        .await
-        .map_err(IpcError::from)?;
-    note_fetched_copy(&new_db, &fetched).await;
+    let new_db = Arc::new(
+        SqlCipherMetadataStore::open(&vault_db_path, &sqlcipher_key_bytes)
+            .await
+            .map_err(IpcError::from)?,
+    );
     state
         .session_manager
-        .replace_metadata_store(Some(Arc::new(new_db)))
+        .replace_metadata_store(Some(new_db.clone()))
         .await
         .map_err(IpcError::from)?;
-
-    // Re-register pending local files into the new (cloud) manifest DB so the
-    // subsequent sync picks them up and uploads the still-present staging blobs.
-    let conflicts_renamed = {
-        let db_store = state
-            .session_manager
-            .get_metadata_store()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        reinsert_pending_state(&db_store, &pending_local_state).await?
-    };
-
-    let _ = progress.send(SyncProgressUpdate {
-        percent: 50,
-        current_file: Some("Applying pending deletions".to_owned()),
-        files_processed: 0,
-        files_total: 0,
-    });
+    drop(replacement_guard);
 
     // Read cloud_counter from the newly opened DB (it matches the manifest backup counter).
-    let (pending_deletions_drained, cloud_counter) = {
-        let db_store = state
-            .session_manager
-            .get_metadata_store()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        let db = &*db_store;
-
-        let drained = drain_pending_deletions(db, &*cloud_transport)
-            .await
-            .map_err(|e| IpcError::CloudError(format!("drain deletions: {e}")))?;
-
-        let counter = db
-            .get_meta("snapshot_counter")
-            .await
-            .map_err(IpcError::from)?
-            .ok_or_else(|| {
-                IpcError::InternalError("snapshot_counter missing from manifest".into())
-            })?
-            .parse::<u64>()
-            .map_err(|_| {
-                IpcError::InternalError("snapshot_counter is not a valid integer".into())
-            })?;
-
-        (drained, counter)
-    };
+    // The queue of deletions waits for the next push. Until the cloud has a list with those deletions,
+    // another device can add the files again.
+    let cloud_counter = new_db
+        .get_meta("snapshot_counter")
+        .await
+        .map_err(IpcError::from)?
+        .ok_or_else(|| IpcError::InternalError("snapshot_counter missing from manifest".into()))?
+        .parse::<u64>()
+        .map_err(|_| IpcError::InternalError("snapshot_counter is not a valid integer".into()))?;
 
     let _ = progress.send(SyncProgressUpdate {
         percent: 100,
@@ -934,7 +586,6 @@ pub async fn pull_and_reconcile(
     crate::ui::events::emit_sync_status(&state).await;
 
     Ok(ReconcileResult {
-        pending_deletions_drained: pending_deletions_drained as u32,
         cloud_counter,
         conflicts_renamed,
     })
@@ -1137,6 +788,8 @@ pub async fn migrate_vault(
     set_primary_destination(db, &new_destination_id)
         .await
         .map_err(IpcError::from)?;
+    // If the new connection fails, no sync may go to the old storage any more.
+    state.reset_cloud_transport().await;
 
     // Rebuild the session-lived rclone.conf and swap the persistent transport.
     let Some(conf_path) = state.session_manager.rclone_conf_path().await else {
@@ -1224,23 +877,7 @@ pub async fn sync_backup(
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
     let db = &*db_store;
 
-    // Flush any epoch-buffered files before pushing to backup destinations.
-    {
-        let kek = extract_kek(&state).await?;
-        let chunk_size_bytes = crate::storage::pipeline::read_chunk_size_bytes(db)
-            .await
-            .map_err(IpcError::from)?;
-        let _flush_guard = state.flush_mutex.lock().await;
-        crate::storage::vault_ops::flush_epoch_buffer(
-            db,
-            &kek,
-            &staging_dir.join("pending"),
-            chunk_size_bytes,
-            None,
-        )
-        .await
-        .map_err(IpcError::from)?;
-    }
+    pack_small_files(&state, db, &staging_dir).await?;
 
     // Collect backup destinations, optionally filtered by ID.
     let all_sessions = list_destination_sessions(db)

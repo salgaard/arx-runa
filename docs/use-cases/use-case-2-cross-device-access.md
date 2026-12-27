@@ -59,12 +59,12 @@ _This describes ongoing use on a device that already has a local vault state (ma
 
 ### Manifest Out of Sync
 
-**Trigger**: User syncs (pushes) and Arx Runa detects the cloud `snapshot_counter` is ahead of the local copy
+**Trigger**: User syncs (pushes) and Arx Runa detects that the manifest in the cloud is from a sync of another device
 
 **Steps**:
-1. Arx Runa detects cloud snapshot_counter > local snapshot_counter during sync
+1. Arx Runa finds the ID of a sync in the cloud's manifest that this device doesn't know. It checks this before the files are uploaded, and again afterwards
 2. Arx Runa shows dialog: "Another device has synced. Pull changes and continue?"
-3. If accepted: Arx Runa runs `pull_and_reconcile`, downloads the latest manifest from cloud replacing the local copy, then retries sync
+3. If accepted: Arx Runa runs `pull_and_reconcile`, downloads the latest manifest from the cloud, adds the files that only this device has, replaces the local copy with it, and then retries sync
 4. If declined: Arx Runa shows a persistent banner "Working with stale manifest — conflicts possible"; user can pull at any time via the banner
 
 ### Password or Key File Changed on Another Device
@@ -84,11 +84,11 @@ If Device B synced new files before the change on Device A reached the cloud, De
 **Trigger**: Same file was edited on two devices before either pushed
 
 **Steps**:
-1. User pushes from Device A (snapshot_counter increments)
+1. User pushes from Device A (the manifest gets the ID of a new sync)
 2. User attempts to push from Device B with stale manifest
-3. Arx Runa detects conflict during sync (snapshot_counter mismatch) and prompts: "Another device has synced. Pull changes and continue?"
-4. User accepts pull: Arx Runa downloads cloud manifest and replaces local copy
-5. Locally-pending files whose names collide with cloud entries are automatically renamed with a `(conflicted copy)` suffix (e.g. `report.pdf` → `report (conflicted copy).pdf`)
+3. Arx Runa detects conflict during sync (a sync ID that it doesn't know) and prompts: "Another device has synced. Pull changes and continue?"
+4. User accepts pull: Arx Runa downloads the cloud manifest, adds the files that only this device has, and replaces the local copy
+5. Added files whose names collide with cloud entries are automatically renamed with a `(conflicted copy)` suffix (e.g. `report.pdf` → `report (conflicted copy).pdf`)
 6. Arx Runa retries sync; both the cloud version and the renamed local version are uploaded
 
 ### USB Key Not Available (Tier 2 Vault)
@@ -124,8 +124,8 @@ If Device B synced new files before the change on Device A reached the cloud, De
 ## Success Criteria
 
 - User can access vault from any device with the correct authentication factors
-- Cloud manifest stays synchronised; snapshot_counter detects divergence
-- Conflicts are detected when syncing; pending local files are preserved as conflict copies when they collide with cloud state
+- Cloud manifest stays synchronised; the sync IDs detect divergence
+- Conflicts are detected when syncing; files that only this device has are kept, as conflict copies when their names collide with cloud state
 - Tier 1 vaults are accessible with password only; Tier 2 vaults require USB key on each device
 - No device stores plaintext persistently unless the user explicitly exports a file
 

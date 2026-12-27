@@ -95,6 +95,8 @@ pub(super) async fn restore(cloud: &MockCloudTransport, contents: &BTreeMap<Stri
 /// What happens when a file is uploaded.
 pub(super) enum Event {
     UploadFails,
+    /// The file arrives, but the connection breaks before the cloud can say so.
+    AnswerIsLost,
     /// Another device writes this to the cloud first.
     OtherDeviceSyncs(BTreeMap<String, Vec<u8>>),
 }
@@ -116,6 +118,10 @@ impl CloudTransport for CloudWithEvent {
         if remote_path.starts_with(self.path_prefix) {
             match &self.event {
                 Event::UploadFails => return Err(CloudTransportError::AuthenticationFailed),
+                Event::AnswerIsLost => {
+                    self.cloud.upload_blob(local_path, remote_path).await?;
+                    return Err(CloudTransportError::AuthenticationFailed);
+                }
                 Event::OtherDeviceSyncs(contents) => restore(&self.cloud, contents).await,
             }
         }
@@ -1209,9 +1215,14 @@ async fn test_failed_change_of_the_storage_keeps_the_last_seen_copy() {
     let last_seen = store.get_meta("last_seen_manifest").await.unwrap();
     assert!(last_seen.is_some());
 
-    let result = set_primary_destination(&store, "removed").await;
+    insert_destination_session(&store, &destination("storage", true))
+        .await
+        .expect("the storage must be saved");
 
-    assert!(result.is_err());
+    let failed_change = set_primary_destination(&store, "removed").await;
+    let same_storage = set_primary_destination(&store, "storage").await;
+
+    assert!(failed_change.is_err() && same_storage.is_ok());
     assert_eq!(
         store.get_meta("last_seen_manifest").await.unwrap(),
         last_seen

@@ -11,8 +11,11 @@ use zeroize::Zeroizing;
 
 use crate::auth::LifecycleState;
 use crate::crypto::KeyEncryptionKey;
+use crate::storage::cloud::pull::discard_pulled_database;
+use crate::storage::{SqlCipherMetadataStore, prepare_vault_storage};
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
+use crate::ui::vault_paths::vault_staging_dir;
 
 /// Wrapper for Tauri IPC channels to track closed connections (M3).
 ///
@@ -66,6 +69,24 @@ pub(crate) fn lock_out_sync(state: &AppState) -> Result<tokio::sync::MutexGuard<
         .sync_mutex
         .try_lock()
         .map_err(|_| IpcError::InvalidInput("A sync is running. Try again when it is done.".into()))
+}
+
+/// Prepares the folder of a vault that was just opened. A failure is only logged, because the vault works
+/// without it.
+pub(crate) async fn prepare_opened_vault(
+    state: &AppState,
+    store: &SqlCipherMetadataStore,
+    vault_id: &str,
+) {
+    let staging_dir = vault_staging_dir(vault_id);
+    if let Err(error) = prepare_vault_storage(store, &staging_dir).await {
+        tracing::warn!(?error, "Failed to prepare the storage of the vault");
+    }
+    // A pull that was stopped has left a list with the names of all files, and a later key change doesn't
+    // reach it. But a lock doesn't stop a pull, so one can still be running when the vault is opened again.
+    if let Ok(_no_pull_is_running) = lock_out_sync(state) {
+        discard_pulled_database(&staging_dir).await;
+    }
 }
 
 /// Returns the path to the rclone binary.

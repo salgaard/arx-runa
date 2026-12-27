@@ -16,6 +16,7 @@ With numbers, fix those and no others. Without, choose first.
 2. **Take the first one in the overview**, which is sorted by importance. Skip an issue if:
    - it can't be tested on this computer, for example because it needs a Mac or a real cloud
    - it says that another issue must be fixed first, and that one is still in the list
+   - a bigger change that the user has chosen will solve it
 3. **Look for issues to fix with it.** Read its code first. How many depends on its size:
    - **Large:** fix it alone.
    - **Medium:** fix it alone, unless the list says that a Small one belongs with it.
@@ -28,13 +29,13 @@ With numbers, fix those and no others. Without, choose first.
 
 With more than one issue, do steps 4 and 5 for one at a time, the most important first. If an issue you added yourself turns out to be bigger than it looked, leave it in the list and say so.
 
-1. **Understand it.** Read the issue in `docs/known-issues.md` and the code it names. Check that it's still true, because line numbers and code move. Stop and say so if it isn't.
+1. **Understand it.** Read the issue in `docs/known-issues.md` and the code it names. Check that it's still true, because line numbers and code move. Stop and say so if it isn't. The suggested fix is a first guess: think of the design you would choose without it, and compare the two.
 2. **Decide if you must ask.** Show a short plan and wait for a yes if the size is Large, or if the fix changes the security design, what users see or the vault format. Otherwise go on. If a Large issue is too much for one session, the plan splits it into parts that each work on their own, and you do the first one. In step 8, change the issue to describe what is left instead of deleting it, and in step 10 write `Part of known issue N.`
 3. **Branch** from `origin/master`: `fix/<short-name>`.
 4. **Write the test first.** Start from the issue's "Test" line. Use `add-scenario-test` for a whole flow. Run it and see it fail for the right reason.
 5. **Fix the cause**, and look for the same mistake in other places.
 6. **Check it.** Run all tests and clippy. If the window is affected, also run e2e and look at the result with `run-app`.
-7. **Review it** with `/code-review`, and fix what is real. Those fixes are new code that nobody has reviewed: test them like the rest (steps 4 to 6), and review again if they changed how something works. Stop when a review finds nothing real. If the third one still does, look for one cause behind the findings and fix that instead of each of them. If there isn't one, the approach may be wrong: say so instead of going on.
+7. **Review it** with `/code-review`, and fix what is real. Those fixes are new code that nobody has reviewed: test them like the rest (steps 4 to 6), and review again if they changed how something works. Stop when a review finds nothing real. If the third one still does, stop fixing: the design may be wrong. Look for one cause behind the findings, and show the user the options: go on, or a different design.
 8. **Update the docs.** Delete the issue from `docs/known-issues.md`, both the section and the line in the overview, and leave the other numbers as they are. Correct the rules and pages that mention it.
 
    If the work showed that another issue is more or less important than its place in the overview, or that its size or "How sure" is wrong, correct that. Move only issues that you learned something new about, and never while choosing. Name each move and the reason at the end.

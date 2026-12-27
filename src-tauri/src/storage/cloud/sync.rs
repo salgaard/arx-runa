@@ -34,6 +34,7 @@ use super::{CloudTransport, CloudTransportError, SyncConfig};
 use crate::crypto::compute_checksum;
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::error::StorageError;
+use crate::storage::list_history::ListHistory;
 use crate::storage::metadata_store::MetadataStore;
 use crate::storage::sqlcipher::{SqlCipherMetadataStore, read_snapshot_state_from_database};
 use crate::storage::types::SyncChunkRecord;
@@ -57,6 +58,8 @@ pub const PENDING_POST_RECOVERY_PUSH_META_KEY: &str = "pending_post_recovery_pus
 pub(crate) struct CloudSnapshotState {
     /// Cloud snapshot counter.
     pub snapshot_counter: u64,
+    /// What happened to the list in the copy. `None` if it is from version 0.1.10 or older.
+    pub history: Option<ListHistory>,
     /// Optional cloud `last_synced_at` metadata.
     pub last_synced_at: Option<i64>,
     /// The manifest backup that this was read from.
@@ -541,8 +544,8 @@ pub(crate) async fn fetch_missing_file_blobs(
 
 /// Pushes staged vault blobs, then uploads manifest backup and vault header.
 ///
-/// Stops before anything is replaced if the cloud has another vault, or keys that were changed on
-/// another device.
+/// Stops before anything is replaced if the cloud has another vault, or if another device has synced or
+/// changed the keys. Checks that again when the blobs are uploaded.
 ///
 /// The blobs are also queued for every backup destination, before the first one is uploaded.
 ///
@@ -604,8 +607,7 @@ pub async fn push_vault(
     }
     if !stored_copy.fits_current_keys() {
         // Before the files, because their upload can take hours. Devices with other keys are stopped from
-        // now on. And if another device has synced, no file from here has been sent yet, so a pull keeps
-        // them all.
+        // now on.
         vault_to_send
             .replace_keys(cloud_transport, metadata_store)
             .await?;
@@ -655,7 +657,7 @@ pub async fn push_vault(
     }
 
     if !successful_uploads.is_empty() {
-        // The upload can take hours, so the keys can have been changed on another device meanwhile.
+        // The upload can take hours, so another device can have synced or changed the keys meanwhile.
         let stored_copy = check_folder_before_writing(
             cloud_transport,
             staging_dir,
@@ -668,6 +670,11 @@ pub async fn push_vault(
         if stored_copy.header == FolderContents::ReplacedKeys {
             // They weren't there before the upload, so a device with those keys has synced since.
             return Err(SyncError::OldKeysSyncedElsewhere);
+        }
+        if let ManifestContents::Newer(cloud_state) = &stored_copy.manifest {
+            // The files that were just sent no longer wait here, but a pull keeps them: the other list
+            // doesn't say that they were deleted.
+            return Err(conflict_with(cloud_state, metadata_store).await?);
         }
     }
 
@@ -878,11 +885,11 @@ async fn read_cloud_snapshot_from_probe_db(
     let probe_path = probe_path.to_path_buf();
     let sqlcipher_key = sqlcipher_key.with_exposed(SqlcipherKey::from_slice);
     tokio::task::spawn_blocking(move || -> Result<Option<CloudSnapshotState>, SyncError> {
-        let (snapshot_counter, last_synced_at) =
-            read_snapshot_state_from_database(&probe_path, &sqlcipher_key)?;
+        let found = read_snapshot_state_from_database(&probe_path, &sqlcipher_key)?;
         Ok(Some(CloudSnapshotState {
-            snapshot_counter,
-            last_synced_at,
+            snapshot_counter: found.snapshot_counter,
+            history: found.history,
+            last_synced_at: found.last_synced_at,
             manifest,
         }))
     })
@@ -892,7 +899,7 @@ async fn read_cloud_snapshot_from_probe_db(
     })?
 }
 
-async fn remove_file_if_present(path: &Path) -> Result<(), std::io::Error> {
+pub(super) async fn remove_file_if_present(path: &Path) -> Result<(), std::io::Error> {
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1742,7 +1749,7 @@ mod tests {
     #[tokio::test]
     async fn test_pull_vault_skips_cloud_download_for_blob_present_in_pending_directory() {
         // Scenario: device B has a locally-staged blob in pending/ that was never uploaded
-        // (conflict detected before push). After merge_from_probe_db both device B's and
+        // (conflict detected before push). After a pull both device B's and
         // device A's chunk records coexist in the DB. pull_vault must recognise device B's
         // own pending blob by falling back to pending_blob_path so it does not attempt a
         // cloud download that would fail (the blob has never been uploaded).

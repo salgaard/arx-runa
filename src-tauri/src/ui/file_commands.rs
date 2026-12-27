@@ -15,7 +15,7 @@ use crate::storage::cloud::sync::fetch_missing_file_blobs;
 use crate::storage::vault_ops::{
     delete_directory as vault_delete_directory, delete_file as vault_delete,
     download_file as vault_download, download_file_to_memory as vault_download_to_memory,
-    upload_file as vault_upload,
+    get_or_create_root, upload_file as vault_upload,
 };
 use crate::storage::{MetadataStore, Node, NodeType};
 use crate::ui::commands_common::{
@@ -31,35 +31,6 @@ use crate::ui::vault_paths::vault_staging_dir;
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
 
-/// Gets the root directory UUID, creating the root node and persisting `root_id`
-/// in manifest meta if it does not yet exist.
-async fn get_or_create_root(db: &dyn MetadataStore) -> Result<Uuid, IpcError> {
-    if let Some(id) = db.get_meta("root_id").await.map_err(IpcError::from)? {
-        return Uuid::parse_str(&id)
-            .map_err(|_| IpcError::InternalError("root_id is not a valid UUID".into()));
-    }
-    let root_id = Uuid::new_v4();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let root_node = Node::new(
-        root_id,
-        None,
-        NodeType::Directory,
-        "root".to_owned(),
-        now,
-        now,
-        0,
-        None,
-    );
-    db.insert_node(&root_node).await.map_err(IpcError::from)?;
-    db.set_meta("root_id", &root_id.hyphenated().to_string())
-        .await
-        .map_err(IpcError::from)?;
-    Ok(root_id)
-}
-
 /// Resolves the parent directory UUID from a normalised, slash-stripped vault path.
 ///
 /// An empty parent component (file at root) triggers [`get_or_create_root`].
@@ -70,7 +41,7 @@ async fn resolve_parent_uuid(vault_path: &str, db: &dyn MetadataStore) -> Result
         None => "",
     };
     if parent.is_empty() {
-        get_or_create_root(db).await
+        get_or_create_root(db).await.map_err(IpcError::from)
     } else {
         Uuid::parse_str(parent)
             .map_err(|_| IpcError::InvalidInput("Parent directory path must be a UUID".into()))

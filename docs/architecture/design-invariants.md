@@ -166,6 +166,16 @@ The code breaks this in two places: previews of files from others are written to
 
 **Tests**: all of `tests/scenarios_interrupted_key_upload.rs`
 
+### 20) No file is lost when two devices sync
+
+**Invariant**: The list of files in the cloud is one file without a lock, so a device can replace the list of another one. Each list has the random IDs of all syncs that it includes. A device that finds a list with a sync that it doesn't know must not replace it. It checks this before it uploads files and again after that. When it then fetches the list, files that only this device has are added before the list replaces its own. That includes files that are already uploaded. Files that were deleted on another device stay deleted. To tell the two apart, each list also has the random IDs of what was deleted from it ([Decision-012](../architecture-decisions/012-the-list-of-files-has-a-history.md)).
+
+A list sent in the seconds between the second check and the upload can still be replaced. The device it came from notices that at its next sync, and adds its files again.
+
+**Code**: `storage/list_history.rs`, `storage/cloud/folder_check.rs` (`read_manifest_contents`), `storage/cloud/sync.rs` (`push_vault`), `storage/cloud/pull.rs`
+
+**Tests**: all of `tests/scenarios_simultaneous_sync.rs`, and those in the files above
+
 ---
 
 ## Limits that are chosen

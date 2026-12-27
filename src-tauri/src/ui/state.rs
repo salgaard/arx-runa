@@ -237,7 +237,7 @@ impl AppState {
 
     /// Resets the cloud transport back to the no-op default.
     ///
-    /// Called on lock or vault deletion.
+    /// Called on lock or vault deletion, and when the vault gets another storage.
     pub(crate) async fn reset_cloud_transport(&self) {
         #[cfg(any(test, feature = "test-utils"))]
         let noop: Arc<dyn CloudTransport> =

@@ -439,6 +439,8 @@ pub async fn set_primary_destination(
     set_primary_destination_in_db(db, &destination_id)
         .await
         .map_err(IpcError::from)?;
+    // If the new connection fails, no sync may go to the old storage any more.
+    state.reset_cloud_transport().await;
 
     let new_primary = get_primary_destination(db)
         .await
