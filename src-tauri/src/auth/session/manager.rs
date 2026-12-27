@@ -1448,8 +1448,14 @@ mod tests {
 
         // The timeout can't drop the keys while they are being read, so it stops there.
         let keys_in_use = manager.session.read().await;
-        sleep(Duration::from_millis(180)).await;
-        assert!(!config_path.exists(), "the timeout must have begun");
+        // The file is written to the disk before it is removed, which can be slow on a busy computer.
+        timeout(Duration::from_secs(10), async {
+            while config_path.exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the timeout must have begun");
         let manager_for_click = Arc::clone(&manager);
         let click = tokio::spawn(async move { manager_for_click.reset_timer().await });
         sleep(Duration::from_millis(50)).await;
