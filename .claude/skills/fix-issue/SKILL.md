@@ -17,6 +17,7 @@ With numbers, fix those and no others. Without, choose first.
    - it can't be tested on this computer, for example because it needs a Mac or a real cloud
    - it says that another issue must be fixed first, and that one is still in the list
    - a bigger change that the user has chosen will solve it
+   - it waits for a review
 3. **Look for issues to fix with it.** Read its code first. How many depends on its size:
    - **Large:** fix it alone.
    - **Medium:** fix it alone, unless the list says that a Small one belongs with it.
@@ -30,6 +31,9 @@ With numbers, fix those and no others. Without, choose first.
 With more than one issue, do steps 4 and 5 for one at a time, the most important first. If an issue you added yourself turns out to be bigger than it looked, leave it in the list and say so.
 
 1. **Understand it.** Read the issue in `docs/known-issues.md` and the code it names. Check that it's still true, because line numbers and code move. Stop and say so if it isn't. The suggested fix is a first guess: think of the design you would choose without it, and compare the two.
+   - **If the issue names a decision** (`docs/architecture-decisions/`), that design is already chosen. Read it, and follow its rules. If a rule doesn't work in the real code, stop and tell the user instead of changing it.
+   - **If other open issues have the same cause**, and your fix leaves that cause in place, say so and go on. Only stop if a design that is already chosen would throw your fix away.
+   - **If the issue is a trial**, follow its text instead of steps 4 to 7: its code is thrown away, so it needs no review. Write the result in the decision, under "Result of the trial". If the design doesn't work, stop: the user chooses again.
 2. **Decide if you must ask.** Show a short plan and wait for a yes if the size is Large, or if the fix changes the security design, what users see or the vault format. Otherwise go on. If a Large issue is too much for one session, the plan splits it into parts that each work on their own, and you do the first one. In step 8, change the issue to describe what is left instead of deleting it, and in step 10 write `Part of known issue N.`
 3. **Branch** from `origin/master`: `fix/<short-name>`.
 4. **Write the test first.** Start from the issue's "Test" line. Use `add-scenario-test` for a whole flow. Run it and see it fail for the right reason.
