@@ -559,7 +559,7 @@ only triggers the workflow and names the release).
 
 In Claude Code, `/release` does all of this and checks the result. By hand:
 
-1. Bump the version in the root `Cargo.toml` (`[workspace.package]` → `version`), e.g. `0.1.0` → `0.1.1`, and run `cargo update --workspace`.
+1. Bump the version in the root `Cargo.toml` (`[workspace.package]` → `version`), e.g. `0.1.0` → `0.1.1`, and run `cargo update --workspace`. In `CHANGELOG.md`, change "Unreleased" to the version and the date, and add a new, empty "Unreleased" above it.
 2. Merge it to `master` with a pull request, and wait until the CI run on `master` has passed on all three systems.
 3. Tag the merge commit with the **matching** version and push the tag:
    ```bash

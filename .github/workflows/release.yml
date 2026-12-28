@@ -149,7 +149,7 @@ jobs:
           gh release create "$TAG" \
             --repo "$REPO" \
             --title "Arx Runa $TAG" \
-            --notes "See [changelog](https://github.com/salgaard/arx-runa) for details." \
+            --notes "See the [changelog](https://github.com/salgaard/arx-runa/blob/$TAG/CHANGELOG.md) for all versions." \
             2>/dev/null || true
 
           echo '${{ steps.tauri-build.outputs.artifactPaths }}' \
