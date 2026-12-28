@@ -178,12 +178,11 @@ the sidecar next to the executable, also for `cargo tauri dev`, so rclone doesn'
 
 ## Cloud integration tests (`.env.test`)
 
-The real-cloud scenario tests in `src-tauri/src/tests/scenarios_real_cloud.rs` use an
-env-guard: each test checks for its required env-vars at startup and returns silently if they
-are absent. They are **not** marked `#[ignore]` — they run with every `cargo test` invocation
-but become no-ops without credentials.
+The tests in `src-tauri/src/tests/scenarios_real_cloud.rs` use real clouds, so they need logins.
+They are marked `#[ignore]`: a normal `cargo test` doesn't run them, and shows them as "ignored".
+With `--ignored` they run, and a missing login is an error that names the variable.
 
-To actually exercise them, source a `.env.test` file before running tests. This file is
+The logins come from a `.env.test` file, which you load before running the tests. This file is
 **not in git**. Create it:
 
 ```env
@@ -204,14 +203,18 @@ Then run:
 Get-Content .env.test | ForEach-Object {
     if ($_ -match '^([^#=]+)=(.*)$') { [System.Environment]::SetEnvironmentVariable($Matches[1].Trim(), $Matches[2].Trim()) }
 }
-cargo test -p arx-runa-tauri real_cloud
+cargo test -p arx-runa-tauri real_cloud -- --ignored
 ```
 
 ```bash
 # macOS / Linux
 export $(grep -v '^#' .env.test | xargs)
-cargo test -p arx-runa-tauri real_cloud
+cargo test -p arx-runa-tauri real_cloud -- --ignored
 ```
+
+They take about a minute, and use the rclone in `src-tauri/bin`. The output shows its
+version. Compare it with `RCLONE_VERSION` in `release.yml`: with another version, the tests don't
+show how the released app behaves.
 
 ### Backblaze B2
 
@@ -275,6 +278,9 @@ cargo test --workspace
 
 # Backend tests only
 cargo test -p arx-runa-tauri
+
+# The test of uploads and downloads with a local folder as the cloud (needs rclone on the PATH)
+cargo test -p arx-runa-tauri --test rclone_integration -- --ignored
 
 # Lint
 cargo clippy --workspace --all-targets --all-features -- -D warnings

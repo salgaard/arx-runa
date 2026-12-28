@@ -35,7 +35,7 @@ With more than one issue, do steps 4 and 5 for one at a time, the most important
    - **If other open issues have the same cause**, and your fix leaves that cause in place, say so and go on. Only stop if a design that is already chosen would throw your fix away.
    - **If the issue is a trial**, follow its text instead of steps 4 to 7: its code is thrown away, so it needs no review. Write the result in the decision, under "Result of the trial". If the design doesn't work, stop: the user chooses again.
 2. **Decide if you must ask.** Show a short plan and wait for a yes if the size is Large, or if the fix changes the security design, what users see or the vault format. Otherwise go on. If a Large issue is too much for one session, the plan splits it into parts that each work on their own, and you do the first one. In step 8, change the issue to describe what is left instead of deleting it, and in step 10 write `Part of known issue N.`
-3. **Branch** from `origin/master`: `fix/<short-name>`.
+3. **Branch** with `git switch --no-track -c fix/<short-name> origin/master`. Without `--no-track`, git links the branch to `master`, and the user's `git push` fails.
 4. **Write the test first.** Start from the issue's "Test" line. Use `add-scenario-test` for a whole flow. Run it and see it fail for the right reason.
 5. **Fix the cause**, and look for the same mistake in other places.
 6. **Check it.** Run all tests and clippy. If the window is affected, also run e2e and look at the result with `run-app`.

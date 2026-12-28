@@ -1,12 +1,14 @@
-//! Scenario tests: real cloud transport (P6 — Backblaze B2).
+//! Scenario tests: real cloud transport (P6 — Backblaze B2, Google Drive and OneDrive).
 //!
-//! Skipped unless `ARX_TEST_B2_KEY_ID`, `ARX_TEST_B2_APP_KEY`, and
-//! `ARX_TEST_B2_BUCKET` are set (sourced from `.env.test` by the caller or CI
-//! secrets).  Each test run uses a unique path prefix inside the bucket so
+//! They need logins, so a normal run shows them as "ignored". Started with `--ignored`, they
+//! fail if a login is missing. `docs/guides/development.md` describes how to set the logins.
+//! Each test run uses a unique path prefix inside the cloud folder so
 //! concurrent runs never collide, and blobs are deleted before assertions so
-//! the bucket stays clean even when a test fails.
+//! the folder stays clean even when a test fails.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use uuid::Uuid;
 
@@ -30,16 +32,27 @@ struct B2TestConfig {
     bucket: String,
 }
 
-fn strip_whitespace(s: String) -> String {
-    s.split_whitespace().collect()
+/// Reads one part of a login from the environment, without any whitespace.
+///
+/// Panics with the name of the variable if it is missing or empty, and never shows a value.
+fn login_variable(name: &str) -> String {
+    let value: String = std::env::var(name)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    assert!(
+        !value.is_empty(),
+        "{name} isn't set or is empty, see docs/guides/development.md"
+    );
+    value
 }
 
-fn b2_test_config() -> Option<B2TestConfig> {
-    Some(B2TestConfig {
-        key_id: strip_whitespace(std::env::var("ARX_TEST_B2_KEY_ID").ok()?),
-        app_key: strip_whitespace(std::env::var("ARX_TEST_B2_APP_KEY").ok()?),
-        bucket: std::env::var("ARX_TEST_B2_BUCKET").ok()?,
-    })
+fn b2_test_config() -> B2TestConfig {
+    B2TestConfig {
+        key_id: login_variable("ARX_TEST_B2_KEY_ID"),
+        app_key: login_variable("ARX_TEST_B2_APP_KEY"),
+        bucket: login_variable("ARX_TEST_B2_BUCKET"),
+    }
 }
 
 /// Returns the bundled rclone sidecar binary path for the current target.
@@ -57,6 +70,34 @@ pub(crate) fn bundled_rclone() -> PathBuf {
     return base.join("rclone-x86_64-unknown-linux-gnu");
     #[allow(unreachable_code)]
     base.join("rclone")
+}
+
+/// Returns the bundled rclone, and shows its version once per run, because the one on a
+/// developer's computer can be newer than the one in the releases.
+fn bundled_rclone_with_version_shown() -> PathBuf {
+    static SHOW_VERSION: Once = Once::new();
+
+    let rclone = bundled_rclone();
+    let output = std::process::Command::new(&rclone)
+        .arg("version")
+        .output()
+        .expect("rclone must be in src-tauri/bin, see docs/guides/development.md");
+    let output = String::from_utf8_lossy(&output.stdout);
+    let version = output.lines().next().unwrap_or_default();
+    assert!(
+        version.starts_with("rclone v"),
+        "{} must be a real rclone, see docs/guides/development.md",
+        rclone.display()
+    );
+
+    SHOW_VERSION.call_once(|| {
+        // Not `eprintln!`: the output of a test that passes is hidden.
+        let _ = writeln!(
+            std::io::stderr(),
+            "Testing with {version}. The releases use RCLONE_VERSION in .github/workflows/release.yml."
+        );
+    });
+    rclone
 }
 
 fn b2_rclone_config_content(key_id: &str, app_key: &str) -> String {
@@ -93,7 +134,7 @@ fn build_b2_transport(
     };
 
     RcloneTransport::new(
-        bundled_rclone(),
+        bundled_rclone_with_version_shown(),
         config_path.to_path_buf(),
         &endpoint,
         &destination,
@@ -119,12 +160,12 @@ struct GdriveTestConfig {
     refresh_token: String,
 }
 
-fn gdrive_test_config() -> Option<GdriveTestConfig> {
-    Some(GdriveTestConfig {
-        client_id: strip_whitespace(std::env::var("ARX_TEST_GDRIVE_CLIENT_ID").ok()?),
-        client_secret: strip_whitespace(std::env::var("ARX_TEST_GDRIVE_CLIENT_SECRET").ok()?),
-        refresh_token: strip_whitespace(std::env::var("ARX_TEST_GDRIVE_REFRESH_TOKEN").ok()?),
-    })
+fn gdrive_test_config() -> GdriveTestConfig {
+    GdriveTestConfig {
+        client_id: login_variable("ARX_TEST_GDRIVE_CLIENT_ID"),
+        client_secret: login_variable("ARX_TEST_GDRIVE_CLIENT_SECRET"),
+        refresh_token: login_variable("ARX_TEST_GDRIVE_REFRESH_TOKEN"),
+    }
 }
 
 fn gdrive_rclone_config_content(credentials: &GdriveTestConfig) -> String {
@@ -173,7 +214,7 @@ fn build_gdrive_transport(
     };
 
     RcloneTransport::new(
-        bundled_rclone(),
+        bundled_rclone_with_version_shown(),
         config_path.to_path_buf(),
         &endpoint,
         &destination,
@@ -191,11 +232,11 @@ struct OneDriveTestConfig {
     drive_id: String,
 }
 
-fn onedrive_test_config() -> Option<OneDriveTestConfig> {
-    Some(OneDriveTestConfig {
-        refresh_token: strip_whitespace(std::env::var("ARX_TEST_ONEDRIVE_REFRESH_TOKEN").ok()?),
-        drive_id: strip_whitespace(std::env::var("ARX_TEST_ONEDRIVE_DRIVE_ID").ok()?),
-    })
+fn onedrive_test_config() -> OneDriveTestConfig {
+    OneDriveTestConfig {
+        refresh_token: login_variable("ARX_TEST_ONEDRIVE_REFRESH_TOKEN"),
+        drive_id: login_variable("ARX_TEST_ONEDRIVE_DRIVE_ID"),
+    }
 }
 
 fn onedrive_rclone_config_content(refresh_token: &str, drive_id: &str) -> String {
@@ -239,7 +280,7 @@ fn build_onedrive_transport(
     };
 
     RcloneTransport::new(
-        bundled_rclone(),
+        bundled_rclone_with_version_shown(),
         config_path.to_path_buf(),
         &endpoint,
         &destination,
@@ -255,10 +296,9 @@ fn build_onedrive_transport(
 /// Pushes an empty vault to a real B2 bucket and verifies the manifest backup
 /// blob is present, confirming end-to-end rclone ↔ B2 connectivity.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
 async fn test_b2_push_vault_manifest_blob_present_after_sync() {
-    let Some(creds) = b2_test_config() else {
-        return;
-    };
+    let creds = b2_test_config();
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -314,10 +354,9 @@ async fn test_b2_push_vault_manifest_blob_present_after_sync() {
 /// Uploads a file, pushes to real B2, downloads the encrypted chunk back, and
 /// decrypts — asserting the recovered bytes are identical to the original.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
 async fn test_b2_backup_round_trip_bytes_survive_upload_and_download() {
-    let Some(creds) = b2_test_config() else {
-        return;
-    };
+    let creds = b2_test_config();
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -445,10 +484,9 @@ async fn test_b2_backup_round_trip_bytes_survive_upload_and_download() {
 /// Pushes an empty vault to a real Google Drive folder and verifies the
 /// manifest backup blob is present, confirming rclone ↔ Drive OAuth works.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
 async fn test_gdrive_push_vault_manifest_blob_present_after_sync() {
-    let Some(creds) = gdrive_test_config() else {
-        return;
-    };
+    let creds = gdrive_test_config();
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -498,10 +536,9 @@ async fn test_gdrive_push_vault_manifest_blob_present_after_sync() {
 /// Uploads a file, pushes to real Google Drive, downloads the encrypted chunk
 /// back, and decrypts — asserting the recovered bytes are identical.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
 async fn test_gdrive_backup_round_trip_bytes_survive_upload_and_download() {
-    let Some(creds) = gdrive_test_config() else {
-        return;
-    };
+    let creds = gdrive_test_config();
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -622,10 +659,9 @@ async fn test_gdrive_backup_round_trip_bytes_survive_upload_and_download() {
 /// Pushes an empty vault to a real OneDrive folder and verifies the manifest
 /// backup blob is present, confirming rclone ↔ OneDrive OAuth works.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
 async fn test_onedrive_push_vault_manifest_blob_present_after_sync() {
-    let Some(creds) = onedrive_test_config() else {
-        return;
-    };
+    let creds = onedrive_test_config();
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -680,10 +716,9 @@ async fn test_onedrive_push_vault_manifest_blob_present_after_sync() {
 /// Uploads a file, pushes to real OneDrive, downloads the encrypted chunk
 /// back, and decrypts — asserting the recovered bytes are identical.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
 async fn test_onedrive_backup_round_trip_bytes_survive_upload_and_download() {
-    let Some(creds) = onedrive_test_config() else {
-        return;
-    };
+    let creds = onedrive_test_config();
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);

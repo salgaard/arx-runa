@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 106.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 107.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -99,7 +99,7 @@ The most important issues are first, both the groups and the issues in each grou
 |-----|-------|----------|------|
 | 45 | A vault header that can't be read is replaced (94 will solve it) | Read | Small |
 | 61 | The command files hold logic that belongs in the backend | Read | Large |
-| 92 | The real cloud tests say "ok" without a login | Tested | Small |
+| 106 | On GitHub, no test runs the real rclone | Read | Small |
 | 90 | A library used on Linux has a known security problem | Read | Small |
 | 87 | Encrypted leftovers can stay in the cloud (95 will solve it) | Read | Medium |
 | 12 | The database allows more than one primary destination | Read | Small |
@@ -691,18 +691,6 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **Afterwards:** the code of the trial is thrown away. Its result goes in the decision record, under "Result of the trial".
 
-### 92. The real cloud tests say "ok" without a login
-
-**What happens:** the six tests in `src-tauri/src/tests/scenarios_real_cloud.rs` pass when no login is set, without testing anything. So "all tests pass" doesn't say whether they ran. That is always the case on GitHub, and on this computer too if you forget to load `.env.test`.
-
-**Why:** each test starts with `let Some(creds) = … else { return; };`, and a test that returns has passed.
-
-**Tested:** without the variables, all six said "ok" in 0.01 seconds. With them, they pass on the real clouds. They then take about 50 seconds, longer than all other backend tests together.
-
-**Suggested fix:** mark them with `#[ignore = "needs a login, see docs/guides/development.md"]`, so a normal run shows them as "ignored". When they are started on purpose (`cargo test -p arx-runa-tauri real_cloud -- --ignored`), a missing login must be an error that names the variable. Change `docs/guides/development.md` too. The tests should also print the version of rclone, because the one on a developer's computer can be newer than the one in the releases.
-
-**How to test:** a normal run must show six ignored tests. With `--ignored` and without the variables, they must fail. With them, they must pass.
-
 ### 93. Deleted and replaced files stay readable in the cloud
 
 **What happens:** the app deletes and replaces files in the cloud, but the provider keeps the old ones:
@@ -830,6 +818,21 @@ The same happens if the user has moved the vault's folder to another drive and p
 **Suggested fix:** give the key as `x'…'` with 64 hexadecimal digits, which SQLCipher uses as it is. The text is as secret as the key, so wipe it afterwards. This changes the format: databases from before the change don't open any more, also not the copies in the cloud. Then `use_fast_key_derivation`, which the tests use now, can go.
 
 **How to test:** the existing tests must pass without `use_fast_key_derivation`, and just as fast.
+
+### 106. On GitHub, no test runs the real rclone
+
+**What happens:** two tests need the real rclone, but no login. On GitHub, neither of them tests anything:
+
+- `test_bundled_rclone_goes_straight_to_the_browser_step` (`src-tauri/src/storage/cloud/wizard.rs`) says "ok" there. It must find out if a new version of rclone asks other questions when you connect Google Drive or OneDrive.
+- `src-tauri/tests/rclone_integration.rs` is shown as "ignored". It uploads, lists, downloads and deletes files in a local folder.
+
+On a developer's computer, the first one runs with the rclone in `src-tauri/bin`, which can be another version than the one in the releases.
+
+**Why:** the CI puts an empty file in the place of rclone (`.github/actions/setup-rust-ci/action.yml`), and the first test returns when it finds one.
+
+**Suggested fix:** let the CI download the rclone of the releases, and keep it in the cache as `release.yml` does. Keep the version in one place, for both. Then both tests can always run, with the rclone in `src-tauri/bin`, and fail if it isn't there.
+
+**How to test:** both tests must run on GitHub on all three systems, and fail with an empty file in the place of rclone.
 
 ## Security and privacy improvements
 

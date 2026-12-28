@@ -26,6 +26,7 @@ By starting this skill, the user has approved the push, the pull request, the me
    - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
    - `cargo test --workspace --all-targets --all-features`
    - `npm test` in `src-tauri/tests/e2e`
+   - `cargo test -p arx-runa-tauri real_cloud -- --ignored`. Compare the version of rclone that it shows with `RCLONE_VERSION` in `release.yml`. If they differ, or if it only fails because a login isn't set, go on, and say at the end that the real clouds weren't tested with the released rclone.
 4. No test covers the window for key files, recovery phrases or file dialogs. If the changes touch one of them, stop and ask the user to try it, with the matching points from `docs/notes/pre-release-checklist.md`.
 5. If the vault format or database schema changed, a test must show that a vault from the last version still opens.
 
