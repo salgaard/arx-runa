@@ -18,7 +18,7 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 - Never push a version tag outside `/release`: it publishes the app to users.
 - Stay on the task. Write other problems and doubts you find in `docs/known-issues.md` instead of fixing them, and tell the user directly if one can lose data. Problems in your own change get fixed, not listed.
 - Fixing something in a command file (`src-tauri/src/ui/*_commands.rs`)? First move the logic you need to change to `auth`, `storage` or `sharing`, without changing what it does. Then fix it there, with a scenario test. Move only what the fix touches. Issue 61 in `docs/known-issues.md` has the plan.
-- A bug fix starts with a test that fails. All tests pass before you say you're done (about a minute, or two with the logins for the real clouds).
+- A bug fix starts with a test that fails. All tests pass before you say you're done (about a minute). If you changed how the app talks to a cloud, run the tests on the real clouds too.
 - After a change to the window, look at it with `run-app`.
 
 ## Docs
@@ -29,6 +29,7 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 ## Commands
 Run from the repo root. Without `--workspace`, cargo skips the whole backend (`src-tauri`).
 - Test: `cargo test --workspace --all-targets --all-features`
+- Test on the real clouds (about a minute, needs the logins from `docs/guides/development.md`): `cargo test -p arx-runa-tauri real_cloud -- --ignored`
 - Lint: `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - Format: `cargo fmt --all`
 - e2e (Windows and Linux): `npm test` in `src-tauri/tests/e2e`. It builds the app first; `E2E_SKIP_BUILD=1` reuses the last build. Setup: `docs/guides/development.md`.

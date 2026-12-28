@@ -10,11 +10,8 @@ fn resolve_rclone_binary() -> PathBuf {
 }
 
 #[tokio::test]
+#[ignore = "needs rclone on the PATH, see docs/guides/development.md"]
 async fn test_rclone_transport_round_trip_with_local_remote() {
-    if std::env::var("ARX_RCLONE_INTEGRATION").ok().as_deref() != Some("1") {
-        return;
-    }
-
     let temp = tempfile::tempdir().expect("tempdir should be created");
     let remote_name = format!("arx-runa-test-{}", uuid::Uuid::new_v4());
     let config_path = temp.path().join("rclone.conf");

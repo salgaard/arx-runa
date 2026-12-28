@@ -79,7 +79,7 @@ Area 1 is decided. Areas 3, 5 and 6 need no review of their own. A new review of
 **6. Tests, build, releases, docs and the Claude setup**
 - Code: `src-tauri/src/tests`, `src-tauri/tests`, `.github`, `.claude`, `CLAUDE.md`, `docs`
 - Pull requests: #46 to #59, #62 to #67
-- Start from known issue 92. Which tests check the same thing, or a design that is gone? Which rules contradict each other or are out of date?
+- Start from known issue 106. Which tests check the same thing, or a design that is gone? Which rules contradict each other or are out of date?
 - Hard cases: a new session without any background, two sessions at once, a failed release
 
 **7. The open vault:** what exists from unlocking until locking, and who owns it
