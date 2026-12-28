@@ -27,7 +27,33 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Each job does one thing, so they run next to each other and the whole run is done sooner.
 jobs:
+  lint:
+    name: Lint (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ["ubuntu-24.04", "windows-latest", "macos-latest"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust CI environment
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      # The same as the local lint command.
+      - name: Run Clippy (warnings as errors)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
   build-and-test:
     name: Build and Test (${{ matrix.platform }})
     runs-on: ${{ matrix.platform }}
@@ -45,37 +71,15 @@ jobs:
 
       - name: Set up Rust CI environment
         uses: ./.github/actions/setup-rust-ci
-        with:
-          components: clippy, rustfmt
 
-      - name: Check formatting
-        if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
-
-      - name: Install Tauri system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libudev-dev
-
-      - name: Prepend Strawberry Perl to PATH (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      # Mirrors the local lint command and the test step so both share artifacts.
-      - name: Run Clippy (warnings as errors)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
+      # Without the benchmarks, which test nothing. Clippy checks that they compile.
       - name: Run tests
-        run: cargo test --workspace --all-targets --all-features
+        env:
+          # The tests make many small files. On Windows, the default folder is on a slower drive.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: cargo test --workspace --tests --all-features
 
-  # Next to the tests instead of after them, so the whole run is done sooner.
   # On Linux, the e2e job already makes a release build.
   release-build:
     name: Release build (${{ matrix.platform }})
@@ -91,11 +95,6 @@ jobs:
 
       - name: Set up Rust CI environment
         uses: ./.github/actions/setup-rust-ci
-
-      - name: Prepend Strawberry Perl to PATH (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Release build
         run: cargo build -p arx-runa-tauri --release
@@ -117,19 +116,7 @@ jobs:
         uses: ./.github/actions/setup-rust-ci
         with:
           targets: wasm32-unknown-unknown
-
-      - name: Install Tauri system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libudev-dev \
-            xvfb \
-            webkit2gtk-driver
+          linux-packages: xvfb webkit2gtk-driver
 
       - name: Update WebView2 runtime to match runner's msedgedriver (Windows)
         if: runner.os == 'Windows'
@@ -142,13 +129,6 @@ jobs:
           Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $bootstrapper
           Start-Process -FilePath $bootstrapper -ArgumentList "/silent /install" -Wait
           Write-Host "WebView2 updated. Using pre-installed msedgedriver from PATH."
-
-      - name: Configure Strawberry Perl for OpenSSL build (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          echo "PERL=C:\Strawberry\perl\bin\perl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # Ready-made programs instead of compiling them, which took 10 minutes.
       # To update one, change the version and the checksum from its GitHub release.
