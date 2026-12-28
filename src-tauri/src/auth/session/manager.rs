@@ -630,7 +630,7 @@ impl SessionManager {
     /// Used by `change_password` and `rotate_key_file` to swap in freshly
     /// HKDF-expanded keys after a successful re-wrap transaction. The old
     /// `SessionKeys` value is dropped inside the write lock so the
-    /// `SecureBytes` destructors run zeroize + munlock before the next
+    /// `SecureBytes` destructors zeroize the old keys before the next
     /// access. The timeout is restarted to reset the inactivity window.
     ///
     /// # Errors
@@ -1050,7 +1050,7 @@ mod tests {
 
     use super::{LifecycleState, PRE_WARNING_SECONDS, SessionEvent, SessionManager};
     use crate::auth::{AuthenticationError, KeySource, KeySourceError, MockKeySource};
-    use crate::memory::platform::{clear_last_unlock_snapshot, take_last_unlock_snapshot};
+    use crate::memory::platform::{clear_last_release_snapshot, take_last_release_snapshot};
 
     const TEST_PARAMS: crate::auth::kdf::Argon2Params = crate::auth::kdf::Argon2Params {
         memory_cost_kib: 1024,
@@ -1644,12 +1644,12 @@ mod tests {
     #[tokio::test]
     async fn test_session_keys_buffers_are_zeroed_after_lock() {
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
-        clear_last_unlock_snapshot();
+        clear_last_release_snapshot();
         authenticate_tier1(&manager).await;
 
         manager.lock().await;
 
-        let snapshot = take_last_unlock_snapshot().expect("unlock snapshot should be captured");
+        let snapshot = take_last_release_snapshot().expect("release snapshot should be captured");
         assert_eq!(snapshot, vec![0u8; 32]);
     }
 

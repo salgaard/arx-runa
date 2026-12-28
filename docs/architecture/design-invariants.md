@@ -144,11 +144,11 @@ The code breaks this in one place: some of the temporary login files can stay th
 
 ### 17) Session key memory lifecycle (`mlock` + zeroize)
 
-**Invariant**: Active `SessionKeys` must be memory-locked (`mlock`/`VirtualLock`) immediately after derivation. On vault lock or session timeout, all session key material must be zeroized before deallocation. `master_key` is scope-limited to the derivation ceremony and zeroized immediately after session keys are installed.
+**Invariant**: Active `SessionKeys` must be memory-locked (`mlock`/`VirtualLock`) immediately after derivation. They are on memory pages that hold nothing but keys (`SecureBytes`), and a page is only unlocked when its last key is gone. The system locks whole pages and doesn't count how often, so one unlock ends the protection of everything on the page. The keys share pages, because some Linux systems let a program lock only 64 KB, and SQLCipher takes most of that. Copies that the app makes for an upload or a sync are wiped after use, but not locked yet, see issue 111 in [Known Issues](../known-issues.md). On vault lock or session timeout, all session key material must be zeroized before deallocation. `master_key` is scope-limited to the derivation ceremony and zeroized immediately after session keys are installed.
 
-**Code**: `auth/session/keys.rs`, `auth/session/manager.rs` (`lock`), `memory/secure_buffer.rs`
+**Code**: `auth/session/keys.rs`, `auth/session/manager.rs` (`lock`), `memory/secure_buffer.rs`, `memory/key_pages.rs`
 
-**Tests**: `test_session_keys_derive_returns_memory_lock_failed_when_lock_is_forced_to_fail`, `test_session_keys_buffers_are_zeroed_after_lock`
+**Tests**: `test_session_keys_derive_returns_memory_lock_failed_when_lock_is_forced_to_fail`, `test_session_keys_buffers_are_zeroed_after_lock`, `test_change_password_new_keys_stay_locked_in_memory`, `test_secure_bytes_drop_keeps_the_other_buffers_locked`, and all in `memory/key_pages.rs`. No test asks macOS if a page is locked
 
 ### 18) Vault header and database change together
 

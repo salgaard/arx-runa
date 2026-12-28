@@ -22,7 +22,7 @@ This is why unlocking takes a moment — typically about a second. That pause is
 
 ## The session
 
-After Argon2id finishes, [HKDF](../guides/glossary.md) expands the output into your session keys (as described in [The Vault](the-vault.md)). Those keys are immediately locked into physical RAM — the operating system is instructed not to page them to disk under any circumstances. If memory locking fails for any reason, Arx Runa refuses to open the session rather than silently operating with weaker protection.
+After Argon2id finishes, [HKDF](../guides/glossary.md) expands the output into your session keys (as described in [The Vault](the-vault.md)). Those keys are immediately locked into physical RAM — the operating system is instructed not to write them to its swap file on the disk. The glossary has [what this doesn't cover](../guides/glossary.md#mlock). If memory locking fails for any reason, Arx Runa refuses to open the session rather than silently operating with weaker protection.
 
 Your session stays open while you're active. After 15 minutes of inactivity, Arx Runa zeroes every session key and closes your vault. You can also lock manually at any time. For Tier 2 vaults, removing the USB drive triggers an immediate lock — the physical key must be present to keep the vault open.
 
