@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 114.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 115.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -29,7 +29,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 95 | Lists of files that are never overwritten, and one way to merge them | Read | Large |
 | 5 | "Pull & Sync" throws away local changes (95 will solve it) | Read | Large |
 | 2 | After a password change, other devices must fetch the vault again (94 and 95 will solve it) | Read | Large |
-| 15 | Some points that aren't described here | Read | Medium |
+| 15 | Some points that aren't described here | Read | Large |
 | 64 | Revoked and expired shares can stay open | Read | Medium |
 | 6 | Key file vaults can't be managed from Settings after unlocking | Tested | Small |
 | 4 | Shared files stop working after a new password, new key file or recovery (94 will solve it) | Tested | Medium |
@@ -71,12 +71,14 @@ The most important issues are first, both the groups and the issues in each grou
 | 76 | Inside a folder, the path shows an ID instead of the folder's name | Tested | Small |
 | 107 | Nothing says that a login can't delete old lists | Read | Small |
 | 98 | Sharing from Backblaze B2 needs a key for the whole account | Read | Small |
+| 106 | On GitHub, no test runs the real rclone | Read | Small |
 
 ### Small or rare
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
 | 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
+| 114 | A shared file can't be opened while it is downloaded | Read | Small |
 | 8 | Key files aren't detected on macOS | Read | Medium |
 | 50 | Key files aren't detected on a new device | Read | Small |
 | 68 | The upload window can stay open after an upload | Read | Small |
@@ -102,7 +104,6 @@ The most important issues are first, both the groups and the issues in each grou
 |-----|-------|----------|------|
 | 45 | A vault header that can't be read is replaced (94 will solve it) | Read | Small |
 | 61 | The command files hold logic that belongs in the backend | Read | Large |
-| 106 | On GitHub, no test runs the real rclone | Read | Small |
 | 90 | A library used on Linux has a known security problem | Read | Small |
 | 87 | Encrypted leftovers can stay in the cloud (95 will solve it) | Read | Medium |
 | 105 | Opening the database hashes a key that is already strong (94 will solve it) | Tested | Small |
@@ -275,9 +276,9 @@ The field itself says "leave blank for app default" (`src/components/destination
 
 **Waits for its review:** the open vault (`/design-review 7`). Issues 41, 58, 59, 66, 70 and 73 have one cause: no part of the app owns the open vault. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
 
-**What happens:** if Arx Runa is started while it is already open, the new one deletes the temporary folder with the first one's `rclone.conf`. The first one can then no longer reach the cloud until the vault is locked and opened again.
+**What happens:** if Arx Runa is started while it is already open, the new one deletes the temporary folder with the first one's `rclone.conf`. The first one can then no longer reach the cloud until the vault is locked and opened again. If it is downloading a file that somebody shared with you, that download fails too.
 
-**Why:** the clean-up at the start (`src-tauri/src/lib.rs`) removes every folder named `arx-runa-` plus 16 characters, without checking that it is left over from a crash. Nothing stops the app from being started twice.
+**Why:** the clean-up at the start (`src-tauri/src/lib.rs`) removes every folder named `arx-runa-` plus 16 characters, without checking that it is left over from a crash. The login of a shared file is in such a folder too (`TemporaryRcloneConfig`). Nothing stops the app from being started twice.
 
 **Suggested fix:** let a second start show the window that is already open, for example with Tauri's single-instance plugin.
 
@@ -404,11 +405,11 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 **Waits for its review:** the cloud connections (`/design-review 2`). Issues 18, 57, 60 and 88 have one cause: each step makes its own connection, with its own login file. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
 
-**What happens:** besides `rclone.conf`, the app makes files with cloud logins in the vault's `staging` folder: during a backup, a move to another storage, a new Google login and for shared files. If the app stops in the middle, the file stays there until the same step runs again, or for good. The clean-up at the start only looks in the temporary folder.
+**What happens:** besides `rclone.conf`, the app makes files with cloud logins in the vault's `staging` folder: during a backup, a move to another storage, a new Google login and for the receipts of shared files. If the app stops in the middle, the file stays there until the same step runs again, or for good. The clean-up at the start only looks in the temporary folder.
 
-**Why:** they are deleted by hand after use, in `sync_commands.rs:1073` and `:1575`, `destination_commands.rs:561`, `sharing_commands.rs:1068` and `sharing/cloud.rs:452`. Some errors also skip the clean-up, for example when `build_destination_transport` fails after it has written the file. That happens at every sync if the cloud folder or bucket of a backup has a space or a letter such as å in its name: `add_destination` accepts it, but `compose_remote_root` doesn't. In `sync_backup`, that error also stops the backups that come after it. If you lock the vault while a new Google login is checked, its file stays until rclone answers, which can take five minutes. The file in `sharing/cloud.rs` is written without limiting it to the user.
+**Why:** they are deleted by hand after use, in `sync_commands.rs:1073` and `:1575`, `destination_commands.rs:561` and `sharing_commands.rs:1068`. Some errors also skip the clean-up, for example when `build_destination_transport` fails after it has written the file. That happens at every sync if the cloud folder or bucket of a backup has a space or a letter such as å in its name: `add_destination` accepts it, but `compose_remote_root` doesn't. In `sync_backup`, that error also stops the backups that come after it. If you lock the vault while a new Google login is checked, its file stays until rclone answers, which can take five minutes.
 
-**Suggested fix:** use `TemporaryRcloneConfig` in all five places. It deletes the file on errors too, and its folder is found by the clean-up at the start. Check the new login in `run_until_locked`, as `set_primary_destination` does with a backup. Check the folder and bucket names in `add_destination`. Delete old `.conf` files in `staging` when the vault is opened.
+**Suggested fix:** use `TemporaryRcloneConfig` in all of these places, as `sharing/cloud.rs` does for a shared file. It deletes the file on errors too, and its folder is found by the clean-up at the start. Check the new login in `run_until_locked`, as `set_primary_destination` does with a backup. Check the folder and bucket names in `add_destination`. Delete old `.conf` files in `staging` when the vault is opened.
 
 **How to test:** leave a `.conf` file in `staging` and open the vault: it must be gone. Let each step fail halfway and check that no file is left.
 
@@ -416,7 +417,7 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 **What happens:** nothing today, but it makes mistakes easier to make and harder to test. `.claude/rules/tauri.md` says that commands only check input, call the backend and translate errors. Several do much more:
 
-- `sync_commands.rs`, `sharing_commands.rs` and `auth_commands.rs` have 1,500 to 1,700 lines each without tests. Twelve commands in them are longer than 100 lines, and `check_share_receipts` is 283.
+- `sync_commands.rs`, `sharing_commands.rs` and `auth_commands.rs` have 1,500 to 1,700 lines each without tests. Twelve commands in them are longer than 100 lines, and `check_share_receipts` is 235.
 - `sharing_commands.rs` has its own SQL in eight places.
 - The code that builds a cloud connection is repeated six times, and the two ways to fetch a vault are nearly the same. Issue 52 is in the code that they share.
 - Commands are hard to test. `tauri::test::mock_app()` lets a scenario test call them, but not the ones that start rclone or need the real window. Issues 5, 52 and 54 are all in such code.
@@ -669,12 +670,14 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **What it is:** the first step of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). It shows on real clouds what the simulation (`src-tauri/tests/sync-simulation/sync_simulation.py`) can only assume. Issues 94 and 95 must wait for it.
 
-**What it tests**, on Backblaze B2, Google Drive and OneDrive, with the rclone version of the releases (`RCLONE_VERSION` in `release.yml`), because an earlier check used a newer one:
+**What it tests**, on Google Drive and OneDrive, with the rclone version of the releases (`RCLONE_VERSION` in `release.yml`):
 
 1. Two devices sync at the same moment for several minutes, are stopped at random, and change the password. The checks are the same as in the simulation.
 2. How long it takes until a new file is listed, measured a few hundred times. Rule K8 needs that number. Until it is known, the waiting time is one hour.
 3. A vault with 100,000 files of three blobs: the time, memory and size of one sync after one change, with real encryption and SQLCipher.
 4. Deleting for good, with the two devices of point 1. For a single file, the tests on the real clouds already show it (`deleted_list_is_gone` in `scenarios_real_cloud.rs`), also with the rclone of the releases. Don't look at the size of OneDrive's trash, as the earlier check did: it stays 0 after a normal delete too.
+
+**Backblaze B2 comes last**, and nothing waits for it: the review of sharing (`/design-review 4`) decides if the app keeps it.
 
 **The design doesn't work** if one of these happens. Then the user chooses again:
 
@@ -793,18 +796,19 @@ The same happens if the user has moved the vault's folder to another drive and p
 
 ### 106. On GitHub, no test runs the real rclone
 
-**What happens:** two tests need the real rclone, but no login. On GitHub, neither of them tests anything:
+**What happens:** three tests need the real rclone, but no login. On GitHub, none of them tests anything:
 
 - `test_bundled_rclone_goes_straight_to_the_browser_step` (`src-tauri/src/storage/cloud/wizard.rs`) says "ok" there. It must find out if a new version of rclone asks other questions when you connect Google Drive or OneDrive.
+- `test_bundled_rclone_only_downloads_files_up_to_the_limit` (`src-tauri/src/storage/cloud/rclone.rs`) says "ok" there. It must find out if a new version of rclone treats shared files in another way.
 - `src-tauri/tests/rclone_integration.rs` is shown as "ignored". It uploads, lists, downloads and deletes files in a local folder.
 
-On a developer's computer, the first one runs with the rclone in `src-tauri/bin`, which can be another version than the one in the releases.
+On a developer's computer, the first two run with the rclone in `src-tauri/bin`, which can be another version than the one in the releases. That matters: in December 2026, the first version of a limit for shared files worked with rclone 1.76.1, but with 1.73.5, which the releases had then, no shared file could have been opened. It was only found by trying 1.73.5 by hand.
 
-**Why:** the CI puts an empty file in the place of rclone (`.github/actions/setup-rust-ci/action.yml`), and the first test returns when it finds one.
+**Why:** the CI puts an empty file in the place of rclone (`.github/actions/setup-rust-ci/action.yml`), and the first two tests return when they find one.
 
-**Suggested fix:** let the CI download the rclone of the releases, and keep it in the cache as `release.yml` does. Keep the version in one place, for both. Then both tests can always run, with the rclone in `src-tauri/bin`, and fail if it isn't there.
+**Suggested fix:** let the CI download the rclone of the releases, and keep it in the cache as `release.yml` does. Keep the version in one place, for both. Then the tests can always run, with the rclone in `src-tauri/bin`, and fail if it isn't there.
 
-**How to test:** both tests must run on GitHub on all three systems, and fail with an empty file in the place of rclone.
+**How to test:** all three tests must run on GitHub on all three systems, and fail with an empty file in the place of rclone.
 
 ### 107. Nothing says that a login can't delete old lists
 
@@ -853,6 +857,8 @@ None of these is known to have exposed anyone's files. Some are limits of the de
 ### 15. Some points that aren't described here
 
 The repo is public, so a few security points are only described on the maintainer's computer until they are fixed. They are in the files from December 2026 in `.claude/reviews/`, which git ignores.
+
+**It is fixed in parts.** `.claude/reviews/issue-15-state.md` says which parts are done, and which one comes next. Read it first, do one part, and update it. The commits have the line `Part of known issue 15.`
 
 ### 16. Decrypted files are sent to the window as text
 
@@ -985,6 +991,16 @@ If a key file change, or a recovery with a new key file, fails after the new key
 **Suggested fix:** turn it off for the whole app when it starts, because SQLCipher's keys and the decrypted files are in ordinary memory: `RLIMIT_CORE` 0 on Linux and macOS, and also `PR_SET_DUMPABLE` on Linux, because a limit of 0 doesn't stop programs that collect the dumps, such as `systemd-coredump`. Find out what Windows Error Reporting saves, and how to leave the app out.
 
 **How to test:** let a test program with these settings crash on Linux, and check that `coredumpctl` has no memory of it.
+
+### 114. A shared file can't be opened while it is downloaded
+
+**What happens:** if you click "Download" on a file that somebody shared with you, and then open it before the download is done, one of the two can fail with an error. Trying again helps, and no file is damaged.
+
+**Why:** both put the encrypted chunks in the vault's `staging` folder under the same names (`fetch_received_share_to_local` in `src-tauri/src/sharing/cloud.rs`), and the one that finishes first deletes them.
+
+**Suggested fix:** give each download a folder of its own with a random name, which is deleted when it is dropped. Leftovers from a crash must be deleted too, for example when the vault is opened.
+
+**How to test:** open and save the same shared file at the same time, with a mock cloud that lets one of them wait. Both must work, and nothing may be left in `staging`.
 
 ## Ideas for later
 

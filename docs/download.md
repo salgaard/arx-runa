@@ -23,6 +23,8 @@ Download the **NSIS installer** (`.exe`) from the latest release and run it.
 
 > ⚠️ Untested on real hardware — may not launch or function correctly.
 
+You need macOS 13 or newer. On older versions, rclone, the program in the app that talks to the cloud, doesn't start.
+
 Download the **disk image** (`.dmg`) from the latest release, open it, and drag Arx Runa to your Applications folder.
 
 > **Gatekeeper warning**: On first launch, macOS will block the app because it is not notarized. To open it:

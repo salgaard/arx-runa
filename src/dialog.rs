@@ -134,7 +134,43 @@ pub async fn open_directory_dialog() -> Option<String> {
     result_val.as_string()
 }
 
+/// Returns a name for a new file that is certainly not a path. The dialog would open the folder in it, and the
+/// name of a shared file comes from somebody else.
+///
+/// Characters that a file name can't have become `_`. Windows has more of them than macOS and Linux. So do the
+/// invisible ones that turn the direction of the text around: with them, a program can look like a picture.
+fn as_file_name(name: &str, is_windows: bool) -> String {
+    let is_allowed = |character: char| {
+        !character.is_control()
+            && !matches!(character, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            && character != '/'
+            && !(is_windows && r#"\:*?"<>|"#.contains(character))
+    };
+    // `.` and `..` are folders.
+    if name.chars().all(|character| ". ".contains(character)) {
+        return "file".to_owned();
+    }
+    name.chars()
+        .map(|character| {
+            if is_allowed(character) {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Returns whether the app runs on Windows, also if that can't be found out: it has the strictest names.
+fn is_windows() -> bool {
+    web_sys::window()
+        .and_then(|window| window.navigator().user_agent().ok())
+        .is_none_or(|user_agent| user_agent.contains("Windows"))
+}
+
 /// Opens a native single-file save dialog.
+///
+/// `default_name` is only used as a name, also if it is a path.
 ///
 /// Returns `Some(path)` when the user selects a destination, `None` when cancelled.
 /// Returns `None` if running in browser dev mode (Tauri plugin unavailable).
@@ -152,7 +188,7 @@ pub async fn open_save_dialog(default_name: Option<&str>) -> Option<String> {
         "directory": false,
     });
     if let Some(name) = default_name {
-        opts_obj["defaultPath"] = json!(name);
+        opts_obj["defaultPath"] = json!(as_file_name(name, is_windows()));
     }
     let opts = serde_wasm_bindgen::to_value(&opts_obj).ok()?;
 
@@ -168,4 +204,39 @@ pub async fn open_save_dialog(default_name: Option<&str>) -> Option<String> {
         return None;
     }
     result_val.as_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::as_file_name;
+
+    #[test]
+    fn test_as_file_name_never_returns_a_path() {
+        for (name, on_windows, elsewhere) in [
+            ("photo.jpg", "photo.jpg", "photo.jpg"),
+            (".gitignore", ".gitignore", ".gitignore"),
+            ("../photo.jpg", ".._photo.jpg", ".._photo.jpg"),
+            ("/etc/photo.jpg", "_etc_photo.jpg", "_etc_photo.jpg"),
+            (
+                r"C:\folder\photo.jpg",
+                "C__folder_photo.jpg",
+                r"C:\folder\photo.jpg",
+            ),
+            ("C:photo.jpg", "C_photo.jpg", "C:photo.jpg"),
+            // An ordinary name on macOS and Linux.
+            (
+                "Meeting 10:30.txt",
+                "Meeting 10_30.txt",
+                "Meeting 10:30.txt",
+            ),
+            ("two\nlines.txt", "two_lines.txt", "two_lines.txt"),
+            // Shown as `photoexe.jpg`.
+            ("photo\u{202E}gpj.exe", "photo_gpj.exe", "photo_gpj.exe"),
+            ("..", "file", "file"),
+            ("", "file", "file"),
+        ] {
+            assert_eq!(as_file_name(name, true), on_windows, "{name:?}");
+            assert_eq!(as_file_name(name, false), elsewhere, "{name:?}");
+        }
+    }
 }

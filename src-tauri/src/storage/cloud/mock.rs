@@ -46,6 +46,7 @@ pub struct MockCloudTransport {
     trash_position: Arc<Mutex<Option<String>>>,
     last_trash_start: Arc<Mutex<Option<Option<String>>>>,
     destination_id: Arc<OnceLock<String>>,
+    largest_download: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-utils"))]
     failure_paths: Arc<Mutex<HashMap<String, (CloudTransportErrorKind, usize)>>>,
 }
@@ -69,6 +70,11 @@ impl MockCloudTransport {
     /// Returns how often the trash was emptied.
     pub fn trash_emptied(&self) -> usize {
         self.trash_emptied.load(Ordering::SeqCst)
+    }
+
+    /// Returns the size of the largest file that was downloaded.
+    pub fn largest_download(&self) -> usize {
+        self.largest_download.load(Ordering::SeqCst)
     }
 
     /// Lets the next time that the trash is emptied stop at `path`.
@@ -172,8 +178,24 @@ impl CloudTransport for MockCloudTransport {
             .get(remote_path)
             .cloned()
             .ok_or(CloudTransportError::NotFound)?;
+        self.largest_download
+            .fetch_max(bytes.len(), Ordering::SeqCst);
         tokio::fs::write(local_path, bytes).await?;
         Ok(())
+    }
+
+    async fn download_blob_up_to(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        largest_size: u64,
+    ) -> Result<(), CloudTransportError> {
+        let size = self.blobs.lock().await.get(remote_path).map(Vec::len);
+        match size {
+            Some(0) => Err(CloudTransportError::NotFound),
+            Some(size) if size as u64 > largest_size => Err(CloudTransportError::TooLarge),
+            _ => self.download_blob(remote_path, local_path).await,
+        }
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {

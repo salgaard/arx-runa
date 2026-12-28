@@ -18,21 +18,25 @@ use crate::sharing::hpke;
 use crate::sharing::received_remote::validate_received_endpoint;
 use crate::sharing::store::{FileShareSnapshot, ReceivedShare, SharingStore};
 use crate::sharing::types::X25519PublicKey;
+
 /// JSON payload sealed inside the HPKE envelope of a share package.
+///
+/// Anybody who has the receiver's public key can make one. The IDs aren't text, so that they can't hold a
+/// path to a file.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SharePackagePayload {
-    /// Unique share identifier (UUID v4 hyphenated).
-    pub share_id: String,
-    /// File node identifier (UUID v4 hyphenated).
-    pub file_id: String,
-    /// Original file name.
+    /// Unique share identifier.
+    pub share_id: Uuid,
+    /// File node identifier.
+    pub file_id: Uuid,
+    /// Original file name. It can be any text, also a path.
     pub file_name: String,
     /// Number of chunks in the shared file.
     pub chunk_count: u32,
     /// Chunk size in bytes.
     pub chunk_size: u32,
-    /// Ordered blob-name UUIDs for each chunk (UUID v4 hyphenated).
-    pub chunk_uuids: Vec<String>,
+    /// Ordered blob names of the chunks.
+    pub chunk_uuids: Vec<Uuid>,
     /// Base64-encoded 32-byte file key.
     pub file_key: String,
     /// Base64-encoded 32-byte X25519 sender public key.
@@ -73,13 +77,21 @@ pub(crate) async fn create_share_package(
     let file_key_base64 = share_file_key
         .with_exposed(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
 
+    let parse_id = |id: &String| {
+        Uuid::parse_str(id)
+            .map_err(|_| SharingError::Backend("an ID in the snapshot is not a UUID".to_owned()))
+    };
     let payload = SharePackagePayload {
-        share_id: Uuid::new_v4().hyphenated().to_string(),
-        file_id: snapshot.share_file_id.clone(),
+        share_id: Uuid::new_v4(),
+        file_id: parse_id(&snapshot.share_file_id)?,
         file_name: snapshot.file_name.clone(),
         chunk_count: snapshot.chunk_uuids.len() as u32,
         chunk_size: snapshot.chunk_size,
-        chunk_uuids: snapshot.chunk_uuids.clone(),
+        chunk_uuids: snapshot
+            .chunk_uuids
+            .iter()
+            .map(parse_id)
+            .collect::<Result<_, _>>()?,
         file_key: file_key_base64,
         sender_public_key: base64::engine::general_purpose::STANDARD
             .encode(owner_public_key.as_bytes()),
@@ -127,11 +139,9 @@ pub(crate) async fn import_share_package(
     let file_key = FileKey::from_secret_box(SecretBox::<[u8; 32]>::init_with_mut(|buffer| {
         buffer.copy_from_slice(&*file_key_bytes);
     }));
-    let share_file_id_uuid = uuid::Uuid::parse_str(&payload.file_id)
-        .map_err(|_| SharingError::InvalidJsonPayload("invalid file_id".to_owned()))?;
     let wrapped = wrap_file_key(
         &file_key,
-        &FileId::from_uuid(share_file_id_uuid),
+        &FileId::from_uuid(payload.file_id),
         key_encryption_key,
     )
     .map_err(|_| SharingError::Backend("file key wrap failed".to_owned()))?;
@@ -142,10 +152,10 @@ pub(crate) async fn import_share_package(
     }
 
     let row = ReceivedShare {
-        share_id: std::mem::take(&mut payload.share_id),
+        share_id: payload.share_id,
         sender_contact_id: None,
         sender_public_key: X25519PublicKey::new(sender_public_key_bytes),
-        file_id: std::mem::take(&mut payload.file_id),
+        file_id: payload.file_id,
         file_name: std::mem::take(&mut payload.file_name),
         file_key_wrapped: *wrapped.as_bytes(),
         chunk_count: payload.chunk_count,
@@ -162,16 +172,6 @@ pub(crate) async fn import_share_package(
 
 /// Validates structural invariants of a deserialized share-package payload.
 fn validate_payload(payload: &SharePackagePayload) -> Result<(), SharingError> {
-    if payload.share_id.is_empty() {
-        return Err(SharingError::InvalidJsonPayload(
-            "share_id is empty".to_owned(),
-        ));
-    }
-    if payload.file_id.is_empty() {
-        return Err(SharingError::InvalidJsonPayload(
-            "file_id is empty".to_owned(),
-        ));
-    }
     if payload.file_name.is_empty() {
         return Err(SharingError::InvalidJsonPayload(
             "file_name is empty".to_owned(),
@@ -184,15 +184,19 @@ fn validate_payload(payload: &SharePackagePayload) -> Result<(), SharingError> {
             payload.chunk_uuids.len()
         )));
     }
-    for (index, uuid_string) in payload.chunk_uuids.iter().enumerate() {
-        let parsed = Uuid::parse_str(uuid_string).map_err(|_| {
-            SharingError::InvalidJsonPayload(format!("chunk_uuids[{index}] is not a valid UUID"))
-        })?;
-        if parsed.get_version_num() != 4 {
-            return Err(SharingError::InvalidJsonPayload(format!(
-                "chunk_uuids[{index}] is not UUID v4"
-            )));
-        }
+    if let Some(index) = payload
+        .chunk_uuids
+        .iter()
+        .position(|uuid| uuid.get_version_num() != 4)
+    {
+        return Err(SharingError::InvalidJsonPayload(format!(
+            "chunk_uuids[{index}] is not UUID v4"
+        )));
+    }
+    if !payload.cloud_endpoint.is_object() {
+        return Err(SharingError::InvalidJsonPayload(
+            "cloud_endpoint is not an object".to_owned(),
+        ));
     }
     validate_received_endpoint(&payload.cloud_endpoint)
 }
@@ -395,7 +399,7 @@ mod tests {
             let shares = self.received_shares.lock().await;
             shares
                 .iter()
-                .find(|share| share.share_id == share_id)
+                .find(|share| share.share_id.to_string() == share_id)
                 .cloned()
                 .ok_or(SharingError::ReceivedShareNotFound)
         }
@@ -699,6 +703,55 @@ mod tests {
         assert!(matches!(result, Err(SharingError::InvalidJsonPayload(_))));
     }
 
+    /// The IDs become names of files, so a package can't put something else in their place. An endpoint that
+    /// isn't an object made the import crash.
+    #[tokio::test]
+    async fn test_import_rejects_fields_with_something_else_in_them() {
+        let (recipient_secret, recipient_public_key) = make_x25519_keypair();
+        let kek = make_test_kek();
+        let id = Uuid::new_v4().hyphenated().to_string();
+        let encode = |bytes: [u8; 32]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let valid = serde_json::json!({
+            "share_id": id,
+            "file_id": id,
+            "file_name": "doc.txt",
+            "chunk_count": 1,
+            "chunk_size": 4194304,
+            "chunk_uuids": [id],
+            "file_key": encode([0x11; 32]),
+            "sender_public_key": encode([0x22; 32]),
+            "cloud_endpoint": {},
+            "file_size": 1
+        });
+        let path = "x/../../other/mine";
+
+        for (field, value, is_valid) in [
+            ("share_id", serde_json::json!(id), true),
+            ("share_id", serde_json::json!(path), false),
+            ("file_id", serde_json::json!(path), false),
+            ("chunk_uuids", serde_json::json!([path]), false),
+            ("cloud_endpoint", serde_json::json!("text"), false),
+            ("cloud_endpoint", serde_json::json!([]), false),
+            ("cloud_endpoint", serde_json::json!(null), false),
+        ] {
+            let mut payload = valid.clone();
+            payload[field] = value;
+            let plaintext = serde_json::to_vec(&payload).unwrap();
+            let wire = crate::sharing::hpke::seal(&recipient_public_key, &plaintext).unwrap();
+            let sharing_store = FakeSharingStore {
+                owner_public_key: X25519PublicKey::new([0; 32]),
+                received_shares: Arc::new(Mutex::new(Vec::new())),
+            };
+
+            let result =
+                import_share_package(&wire, &recipient_secret, &kek, &sharing_store, 0).await;
+
+            assert_eq!(result.is_ok(), is_valid, "{field}: {result:?}");
+            let stored_count = sharing_store.received_shares.lock().await.len();
+            assert_eq!(stored_count, usize::from(is_valid), "{field}");
+        }
+    }
+
     /// Verifies that a 31-byte file key (after base64 decode) returns `InvalidFileKeyLength(31)`.
     #[tokio::test]
     async fn test_import_short_file_key_returns_invalid_file_key_length() {
@@ -767,8 +820,8 @@ mod tests {
     #[test]
     fn test_share_package_payload_drop_zeroizes_file_key() {
         let payload = SharePackagePayload {
-            share_id: String::new(),
-            file_id: String::new(),
+            share_id: Uuid::nil(),
+            file_id: Uuid::nil(),
             file_name: String::new(),
             chunk_count: 0,
             chunk_size: 0,
@@ -843,8 +896,8 @@ mod tests {
 
         let key_str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned();
         let mut payload = ManuallyDrop::new(SharePackagePayload {
-            share_id: String::new(),
-            file_id: String::new(),
+            share_id: Uuid::nil(),
+            file_id: Uuid::nil(),
             file_name: String::new(),
             chunk_count: 0,
             chunk_size: 0,

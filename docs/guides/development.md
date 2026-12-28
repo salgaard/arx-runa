@@ -153,7 +153,7 @@ The filename **must match exactly** — Tauri's sidecar loader resolves binaries
 This downloads the same version as the releases use (`RCLONE_VERSION` in `release.yml`) and puts it in place:
 
 ```powershell
-$ver = "v1.73.5"
+$ver = "v1.76.1"
 Invoke-WebRequest "https://github.com/rclone/rclone/releases/download/$ver/rclone-$ver-windows-amd64.zip" -OutFile rclone.zip
 Expand-Archive rclone.zip -DestinationPath rclone-tmp
 Copy-Item (Get-ChildItem rclone-tmp -Recurse -Filter rclone.exe | Select-Object -First 1).FullName src-tauri\bin\rclone-x86_64-pc-windows-msvc.exe

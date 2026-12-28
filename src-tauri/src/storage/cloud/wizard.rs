@@ -1071,8 +1071,8 @@ mod tests {
     };
     use crate::storage::CloudTransportError;
     use crate::storage::cloud::destination_session::list_destination_sessions;
-    use crate::storage::cloud::rclone_subprocess::run_rclone;
     use crate::storage::sqlcipher::SqlCipherMetadataStore;
+    use crate::tests::scenarios_real_cloud::bundled_rclone_if_present;
 
     #[test]
     fn test_decide_answer_config_is_local_uses_default_str_true() {
@@ -1132,13 +1132,9 @@ mod tests {
     /// Does nothing where rclone isn't in `src-tauri/bin`.
     #[tokio::test]
     async fn test_bundled_rclone_goes_straight_to_the_browser_step() {
-        let rclone = crate::tests::scenarios_real_cloud::bundled_rclone();
-        let timeout = std::time::Duration::from_secs(30);
-        // The CI has an empty file in its place, which Linux may run without an error.
-        let version = run_rclone(&rclone, vec!["version".into()], timeout).await;
-        if !version.is_ok_and(|output| output.starts_with("rclone v")) {
+        let Some(rclone) = bundled_rclone_if_present().await else {
             return;
-        }
+        };
 
         let google = OAuthProvider::GoogleDrive(GoogleClient::new(CLIENT_ID, "GOCSPX-a").unwrap());
         for provider in [google, OAuthProvider::OneDrive] {

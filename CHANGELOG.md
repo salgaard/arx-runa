@@ -8,6 +8,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 
 - Update Arx Runa on all your devices at the same time. Version 0.1.10 and older can't read the list of files that a newer version has synced, and replace it without asking.
 - If you use Google Drive, change its login. Until now, vaults used a login that is shared between many people, and Google is shutting it down. Follow [the guide](https://salgaard.github.io/arx-runa/guides/google-drive.html), and click "Change Google login" under Cloud Destinations. Your files stay where they are.
+- On a Mac, you need macOS 13 or newer. On macOS 12, the app still opens, but it can't reach the cloud any more.
 - Check the JPEG photos that you uploaded with an older version, while you still have the originals. A few kinds were destroyed by the upload (see below), and Arx Runa can't repair them.
 
 **New**
@@ -34,10 +35,13 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Photos keep their rotation and colour profile, and thermal photos keep their temperatures. Photos that are already uploaded don't get them back.
 - A backup that only worked partly is now shown as failed, and one that can't be reached no longer stops the others.
 - Files can be saved to network drives that can't confirm that a file was written. Before, saving a file from the vault there failed.
+- When you save a file whose name has characters that Windows doesn't allow, such as `10:30.txt`, the window now suggests a name that works.
 - Errors from the cloud are short and readable. If the Google Drive API is turned off, the message links to the page where you turn it on.
 
 **Security**
 
+- Files that others share with you, and the receipts that come back for files that you share, are checked more strictly before the app uses them. Please update if you use sharing.
+- rclone, the program that talks to the cloud, is updated from version 1.73.5 to 1.76.1. The new version fixes several security problems.
 - When you opened a file that somebody shared with you, it was written unencrypted to the computer's temporary folder for a moment. It now stays in memory, like your own files. Older versions deleted it right after, but special software may still be able to restore it.
 - On Backblaze B2, files that you had deleted or replaced stayed in the cloud forever, also the old list of files. Somebody with an old password and access to the bucket could still open them. Arx Runa now removes old lists with every sync, and deleted files after 30 days. The first syncs can take a minute longer, and a long history can take a few of them. This doesn't work if you have connected B2 through its S3 address. On Google Drive and OneDrive, old lists can still stay for a while, see [issue 94](https://salgaard.github.io/arx-runa/known-issues.html).
 - After a change of the password or key file, the extra list of files that is uploaded for it is deleted for good from Google Drive, OneDrive and Backblaze B2. Before, it stayed in the trash.

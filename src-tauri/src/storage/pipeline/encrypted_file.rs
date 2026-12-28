@@ -72,6 +72,11 @@ impl<'a> EncryptedFile<'a> {
         })
     }
 
+    /// Returns how many bytes every encrypted chunk has, also the last one.
+    pub(crate) fn blob_length(&self) -> u64 {
+        self.chunk_size_bytes + ENCRYPTION_OVERHEAD_BYTES
+    }
+
     /// Returns the contents of the file, which are only in memory. The caller limits the size.
     pub(crate) async fn decrypt_to_memory(
         &self,
@@ -118,8 +123,7 @@ impl<'a> EncryptedFile<'a> {
         })?;
         validate_blob_name_uuid_v4(chunk.blob_name)?;
         let blob_path = resolve_blob_path(self.blob_directory, chunk.blob_name).await;
-        let blob_length = self.chunk_size_bytes + ENCRYPTION_OVERHEAD_BYTES;
-        let blob = read_encrypted_blob(&blob_path, blob_length).await?;
+        let blob = read_encrypted_blob(&blob_path, self.blob_length()).await?;
 
         let chunk_index =
             ChunkIndex::new(u32::try_from(index).map_err(|_| {

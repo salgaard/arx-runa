@@ -2,6 +2,7 @@
 //! The SQLCipher implementation of this trait is in [`crate::storage::sharing`].
 
 use async_trait::async_trait;
+use uuid::Uuid;
 
 use crate::sharing::error::SharingError;
 use crate::sharing::types::{ContactId, DisplayName, X25519PublicKey};
@@ -22,17 +23,19 @@ pub struct Contact {
 }
 
 /// Domain representation of a row in the `received_shares` table.
+///
+/// Everything in it comes from the sender. The IDs aren't text, so that they can't hold a path to a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedShare {
-    /// Unique share identifier (UUID v4 hyphenated).
-    pub share_id: String,
+    /// Unique share identifier.
+    pub share_id: Uuid,
     /// Contact identifier of the sender, or `None` if the sender is not in local contacts.
     pub sender_contact_id: Option<ContactId>,
     /// X25519 public key of the share sender.
     pub sender_public_key: X25519PublicKey,
-    /// File node identifier (UUID v4 hyphenated), used to reconstruct chunk AAD.
-    pub file_id: String,
-    /// Original file name from the share package.
+    /// File node identifier, used to reconstruct chunk AAD.
+    pub file_id: Uuid,
+    /// Original file name from the share package. It can be any text, also a path.
     pub file_name: String,
     /// File key wrapped with the local key-encryption key (72 bytes).
     pub file_key_wrapped: [u8; 72],
@@ -40,8 +43,8 @@ pub struct ReceivedShare {
     pub chunk_count: u32,
     /// Chunk size in bytes.
     pub chunk_size: u32,
-    /// Ordered blob-name UUIDs for each chunk (UUID v4 hyphenated).
-    pub chunk_uuids: Vec<String>,
+    /// Ordered blob names of the chunks.
+    pub chunk_uuids: Vec<Uuid>,
     /// Cloud endpoint metadata for locating the shared blobs.
     pub cloud_endpoint: serde_json::Value,
     /// Optional Unix timestamp when the share expires.
@@ -57,6 +60,12 @@ impl ReceivedShare {
             .get("_file_size")
             .and_then(|value| value.as_u64())
             .unwrap_or_else(|| u64::from(self.chunk_count) * u64::from(self.chunk_size))
+    }
+
+    /// Returns the names of the encrypted chunks, without `.blob`, in the order of the file.
+    pub fn blob_names(&self) -> Vec<String> {
+        let name = |uuid: &Uuid| uuid.hyphenated().to_string();
+        self.chunk_uuids.iter().map(name).collect()
     }
 
     /// Returns whether the share can't be used any more.

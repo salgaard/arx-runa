@@ -73,6 +73,9 @@ pub enum CloudTransportError {
         /// Google's page for turning it on in the right project.
         activation_url: String,
     },
+    /// The file in the cloud is larger than [`CloudTransport::download_blob_up_to`] was allowed to fetch.
+    #[error("the file in the cloud is larger than allowed")]
+    TooLarge,
     #[error("cloud transport local I/O error")]
     IoError(#[from] std::io::Error),
     #[error("rclone process failed with exit code {exit_code}")]
@@ -108,6 +111,26 @@ pub trait CloudTransport: Send + Sync {
         remote_path: &str,
         local_path: &Path,
     ) -> Result<(), CloudTransportError>;
+
+    /// Downloads a file that somebody else can have written, such as a shared file. Whatever is in the cloud,
+    /// `local_path` becomes one file with at most `largest_size` bytes, so it can't fill the disk.
+    ///
+    /// The default refuses every file, so that a connection without this can't be used by mistake.
+    ///
+    /// # Errors
+    /// [`CloudTransportError::TooLarge`] if the file is larger. An empty one counts as missing, because rclone
+    /// can't always tell the difference. After an error, nothing of the file stays on this computer.
+    async fn download_blob_up_to(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        largest_size: u64,
+    ) -> Result<(), CloudTransportError> {
+        let _ = (remote_path, local_path, largest_size);
+        Err(CloudTransportError::Other(
+            "this connection can't limit the size of a download".to_owned(),
+        ))
+    }
 
     /// Deletes a file so that nobody can read it again, also not from the provider's trash or from an
     /// older version.

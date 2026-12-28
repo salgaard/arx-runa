@@ -17,6 +17,7 @@ use crate::auth::ceremonies::test_support::*;
 use crate::crypto::{
     FileId, KeyEncryptionKey, ManifestKey, SqlcipherKey, WrappedFileKey, unwrap_file_key,
 };
+use crate::storage::cloud::rclone_subprocess::run_rclone;
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
@@ -74,6 +75,16 @@ pub(crate) fn bundled_rclone() -> PathBuf {
     return base.join("rclone-x86_64-unknown-linux-gnu");
     #[allow(unreachable_code)]
     base.join("rclone")
+}
+
+/// Returns the bundled rclone, or `None` where it isn't in `src-tauri/bin`. The CI has an empty file in its
+/// place, which Linux may run without an error.
+pub(crate) async fn bundled_rclone_if_present() -> Option<PathBuf> {
+    let rclone = bundled_rclone();
+    let timeout = std::time::Duration::from_secs(30);
+    let version = run_rclone(&rclone, vec!["version".into()], timeout).await;
+    let is_real = version.is_ok_and(|output| output.starts_with("rclone v"));
+    is_real.then_some(rclone)
 }
 
 /// Returns the bundled rclone, and shows its version once per run, because the one on a
@@ -192,6 +203,46 @@ async fn delete_a_list_and_a_blob(transport: &RcloneTransport) {
     upload_text(transport, DELETED_BLOB, "blob").await;
     transport.delete_for_good(DELETED_LIST).await.unwrap();
     transport.move_to_trash(DELETED_BLOB).await.unwrap();
+}
+
+/// Uploads a file with the size of a chunk. It must arrive with exactly that limit, and not with one byte less.
+///
+/// Only for the clouds that files can be shared from: there, the limit protects the receiver.
+async fn download_with_a_limit(transport: &RcloneTransport) {
+    let directory = temp_dir();
+    let chunk = directory.path().join("chunk");
+    let fetched = directory.path().join("fetched");
+    let contents: Vec<u8> = (0..131_072 + 40).map(|index| (index / 7) as u8).collect();
+    let size = contents.len() as u64;
+    std::fs::write(&chunk, &contents).unwrap();
+    let remote_path = "shared/chunk.blob";
+    transport.upload_blob(&chunk, remote_path).await.unwrap();
+
+    let too_large = transport
+        .download_blob_up_to(remote_path, &fetched, size - 1)
+        .await;
+    let is_something_left = fetched.exists();
+    let allowed = transport
+        .download_blob_up_to(remote_path, &fetched, size)
+        .await;
+    let missing = directory.path().join("missing");
+    let not_found = transport
+        .download_blob_up_to("shared/missing.blob", &missing, size)
+        .await;
+    cleanup_transport(transport).await;
+
+    assert!(
+        matches!(not_found, Err(CloudTransportError::NotFound)),
+        "{not_found:?}"
+    );
+    assert!(!missing.exists());
+    assert!(
+        matches!(too_large, Err(CloudTransportError::TooLarge)),
+        "{too_large:?}"
+    );
+    assert!(!is_something_left);
+    assert!(allowed.is_ok(), "{allowed:?}");
+    assert!(std::fs::read(&fetched).unwrap() == contents);
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +576,25 @@ async fn test_b2_backup_round_trip_bytes_survive_upload_and_download() {
 // P6/B2: what is left of deleted and replaced files
 // ---------------------------------------------------------------------------
 
+/// A shared file must be fetched completely, but never more than the package says.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
+async fn test_b2_download_stops_at_the_limit() {
+    let creds = b2_test_config();
+    let path_prefix = format!("ci-{}", Uuid::new_v4().simple());
+    let config_temp = temp_dir();
+    let config_path = config_temp.path().join("rclone.conf");
+    let transport = build_b2_transport(
+        &config_path,
+        &creds.bucket,
+        &path_prefix,
+        &creds.key_id,
+        &creds.app_key,
+    );
+
+    download_with_a_limit(&transport).await;
+}
+
 /// B2 brings the version before the newest one back if only that one is deleted.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a login, see docs/guides/development.md"]
@@ -827,6 +897,18 @@ async fn test_gdrive_deleted_list_is_gone_and_deleted_blob_is_in_the_trash() {
 
     assert!(visible.is_empty(), "{visible:?}");
     assert_eq!(in_trash, [DELETED_BLOB]);
+}
+
+/// A shared file must be fetched completely, but never more than the package says.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
+async fn test_gdrive_download_stops_at_the_limit() {
+    let path_prefix = format!("arx-runa-test/ci-{}", Uuid::new_v4().simple());
+    let config_temp = temp_dir();
+    let config_path = config_temp.path().join("rclone.conf");
+    let transport = build_gdrive_transport(&config_path, &path_prefix, &gdrive_test_config());
+
+    download_with_a_limit(&transport).await;
 }
 
 // ---------------------------------------------------------------------------

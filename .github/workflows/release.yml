@@ -6,7 +6,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RCLONE_VERSION: v1.73.5
+  RCLONE_VERSION: v1.76.1
 
 jobs:
   release:

@@ -21,15 +21,16 @@ use crate::auth::ceremonies::test_support::{
 use crate::crypto::{FileId, KeyEncryptionKey, WrappedFileKey, generate_file_key, unwrap_file_key};
 use crate::sharing::cloud::{CreateShareRequest, create_share};
 use crate::sharing::{
-    Contact, ContactId, DisplayName, FileShareSnapshot, ReceivedShare, ShareRecord, SharingError,
-    SharingStore, X25519PublicKey, create_share_package, import_share_package,
+    Contact, ContactId, DisplayName, FileShareSnapshot, ReceivedFiles, ReceivedShare, ShareRecord,
+    SharingError, SharingStore, X25519PublicKey, create_share_package, import_share_package,
 };
 use crate::storage::cloud::mock::MockCloudTransport;
 use crate::storage::mock::MockMetadataStore;
 use crate::storage::{CloudTransport, MetadataStore, Node, NodeType, upload_file};
 use crate::ui::error::IpcError;
 use crate::ui::sharing_commands::{
-    download_received_share, get_received_share_content, import_share,
+    check_share_receipts, download_received_share, get_received_share_content, import_share,
+    list_received_shares,
 };
 use crate::ui::state::AppState;
 use crate::ui::types::DownloadReceivedShareResponse;
@@ -100,7 +101,7 @@ impl SharingStore for FakeSharingStore {
             .lock()
             .await
             .iter()
-            .find(|s| s.share_id == share_id)
+            .find(|s| s.share_id.to_string() == share_id)
             .cloned()
             .ok_or(SharingError::ReceivedShareNotFound)
     }
@@ -247,7 +248,7 @@ async fn test_share_package_round_trip_recipient_decrypts_file_key() {
     let wire = create_share_package(
         &recipient_public_key,
         None,
-        serde_json::Value::Null,
+        serde_json::json!({}),
         &snapshot,
         &share_file_key,
         &sender_sharing_store,
@@ -267,9 +268,7 @@ async fn test_share_package_round_trip_recipient_decrypts_file_key() {
     .expect("import_share_package must succeed");
 
     // The recipient's stored wrapped key must unwrap (under their own KEK) to the share key.
-    let share_file_id = FileId::from_uuid(
-        Uuid::parse_str(&received_share.file_id).expect("share file_id must be valid uuid"),
-    );
+    let share_file_id = FileId::from_uuid(received_share.file_id);
     let recovered_key = unwrap_file_key(
         &WrappedFileKey::new(received_share.file_key_wrapped),
         &share_file_id,
@@ -282,7 +281,7 @@ async fn test_share_package_round_trip_recipient_decrypts_file_key() {
         share_file_key.expose(),
         "recovered key must match the fresh share key the sender re-encrypted under"
     );
-    assert_eq!(received_share.file_id, snapshot.share_file_id);
+    assert_eq!(received_share.file_id.to_string(), snapshot.share_file_id);
     assert_eq!(received_share.file_name, "shared-document.pdf");
 }
 
@@ -428,11 +427,10 @@ async fn test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext()
     .expect("import must succeed");
 
     // The shared file_id must be a fresh identifier, not the vault node id.
-    assert_ne!(received.file_id, shared_node_id.hyphenated().to_string());
+    assert_ne!(received.file_id, shared_node_id);
 
     // Recipient reconstructs the file from the shared blobs using the package's fresh key.
-    let share_file_id =
-        FileId::from_uuid(Uuid::parse_str(&received.file_id).expect("share file_id uuid"));
+    let share_file_id = FileId::from_uuid(received.file_id);
     let share_key = unwrap_file_key(
         &WrappedFileKey::new(received.file_key_wrapped),
         &share_file_id,
@@ -499,16 +497,8 @@ impl VaultWithReceivedFile {
         let sender = create_vault_on_disk(Tier::One).await;
         let receiver = create_vault_on_disk(Tier::One).await;
         let package = share_file_with(&sender, &receiver, file_name, contents).await;
-
         let vault_id = receiver.vault_id.to_uuid().to_string();
-        let mut state = AppState::construct_default();
-        state.session_manager = Arc::new(receiver.session);
-        *state.active_vault_id.write().await = Some(vault_id.clone());
-        state
-            .swap_cloud_transport(Arc::new(sender.cloud.clone()))
-            .await;
-        let app = tauri::test::mock_app();
-        app.manage(state);
+        let app = open_in_app(receiver, &sender.cloud).await;
 
         let directory = temp_dir();
         let package_path = directory.path().join("package.arxshare");
@@ -532,7 +522,7 @@ impl VaultWithReceivedFile {
             .expect("the share must have a folder")
             .to_owned();
         let path = |name: &String| format!("{folder}{name}.blob");
-        share.chunk_uuids.iter().map(path).collect()
+        share.blob_names().iter().map(path).collect()
     }
 
     /// Returns the share as the vault has saved it.
@@ -597,6 +587,20 @@ impl VaultWithReceivedFile {
         let state = self.app.state::<AppState>();
         state.session_manager.lock().await;
     }
+}
+
+/// Puts an open vault behind the commands that the window calls, with this cloud as its storage.
+async fn open_in_app(
+    vault: VaultOnDisk,
+    cloud: &MockCloudTransport,
+) -> tauri::App<tauri::test::MockRuntime> {
+    let mut state = AppState::construct_default();
+    *state.active_vault_id.write().await = Some(vault.vault_id.to_uuid().to_string());
+    state.session_manager = Arc::new(vault.session);
+    state.swap_cloud_transport(Arc::new(cloud.clone())).await;
+    let app = tauri::test::mock_app();
+    app.manage(state);
+    app
 }
 
 /// Uploads a file to the sender's vault, and returns the package that shares it with the receiver.
@@ -772,7 +776,6 @@ async fn test_damaged_received_file_is_refused_and_leaves_nothing() {
     for (bytes, why) in [
         (changed.as_slice(), "one bit was changed"),
         (&intact[..intact.len() - 1], "the end is missing"),
-        (&[], "it is empty"),
     ] {
         std::fs::write(&path, bytes).unwrap();
         vault.cloud.upload_blob(&path, last).await.unwrap();
@@ -787,6 +790,113 @@ async fn test_damaged_received_file_is_refused_and_leaves_nothing() {
     vault.cloud.upload_blob(&path, second).await.unwrap();
     assert_refused(&vault, &refused, "a chunk is in the wrong place").await;
     vault.finish().await;
+}
+
+/// The sender's cloud can hold something else than the package says. It must not fill the disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_received_file_with_larger_or_empty_chunks_is_refused_without_downloading_them() {
+    let vault = VaultWithReceivedFile::new("report.txt", b"the shared file").await;
+    let chunks = vault.chunks_in_cloud().await;
+    let directory = temp_dir();
+    let path = directory.path().join("chunk");
+    let chunk_length = TEST_CHUNK_SIZE_BYTES as usize + 40;
+    let refused = IpcError::CloudError("Cloud share operation failed".into());
+
+    for (length, why) in [
+        (chunk_length + 1, "it is one byte larger"),
+        (chunk_length * 20, "it is much larger"),
+        (0, "it is empty"),
+    ] {
+        std::fs::write(&path, vec![0u8; length]).unwrap();
+        vault.cloud.upload_blob(&path, &chunks[0]).await.unwrap();
+        assert_refused(&vault, &refused, why).await;
+    }
+
+    assert!(vault.cloud.largest_download() <= chunk_length);
+    vault.finish().await;
+}
+
+/// The ID of a share comes from the sender. On Windows, `x/../../other` is a path to another folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_share_id_that_is_a_path_does_not_touch_other_files() {
+    let vault = VaultWithReceivedFile::new("report.txt", b"the shared file").await;
+    let other_directory = vault.staging_directory.parent().unwrap().join("other");
+    std::fs::create_dir_all(&other_directory).unwrap();
+    let other_file = other_directory.join("mine.conf");
+    std::fs::write(&other_file, b"settings of another program").unwrap();
+    let share_id = "x/../../other/mine";
+    vault
+        .change_share(&format!(
+            "share_id = '{share_id}', cloud_endpoint = json_set(cloud_endpoint, \
+             '$.provider', 'b2', '$.bucket', 'bucket', '$.key_id', 'id', '$.application_key', 'key')"
+        ))
+        .await;
+
+    let state = vault.app.state::<AppState>();
+    let key_encryption_key = state
+        .session_manager
+        .with_key_encryption_key(|key| KeyEncryptionKey::from_bytes(*key))
+        .await
+        .expect("the vault must be open");
+    let received_files = ReceivedFiles {
+        sharing_store: state.session_manager.get_metadata_store().await.unwrap(),
+        cloud: &vault.cloud,
+        key_encryption_key: &key_encryption_key,
+        staging_directory: &vault.staging_directory,
+        rclone_binary_path: Some(other_directory.join("no rclone here")),
+    };
+    received_files
+        .open(share_id, 1_700_000_000)
+        .await
+        .expect_err("the share must be refused");
+
+    assert_eq!(names_in(&other_directory), ["mine.conf"]);
+    let contents = std::fs::read(&other_file).unwrap();
+    assert_eq!(contents, b"settings of another program");
+    let listed = list_received_shares(vault.app.state()).await;
+    assert!(listed.unwrap().is_empty(), "the share must not be shown");
+    vault.finish().await;
+}
+
+/// The receiver of a share can write anything where the sender looks for receipts.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_receipts_are_read_and_large_ones_are_not_downloaded() {
+    let sender = create_vault_on_disk(Tier::One).await;
+    let receiver = create_vault_on_disk(Tier::One).await;
+    share_file_with(&sender, &receiver, "report.txt", b"the shared file").await;
+    let sender_key = sender.open_store().await.get_own_public_key().await;
+    let sender_key = sender_key.unwrap();
+    let cloud = sender.cloud.clone();
+    let app = open_in_app(sender, &cloud).await;
+    let chunks = cloud.list_blobs("shared/").await.unwrap();
+    let (folder, _) = chunks[0].rsplit_once('/').unwrap();
+
+    let directory = temp_dir();
+    let path = directory.path().join("receipt");
+    let receipt = |field: &str| {
+        let receipt = serde_json::json!({ "share_id": "any", field: 1_700_000_100 });
+        let receipt = serde_json::to_vec(&receipt).unwrap();
+        crate::sharing::hpke::seal(&sender_key, &receipt).unwrap()
+    };
+    for (remote_path, contents) in [
+        ("receipts/large.blob", vec![0u8; 10_000_000]),
+        ("receipts/damaged.blob", vec![0u8; 200]),
+        ("receipts/real.blob", receipt("downloaded_at")),
+        ("import-receipts/large.blob", vec![0u8; 10_000_000]),
+        ("import-receipts/real.blob", receipt("imported_at")),
+    ] {
+        std::fs::write(&path, contents).unwrap();
+        let remote_path = format!("{folder}/{remote_path}");
+        cloud.upload_blob(&path, &remote_path).await.unwrap();
+    }
+
+    let shares = check_share_receipts(app.state()).await.unwrap();
+
+    assert_eq!(shares.len(), 1);
+    assert!(shares[0].receipt_received_at.is_some());
+    assert!(shares[0].import_receipt_received_at.is_some());
+    assert!(cloud.largest_download() < 10_000);
+    app.state::<AppState>().session_manager.lock().await;
 }
 
 /// The sizes come from the sender, and decide how much memory is used. So they are checked before
