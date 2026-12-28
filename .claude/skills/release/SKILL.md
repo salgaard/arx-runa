@@ -34,12 +34,13 @@ By starting this skill, the user has approved the push, the pull request, the me
 
 1. Version: the next patch number for fixes, and the next minor number for new features. It must be higher than the last tag, or installed apps ignore it.
 2. Read the diff against `docs/how-it-works`, `docs/use-cases`, `docs/guides`, `docs/download.md` and `docs/known-issues.md`. Correct what is no longer true (with `check`: list it).
+3. Compare "Unreleased" in `CHANGELOG.md` with the commits since the last tag. Add what users would notice and is missing, and correct what is no longer true (with `check`: list it). Links must be full addresses, because the text is also used in another repo.
 
 ## 3. Pull request
 
 1. `git switch -c release/vX.Y.Z`, and merge `origin/master` into it if it's behind.
-2. Set `[workspace.package].version` in the root `Cargo.toml`, and run `cargo update --workspace` so `Cargo.lock` follows.
-3. Commit as `chore(release): bump version to X.Y.Z`, push, and open a pull request to `master` with the same title. The text says what is new for users.
+2. Set `[workspace.package].version` in the root `Cargo.toml`, and run `cargo update --workspace` so `Cargo.lock` follows. In `CHANGELOG.md`, change "Unreleased" to the version and today's date, as the older versions have it, and add a new, empty "Unreleased" above it.
+3. Commit as `chore(release): bump version to X.Y.Z`, push, and open a pull request to `master` with the same title. The text is the version's part of `CHANGELOG.md`.
 4. `gh pr checks --watch` (about 4 minutes). It fails if the checks haven't started yet, so try again after a few seconds.
 5. `gh pr merge --merge`.
 
@@ -55,7 +56,7 @@ If the Release run fails because of the network or GitHub, use `gh run rerun <id
 
 1. `https://github.com/salgaard/arx-runa-releases/releases/latest/download/latest.json` shows the new version, and every `url` in it answers 200.
 2. The release in `salgaard/arx-runa-releases` has installers for all three systems.
-3. Write its text with `gh release edit`: one to three plain sentences about what is new, and keep the changelog line.
+3. Use the version's part of `CHANGELOG.md` as its text, with `gh release edit --notes-file`, and keep the line that links to the changelog at the end.
 4. Switch to `master` and pull.
 
 Finish with the version, what is new, the link to the release, and anything that wasn't tested.

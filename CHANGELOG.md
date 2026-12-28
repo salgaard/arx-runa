@@ -1,0 +1,48 @@
+# Changelog
+
+What you notice in each version of Arx Runa, newest first. Versions before 0.1.9 aren't described here. What is still wrong is in [Known Issues](https://salgaard.github.io/arx-runa/known-issues.html).
+
+## Unreleased
+
+**When you update**
+
+- Update Arx Runa on all your devices at the same time. Version 0.1.10 and older can't read the list of files that a newer version has synced, and replace it without asking.
+- If you use Google Drive, change its login. Until now, vaults used a login that is shared between many people, and Google is shutting it down. Follow [the guide](https://salgaard.github.io/arx-runa/guides/google-drive.html), and click "Change Google login" under Cloud Destinations. Your files stay where they are.
+- Check the JPEG photos that you uploaded with an older version, while you still have the originals. A few kinds were destroyed by the upload (see below), and Arx Runa can't repair them.
+
+**New**
+
+- Google Drive is connected with a client ID that you make with your own Google account, so nobody else's account can cut off your access.
+- A vault can be fetched from a folder or an external drive with the password. Before, that only worked with the recovery phrase.
+- Before a backup becomes the primary storage, Arx Runa checks that no files are missing from it.
+
+**Fixed: problems that could lose files or lock you out**
+
+- If the upload failed while you changed the password or key file, you could be locked out of the vault, and the copy in the cloud could end up so that nobody could open it.
+- After a password change, a device that still had the old password replaced the vault in the cloud with its own copy. It is now stopped, and tells you what to do.
+- Two devices that synced at the same moment could overwrite each other's list of files.
+- Two vaults in the same storage folder could overwrite each other. Arx Runa now refuses a folder that already holds another vault.
+- Some JPEG photos were destroyed by the upload, although it said that it worked.
+- Recovering a vault with a new key file deleted the vault's database on the computer, if the chosen folder already had a key file.
+- Fetching a vault from the cloud could delete files on the computer that weren't synced yet.
+- Files from an interrupted sync never reached the backups. The next sync now copies what is missing.
+- "Pull latest" could run during a sync, and lose what the sync had just saved.
+
+**Fixed: other problems**
+
+- Photos keep their rotation and colour profile, and thermal photos keep their temperatures. Photos that are already uploaded don't get them back.
+- A backup that only worked partly is now shown as failed, and one that can't be reached no longer stops the others.
+- Errors from the cloud are short and readable. If the Google Drive API is turned off, the message links to the page where you turn it on.
+
+**Security**
+
+- More copies of the vault's keys are wiped from memory after use.
+- The app's window no longer has permission to start rclone, the program that talks to the cloud. It never needed it.
+
+## 0.1.10 (25 December 2026)
+
+- Security: files that others share with you are now checked before the app uses them. Please update if you use sharing.
+
+## 0.1.9 (21 December 2026)
+
+- Security: dependencies with known vulnerabilities have been updated.

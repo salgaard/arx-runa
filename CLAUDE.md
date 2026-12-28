@@ -23,6 +23,7 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 
 ## Docs
 - Always correct: `docs/how-it-works`, `docs/use-cases`, `docs/guides`, `docs/download.md`, `docs/known-issues.md`, `docs/architecture/design-invariants.md` and `.claude/rules`. If a change makes one of them wrong, fix it in the same change.
+- `CHANGELOG.md` says what users notice in each version. If they would notice your change, add a line under "Unreleased" in the same change, in words that a user understands. Leave out problems that no released version had.
 - History, not updated: everything else in `docs/`. It explains why things are as they are. If it disagrees with the code, the code is right. A big new decision gets a new, short record in `docs/architecture-decisions`.
 - `docs/known-issues.md` lists every known bug and improvement. Check it before looking into a bug. Don't start anything under "Ideas for later" unless asked.
 
