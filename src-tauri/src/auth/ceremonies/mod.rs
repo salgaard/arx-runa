@@ -13,6 +13,7 @@
 
 mod change_password;
 mod create;
+mod fetched_vault;
 mod helpers;
 mod recover_vault;
 mod recover_with_phrase;
@@ -24,18 +25,20 @@ mod unlock;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-/// Name of the vault header object at the cloud root.
-pub(super) const VAULT_HEADER_BLOB_NAME: &str = "vault-header.json";
+#[cfg(test)]
+use crate::storage::cloud::VAULT_HEADER_BLOB_NAME;
 
 pub use change_password::change_password;
 pub use create::create_vault;
+pub(crate) use fetched_vault::fetching_directory;
 pub use recover_vault::recover_vault;
 pub use recover_with_phrase::recover_with_phrase;
 pub use rotate_key_file::rotate_key_file;
 pub use setup_recovery::setup_recovery;
 pub use types::{
-    Argon2MigrationIntent, ChangePasswordRequest, CreateVaultRequest, RecoverVaultRequest,
-    RecoverWithPhraseRequest, RotateKeyFileRequest, SetupRecoveryRequest, Tier,
+    Argon2MigrationIntent, ChangePasswordRequest, CopyOnThisComputer, CreateVaultRequest,
+    RecoverVaultRequest, RecoverWithPhraseRequest, RecoveredVault, RotateKeyFileRequest,
+    SetupRecoveryRequest, Tier, VaultLocation,
 };
 pub use unlock::unlock_vault;
 

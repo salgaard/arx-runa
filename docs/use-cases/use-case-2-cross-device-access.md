@@ -45,6 +45,8 @@ _This describes ongoing use on a device that already has a local vault state (ma
 5. Arx Runa decrypts the manifest backup and writes the local SQLCipher database
 6. Device is now fully set up; continue from Main Flow step 3
 
+If the vault's folder is still on this device, see "The Vault Is Still on This Device".
+
 ### Recover with Recovery Phrase
 
 **Trigger**: User has lost their vault password but retains their 24-word recovery phrase
@@ -56,6 +58,20 @@ _This describes ongoing use on a device that already has a local vault state (ma
 4. Arx Runa derives encryption keys from the recovery phrase and downloads `manifest/manifest-backup.blob` from cloud
 5. Arx Runa decrypts the manifest backup and writes the local SQLCipher database
 6. Device is now fully set up; continue from Main Flow step 3
+
+If the vault's folder is still on this device, see "The Vault Is Still on This Device".
+
+### The Vault Is Still on This Device
+
+**Trigger**: User recovers the vault from the cloud on a device that still has its folder. The vault picker doesn't show the vault, because its `vault-header.json` or its database is missing or damaged
+
+**Steps**:
+1. Arx Runa tries the database with the header from the cloud, and with one that an interrupted password or key file change left behind
+2. If one fits: Arx Runa puts that header back and opens the vault. Files that weren't synced are still there. With the recovery phrase, it first adds what other devices have synced, because the new password can't open their list of files
+3. If none fits, or the database is damaged or gone: Arx Runa downloads the vault, moves the old folder to `replaced-vaults`, and tells the user that files that were never synced may be missing. If the key file is in the old folder, it asks the user to move that first
+4. If the password is wrong or the connection is lost, nothing on the device changes
+
+If the app can already open the vault on this device, the recovery stops with "This vault is already on this computer".
 
 ### Manifest Out of Sync
 

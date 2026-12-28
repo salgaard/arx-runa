@@ -71,6 +71,9 @@ pub enum ToastType {
     Info,
     /// Warning: orange, auto-dismisses after 4 seconds.
     Warning,
+    /// Notice: looks like a warning, but stays until the user closes it. For something that worked,
+    /// with a result that the user must know about.
+    Notice,
 }
 
 impl ToastType {
@@ -80,7 +83,7 @@ impl ToastType {
             ToastType::Success => "toast-success",
             ToastType::Error => "toast-error",
             ToastType::Info => "toast-info",
-            ToastType::Warning => "toast-warning",
+            ToastType::Warning | ToastType::Notice => "toast-warning",
         }
     }
 
@@ -88,7 +91,7 @@ impl ToastType {
     fn auto_dismiss_millis(&self) -> Option<u32> {
         match self {
             ToastType::Success => Some(3000),
-            ToastType::Error => None,
+            ToastType::Error | ToastType::Notice => None,
             ToastType::Info => Some(2000),
             ToastType::Warning => Some(4000),
         }
@@ -157,7 +160,7 @@ fn ToastNotification(toast: ToastItem, on_dismiss: impl Fn() + 'static) -> impl 
         ToastType::Success => "✓",
         ToastType::Error => "!",
         ToastType::Info => "ⓘ",
-        ToastType::Warning => "⚠",
+        ToastType::Warning | ToastType::Notice => "⚠",
     };
 
     view! {
@@ -168,7 +171,7 @@ fn ToastNotification(toast: ToastItem, on_dismiss: impl Fn() + 'static) -> impl 
                 <span class="text-sm flex-1 min-w-0 break-words max-h-48 overflow-y-auto">
                     {render_message(&toast.message)}
                 </span>
-                {if matches!(toast_type, ToastType::Error) {
+                {if toast_type.auto_dismiss_millis().is_none() {
                     view! {
                         <button
                             class="ml-2 px-1 text-sm cursor-pointer hover:opacity-70 transition-opacity flex-shrink-0"
@@ -262,6 +265,11 @@ impl ToastActions {
     /// Show a warning toast.
     pub fn warning(&self, message: impl Into<String>) {
         (self.add)(message.into(), ToastType::Warning, None);
+    }
+
+    /// Show a notice toast (persistent).
+    pub fn notice(&self, message: impl Into<String>) {
+        (self.add)(message.into(), ToastType::Notice, None);
     }
 }
 

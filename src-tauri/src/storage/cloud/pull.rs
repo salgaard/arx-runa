@@ -16,17 +16,23 @@ use std::time::Duration;
 use rusqlite::{Transaction, params};
 use tokio::time::Instant;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use super::folder_check::note_fetched_copy;
-use super::key_upload::FetchedManifest;
+use super::CloudTransport;
+use super::folder_check::{ManifestContents, check_folder_before_writing, note_fetched_copy};
+use super::key_upload::{FetchedManifest, download_manifest_to_pull};
 use super::missing_files::{MissingFiles, PackedBlob, PackedFile, StandaloneFile};
-use super::sync::remove_file_if_present;
+use super::sync::{SyncError, remove_file_if_present};
+use super::vault_header::VaultHeader;
+use crate::crypto::{KeyEncryptionKey, ManifestKey, SqlcipherKey, VaultId};
+use crate::platform::files_in_use::rename_when_closed;
 use crate::storage::error::StorageError;
 use crate::storage::list_history::add_list_history;
 use crate::storage::metadata_store::MetadataStore;
+use crate::storage::pipeline::read_chunk_size_bytes;
 use crate::storage::sqlcipher::SqlCipherMetadataStore;
 use crate::storage::types::{Node, NodeId};
-use crate::storage::vault_ops::get_or_create_root;
+use crate::storage::vault_ops::{flush_epoch_buffer, get_or_create_root};
 
 /// Name of the downloaded list in the staging folder, until it replaces the vault's database.
 const PULLED_DATABASE: &str = "probe-reconcile.db";
@@ -157,6 +163,71 @@ pub(crate) async fn complete_pulled_database(
             Ok(renamed)
         })
         .await
+}
+
+/// Takes over the list of files in the storage in a vault that isn't open, if another device has synced
+/// since this one did. Files that only this device has are kept, as in every pull.
+///
+/// # Errors
+///
+/// The database is as it was.
+pub(crate) async fn take_over_newer_list(
+    vault_db_path: &Path,
+    staging_dir: &Path,
+    vault_header: &VaultHeader,
+    key_encryption_key: &KeyEncryptionKey,
+    manifest_key: &ManifestKey,
+    sqlcipher_key: &SqlcipherKey,
+    cloud_transport: &dyn CloudTransport,
+) -> Result<(), SyncError> {
+    let sqlcipher_key_bytes = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
+    let store = SqlCipherMetadataStore::open(vault_db_path, &sqlcipher_key_bytes).await?;
+    let stored_copy = check_folder_before_writing(
+        cloud_transport,
+        staging_dir,
+        vault_header,
+        &store,
+        manifest_key,
+        sqlcipher_key,
+    )
+    .await?;
+    if !matches!(stored_copy.manifest, ManifestContents::Newer(_)) {
+        return Ok(());
+    }
+
+    // One from a pull that was stopped halfway.
+    remove_pulled_database(staging_dir).await?;
+    let taken_over = async {
+        // A pull only brings along files that have blobs.
+        let chunk_size_bytes = read_chunk_size_bytes(&store).await?;
+        let pending = staging_dir.join("pending");
+        flush_epoch_buffer(&store, key_encryption_key, &pending, chunk_size_bytes, None).await?;
+        let vault_id = Uuid::parse_str(&vault_header.vault_id)
+            .map(VaultId::from_uuid)
+            .map_err(|_| StorageError::Database("invalid vault_id in vault header".to_owned()))?;
+        let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
+        let fetched = download_manifest_to_pull(
+            &stored_copy,
+            cloud_transport,
+            staging_dir,
+            &manifest_key_bytes,
+            &vault_id,
+            &vault_header.argon2_salt,
+            &pulled_database_path(staging_dir),
+            sqlcipher_key,
+        )
+        .await?;
+        complete_pulled_database(&fetched, &store, &sqlcipher_key_bytes, staging_dir).await?;
+        drop(store);
+        // Never written over the old one, as in `replace_database`: if that stops halfway, both are gone.
+        rename_when_closed(&pulled_database_path(staging_dir), vault_db_path).await?;
+        Ok(())
+    }
+    .await;
+    if taken_over.is_err() {
+        discard_pulled_database(staging_dir).await;
+    }
+    taken_over
 }
 
 /// Gives the list the queue of deletions of this device, without the blobs of files that are on the list.

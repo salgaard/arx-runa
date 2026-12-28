@@ -19,10 +19,11 @@ use crate::invoke::{invoke_command, invoke_command_with_channel};
 use crate::ipc_channel::IpcChannel;
 use crate::ipc_types::VaultSummary;
 use crate::ipc_types::{
-    AuthResponse, AuthenticateRequest, CreateVaultRequest, DestinationSessionConfig,
-    IsPathOnRemovableDriveRequest, ProgressUpdate, RecoverVaultFromCloudRequest,
-    RecoverVaultFromCloudWithPhraseRequest, RecoverVaultWithPhraseRequest, ScanForKeyFileRequest,
-    SessionStatus, SetGdriveServiceAccountRequest,
+    AuthResponse, AuthenticateRequest, CopyOnThisComputer, CreateVaultRequest,
+    DestinationSessionConfig, IsPathOnRemovableDriveRequest, ProgressUpdate,
+    RecoverFromCloudResponse, RecoverVaultFromCloudRequest, RecoverVaultFromCloudWithPhraseRequest,
+    RecoverVaultWithPhraseRequest, ScanForKeyFileRequest, SessionStatus,
+    SetGdriveServiceAccountRequest,
 };
 use crate::state::use_session_actions;
 use crate::transfer::ProgressModal;
@@ -782,6 +783,22 @@ pub fn VaultCreationPage(
 
 // ─── VaultRecoveryPage ────────────────────────────────────────────────────────
 
+/// Tells the user that the vault is open, and what happened to a copy that was already there.
+fn show_recovery_result(copy_on_this_computer: CopyOnThisComputer) {
+    let toast = crate::components::use_toast();
+    match copy_on_this_computer {
+        CopyOnThisComputer::None => toast.success("Vault recovered successfully"),
+        CopyOnThisComputer::Used => toast.notice(
+            "Vault recovered. It was still on this computer, with the files that weren't synced yet.",
+        ),
+        CopyOnThisComputer::Kept => toast.notice(
+            "Vault recovered from the cloud. An older copy on this computer couldn't be opened, \
+             because it has other keys or is damaged. Files that you added here and never synced \
+             may be missing. The copy was kept in the folder replaced-vaults.",
+        ),
+    }
+}
+
 /// Recovery page — downloads an existing cloud vault and imports it onto this device.
 ///
 /// Two modes selectable via a toggle:
@@ -853,7 +870,7 @@ pub fn VaultRecoveryPage(
             leptos::task::spawn_local(async move {
                 let result = invoke_command_with_channel::<
                     RecoverVaultFromCloudWithPhraseRequest,
-                    AuthResponse,
+                    RecoverFromCloudResponse,
                 >(
                     "recover_vault_from_cloud_with_phrase",
                     &req,
@@ -869,7 +886,7 @@ pub fn VaultRecoveryPage(
                 set_recover_phrase_cloud_channel.set(None);
                 match result {
                     Ok(resp) => {
-                        crate::components::use_toast().success("Vault recovered successfully");
+                        show_recovery_result(resp.copy_on_this_computer);
                         session_actions.complete_success(resp.vault_id);
                     }
                     Err(err) => {
@@ -896,21 +913,23 @@ pub fn VaultRecoveryPage(
             let channel = IpcChannel::<ProgressUpdate>::new();
             set_recover_cloud_channel.set(Some(channel.clone()));
             leptos::task::spawn_local(async move {
-                let result =
-                    invoke_command_with_channel::<RecoverVaultFromCloudRequest, AuthResponse>(
-                        "recover_vault_from_cloud",
-                        &req,
-                        "progress",
-                        channel.inner(),
-                    )
-                    .await;
+                let result = invoke_command_with_channel::<
+                    RecoverVaultFromCloudRequest,
+                    RecoverFromCloudResponse,
+                >(
+                    "recover_vault_from_cloud",
+                    &req,
+                    "progress",
+                    channel.inner(),
+                )
+                .await;
                 password_value.zeroize();
                 set_password.update(|s| s.zeroize());
                 set_loading.set(false);
                 set_recover_cloud_channel.set(None);
                 match result {
                     Ok(resp) => {
-                        crate::components::use_toast().success("Vault recovered successfully");
+                        show_recovery_result(resp.copy_on_this_computer);
                         session_actions.complete_success(resp.vault_id);
                     }
                     Err(err) => {

@@ -86,6 +86,33 @@ pub enum AuthenticationError {
     #[error("a key file already exists at the chosen place")]
     KeyFileAlreadyExists,
 
+    /// The new key file would be in the folder with the vaults. Returned before anything has changed.
+    #[error("a key file can't be saved in the folder with the vaults")]
+    NewKeyFileInVaultsFolder,
+
+    /// The key file is in the vault's folder, and that has to move. Returned before anything has changed.
+    #[error("the key file is in the folder of the vault, which has to move")]
+    KeyFileMustMove,
+
+    /// The vault that should be fetched can already be opened on this computer. Returned before
+    /// anything has changed.
+    #[error("the vault is already on this computer")]
+    VaultAlreadyOnThisComputer,
+
+    /// The vault's files on this computer can't be read or moved now, for example because another program
+    /// has them open. Nothing was changed.
+    #[error("the files of the vault are in use")]
+    VaultFilesInUse,
+
+    /// A recovery has finished, but the vault can't be opened yet, because another program uses its files.
+    #[error("vault was recovered, but its files are in use")]
+    RecoveredVaultInUse,
+
+    /// A recovery has failed, and the copy that was on this computer is still in the folder for replaced
+    /// vaults, because another program uses its files.
+    #[error("the vault was not recovered, and its old copy was put aside")]
+    OldCopyPutAside,
+
     /// A key-source operation failed.
     #[error(transparent)]
     KeySource(#[from] KeySourceError),
@@ -120,6 +147,12 @@ impl AuthenticationError {
             Self::KeyChangeUnfinished => "KeyChangeUnfinished",
             Self::SyncNeeded => "SyncNeeded",
             Self::KeyFileAlreadyExists => "KeyFileAlreadyExists",
+            Self::NewKeyFileInVaultsFolder => "NewKeyFileInVaultsFolder",
+            Self::KeyFileMustMove => "KeyFileMustMove",
+            Self::VaultAlreadyOnThisComputer => "VaultAlreadyOnThisComputer",
+            Self::VaultFilesInUse => "VaultFilesInUse",
+            Self::RecoveredVaultInUse => "RecoveredVaultInUse",
+            Self::OldCopyPutAside => "OldCopyPutAside",
             Self::KeySource(_) => "KeySource",
             _ => "Unknown",
         }

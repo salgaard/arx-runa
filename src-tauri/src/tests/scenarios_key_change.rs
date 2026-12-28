@@ -10,7 +10,7 @@ use crate::auth::local_header::{replace_header, save_next_header};
 use crate::auth::{
     Argon2MigrationIntent, AuthenticationError, ChangePasswordRequest, FileKeySource,
     RecoverWithPhraseRequest, RotateKeyFileRequest, SessionManager, SetupRecoveryRequest, Tier,
-    change_password, recover_with_phrase, rotate_key_file, setup_recovery,
+    VaultLocation, change_password, recover_with_phrase, rotate_key_file, setup_recovery,
 };
 use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{CloudTransport, CloudTransportError};
@@ -77,7 +77,7 @@ pub(super) async fn rotate_test_key_file(
     cloud: &dyn CloudTransport,
 ) -> (std::path::PathBuf, Result<bool, AuthenticationError>) {
     let old_key_source = FileKeySource::new(vault.key_file_path.clone().expect("tier 2"));
-    let new_key_file_path = vault.directory.join("second.key");
+    let new_key_file_path = vault.key_drive.join("second.key");
     let request = RotateKeyFileRequest {
         password_bytes: TEST_PASSWORD,
         current_key_source: &old_key_source,
@@ -149,7 +149,7 @@ pub(super) async fn undo_the_last_step(
 }
 
 /// Where versions 0.1.7 to 0.1.10 left the new header when its upload failed.
-async fn leftover_path() -> std::path::PathBuf {
+pub(super) async fn leftover_path() -> std::path::PathBuf {
     crate::auth::staging::staging_directory()
         .await
         .expect("the config folder must exist")
@@ -326,7 +326,7 @@ async fn test_recover_with_phrase_after_a_stop_before_the_new_header_is_in_place
             new_key_file_path: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(vault.saved_header()),
+            vault_location: VaultLocation::ThisComputer(vault.saved_header()),
         },
         &session,
         &vault.cloud,
@@ -359,6 +359,11 @@ pub(super) async fn recover_test_vault_with(
     session: &SessionManager,
     cloud: &dyn CloudTransport,
 ) -> Result<(), AuthenticationError> {
+    let vault_location = if vault.vault_db_path.exists() {
+        VaultLocation::ThisComputer(vault.saved_header())
+    } else {
+        VaultLocation::Storage(None)
+    };
     recover_with_phrase(
         RecoverWithPhraseRequest {
             phrase: phrase.as_bytes(),
@@ -367,7 +372,7 @@ pub(super) async fn recover_test_vault_with(
             new_key_file_path: Some(new_key_file_path),
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(vault.saved_header()),
+            vault_location,
         },
         session,
         cloud,
@@ -384,7 +389,7 @@ async fn test_recover_with_phrase_when_the_key_file_already_exists_changes_nothi
         .await
         .expect("the recovery phrase must be set up");
     vault.session.lock().await;
-    let existing_key_file = vault.directory.join("arx-runa.key");
+    let existing_key_file = vault.key_drive.join("arx-runa.key");
     std::fs::write(&existing_key_file, b"the key file of another vault").unwrap();
 
     let result = recover_test_vault(&vault, &phrase, existing_key_file.clone()).await;
@@ -416,7 +421,7 @@ async fn test_recover_with_phrase_when_the_key_file_cannot_be_written_keeps_the_
         .await
         .expect("the recovery phrase must be set up");
     vault.session.lock().await;
-    let missing_folder = vault.directory.join("removed-drive");
+    let missing_folder = vault.key_drive.join("removed-drive");
 
     let result = recover_test_vault(&vault, &phrase, missing_folder.join("arx-runa.key")).await;
 
@@ -478,6 +483,33 @@ async fn test_unlock_opens_a_vault_that_an_older_version_locked() {
         "the name and the key file's fingerprint must be back"
     );
     assert!(!leftover_path().await.exists());
+}
+
+/// One leftover file that can't be read may not keep the user out, if another header fits. If none does, it
+/// may be the one, so the password isn't wrong for sure.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unlock_with_an_unreadable_leftover_uses_the_header_that_fits() {
+    let _lock = ceremony_lock().await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    let old_header = vault.saved_header();
+    change_test_password(&vault, &vault.cloud, None)
+        .await
+        .expect("the password must be changed");
+    vault.session.lock().await;
+    undo_the_last_step(&vault, &old_header).await;
+    // No system can read a folder as a file.
+    let leftover = leftover_path().await;
+    std::fs::create_dir(&leftover).unwrap();
+
+    let wrong = vault.unlock(b"another-password-2026", None).await;
+    let right = vault.unlock(TEST_NEW_PASSWORD, None).await;
+
+    std::fs::remove_dir(leftover).unwrap();
+    assert!(
+        matches!(wrong, Err(AuthenticationError::VaultFilesInUse)),
+        "it can't be told that the password is wrong"
+    );
+    right.expect("the vault must open with the header that fits");
 }
 
 /// The cloud still has the old keys then, so a new header alone would not fit the rest.

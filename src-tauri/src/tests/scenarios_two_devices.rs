@@ -55,7 +55,10 @@ pub(super) async fn contents_of(cloud: &MockCloudTransport) -> BTreeMap<String, 
 }
 
 /// Checks that the cloud still has exactly these files.
-async fn assert_unchanged(cloud: &MockCloudTransport, before: &BTreeMap<String, Vec<u8>>) {
+pub(super) async fn assert_unchanged(
+    cloud: &MockCloudTransport,
+    before: &BTreeMap<String, Vec<u8>>,
+) {
     let after = contents_of(cloud).await;
     let changed: Vec<&String> = before
         .keys()
@@ -193,7 +196,7 @@ async fn test_sync_is_stopped_after_a_recovery_on_another_device() {
         .await
         .expect("the recovery phrase must be set up");
     first.session.lock().await;
-    recover_test_vault(&first, &phrase, first.directory.join("unused.key"))
+    recover_test_vault(&first, &phrase, first.key_drive.join("unused.key"))
         .await
         .expect("the recovery must work");
 
@@ -267,7 +270,7 @@ async fn test_recovery_leaves_the_cloud_alone_after_a_password_change_on_another
     let in_cloud = contents_of(&other.cloud).await;
 
     outdated.session.lock().await;
-    recover_test_vault(&outdated, &phrase, outdated.directory.join("unused.key"))
+    recover_test_vault(&outdated, &phrase, outdated.key_drive.join("unused.key"))
         .await
         .expect("the recovery must open the vault here");
 
@@ -499,7 +502,7 @@ async fn test_files_synced_before_a_key_change_reaches_the_cloud_are_not_replace
             recover_test_vault_with(
                 &first,
                 &phrase,
-                first.directory.join("unused.key"),
+                first.key_drive.join("unused.key"),
                 &test_session_manager(),
                 &FullCloud,
             )
@@ -688,7 +691,7 @@ async fn test_recovery_phrase_from_after_an_interrupted_repair_opens_the_copy_in
     recover_test_vault_with(
         &recovered,
         &phrase,
-        recovered.directory.join("unused.key"),
+        recovered.key_drive.join("unused.key"),
         &recovered.session,
         &recovered.cloud,
     )
@@ -935,7 +938,7 @@ async fn test_sync_repairs_the_cloud_after_an_interrupted_change_in_an_older_ver
         vault.session.lock().await;
 
         if with_phrase {
-            recover_test_vault(&vault, &phrase, vault.directory.join("unused.key"))
+            recover_test_vault(&vault, &phrase, vault.key_drive.join("unused.key"))
                 .await
                 .expect("the phrase must open the vault");
         }
@@ -1051,7 +1054,7 @@ async fn test_key_changes_are_noted_before_they_are_uploaded() {
     recover_test_vault_with(
         &vault,
         &phrase,
-        vault.directory.join("unused.key"),
+        vault.key_drive.join("unused.key"),
         &session,
         &recovery,
     )
@@ -1183,7 +1186,7 @@ async fn test_recovery_from_a_backup_does_not_replace_the_storage_without_asking
     recover_test_vault_with(
         &recovered,
         &phrase,
-        recovered.directory.join("unused.key"),
+        recovered.key_drive.join("unused.key"),
         &recovered.session,
         &backup,
     )

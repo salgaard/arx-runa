@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 101.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 104.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -24,7 +24,6 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 51 | Fetching a vault from the cloud can delete files that haven't been synced | Read | Small |
 | 91 | Trial: sync without overwriting files, on real clouds | Not tried | Medium |
 | 93 | Deleted and replaced files stay readable in the cloud | Tested | Medium |
 | 94 | A vault key of its own, in keyrings that are never overwritten | Read | Large |
@@ -39,12 +38,15 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 6 | Key file vaults can't be managed from Settings after unlocking | Read | Small |
+| 6 | Key file vaults can't be managed from Settings after unlocking | Tested | Small |
 | 58 | The automatic lock stops a long sync (waits for its review) | Read | Medium |
 | 57 | The OneDrive login stops working after about 90 days (waits for its review) | Read | Medium |
 | 2 | After a password change, other devices must fetch the vault again (94 and 95 will solve it) | Read | Large |
 | 70 | Dropped files can end up in another vault (waits for its review) | Read | Small |
 | 52 | A fetched vault doesn't use the storage you chose (95 will solve it) | Read | Medium |
+| 101 | A vault with a damaged database can't be fetched again | Read | Small |
+| 102 | Unlocking says "Invalid credentials" while another program uses the vault | Read | Small |
+| 103 | Deleting a vault says that it worked, also when files stay behind | Read | Small |
 | 72 | A backup to a drive that isn't mounted lands on the computer's own disk | Partly tested | Small |
 | 78 | A new backup says "In sync" before anything was copied to it | Partly tested | Small |
 | 99 | Files in a backup that keeps deleted files can't be opened | Read | Medium |
@@ -179,7 +181,7 @@ People who already have a share package from you aren't affected.
 
 ### 6. Key file vaults can't be managed from Settings after unlocking
 
-**What happens:** if your vault uses a password and a key file, Settings doesn't show the key file fields or "Rotate Key File" after you unlock. You can't change the password, change the key file or set up recovery, because the app doesn't ask for the key file it needs.
+**What happens:** if your vault uses a password and a key file, Settings doesn't show the key file fields or "Rotate Key File" after you unlock or create it. You can't change the password, change the key file or set up recovery, because the app doesn't ask for the key file it needs.
 
 **Why:** the window learns the vault type from `get_session_status`, which it only calls once at start, before the vault is open. `complete_success` (`src/state/session_context.rs:63`) runs after an unlock and doesn't set `vault_tier` or `has_recovery_slot`. `src/settings.rs:55, 178, 341, 495, 599` then hide the fields, and `:213, 230, 428, 445` use the recovery setting.
 
@@ -318,25 +320,11 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 **What happens:** you fetch a vault with a key file on a new device, using the password and key file. From then on, that device doesn't fill in the key file when the USB drive is plugged in. It has to be picked by hand at every unlock.
 
-**Why:** the app finds the key file by its fingerprint (`key_file_blake3`), which is removed from the header before it is sent to the cloud. `recover_vault_from_cloud` (`src-tauri/src/ui/auth_commands.rs`) saves the cloud's header on the new device without adding it again. Recovery with the phrase does add it.
+**Why:** the app finds the key file by its fingerprint (`key_file_blake3`), which is removed from the header before it is sent to the cloud. `recover_vault` (`src-tauri/src/auth/ceremonies/recover_vault.rs`) saves the cloud's header on the new device without adding it again. Recovery with the phrase does add it.
 
 **Suggested fix:** calculate the fingerprint from the key file that was used, and save it in the local header when the recovery has worked.
 
 **How to test:** fetch a key file vault on a new device. The saved header must have the fingerprint, and the one in the cloud must not.
-
-### 51. Fetching a vault from the cloud can delete files that haven't been synced
-
-**What happens:** if a vault's folder on the computer has lost its `vault-header.json`, the vault isn't shown in the app. The natural next step is "Recover vault from cloud", but that deletes the whole folder first, with the database and the files that wait to be uploaded. It happens before the password is checked, so a wrong password or a lost connection leaves nothing on the computer. It is rare, because something must have removed the header first.
-
-If the header is there but can't be read, the vault isn't shown either, and the recovery stops with "already exists on this device". Then the vault can't be opened or fetched.
-
-**Why:** `recover_vault_from_cloud` and `recover_vault_from_cloud_with_phrase` (`src-tauri/src/ui/auth_commands.rs`) take a folder without both files for a leftover, and remove it with `remove_dir_all`.
-
-**Until it's fixed:** copy the vault's folder to another place before you fetch the vault.
-
-**Suggested fix:** never delete a folder that has a `vault.db`. Rename it instead and tell the user, and do the same when the header can't be read. The header in the cloud may also fit the database that is there, so that could be tried first.
-
-**How to test:** remove the header from a vault with a file that waits to be uploaded, and fetch the vault, both with the right and a wrong password. The database and the waiting file must still be there.
 
 ### 52. A fetched vault doesn't use the storage you chose
 
@@ -438,8 +426,8 @@ If the header is there but can't be read, the vault isn't shown either, and the 
 
 - `sync_commands.rs`, `sharing_commands.rs` and `auth_commands.rs` have 1,500 to 1,700 lines each without tests. Twelve commands in them are longer than 100 lines, and `check_share_receipts` is 283.
 - `sharing_commands.rs` has its own SQL in eight places, and its own decryption (issue 55).
-- The code that builds a cloud connection is repeated six times, and the two ways to fetch a vault are nearly the same. Issues 50, 51 and 52 are in those two functions, so fix them together.
-- Commands are hard to test. `tauri::test::mock_app()` lets a scenario test call them, but not the ones that start rclone or need the real window. Issues 5, 51, 52 and 54-56 are all in such code.
+- The code that builds a cloud connection is repeated six times, and the two ways to fetch a vault are nearly the same. Issue 52 is in the code that they share.
+- Commands are hard to test. `tauri::test::mock_app()` lets a scenario test call them, but not the ones that start rclone or need the real window. Issues 5, 52 and 54-56 are all in such code.
 
 Smaller points about the structure:
 
@@ -452,7 +440,7 @@ Smaller points about the structure:
 **Suggested fix:** don't do it all at once. Move the logic when an issue in it is fixed, with a scenario test. A good order is:
 
 1. `vault_paths` to `platform`, and one function there that writes private files, made from the one in `auth/staging.rs`. Remove `AuthUserStore`.
-2. One function that builds a cloud connection, and one that fetches a vault.
+2. One function that builds a cloud connection. The two commands that fetch a vault only differ in that and in what the user types: the fetching itself is already in `auth/ceremonies`.
 3. The rest of pull and backup to `storage::cloud`. `storage/cloud/pull.rs` already adds the local files to a pulled database.
 4. Receipts, SQL and decryption to `sharing`.
 5. Split `storage/sqlcipher.rs` (2,200 lines without tests) by subject. `storage/sharing.rs` already shows how.
@@ -788,6 +776,7 @@ Issues 94 and 95 then use the first function for keyrings and lists. A folder on
 - The rule for keyrings: read all, write one that has everything, remove the others. Issue 95 needs the same one for lists. So build it once, in `storage`, and let `auth` only say what a keyring has. The waiting (K1 and K8) belongs to keyrings alone.
 - A window that asks for the new password when it was changed on another device, and for both if two were changed at the same moment.
 - When a device waits before it syncs, the window says why: the password was changed on another device and must be typed here (K1), or the keyring isn't in the cloud, and another device may have changed it (K8).
+- Fetching a vault first tries the copy that is still on the computer (`find_fitting_header` in `src-tauri/src/auth/ceremonies/fetched_vault.rs`). It then has to try all keys in the keyring instead of the saved headers. If the local database is locked with one of them, a copy from before a password change opens, and is no longer put aside.
 - A password change sends the keyring to the vault's storage and all backups of this device, and starts a sync there. The window names the backups that still open with the old password, also those that another device updates.
 - After a password change, the window also says that someone who knows the old password must lose their access to the cloud folder. Otherwise they can still put faked files in it (see the consequences in the decision).
 
@@ -810,7 +799,7 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 **What to build:** the parts "Lists and blobs" and "Merging" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules L1 to L12 and M1 to M9, and F1 to F3 for the lists in backups. Issues 94 and 99 must be done first. If it is too much for one session, build it in this order. Each step works on its own:
 
 1. **Versions and merging in the database:** a version for each field, marks for deleted files and revoked shares, and one function that merges rows into any table. "Pull & Sync" uses it instead of exchanging the database.
-2. **Lists with new names:** the sync reads all, merges, writes one and removes the others, with the part that issue 94 built for keyrings. Don't build it a second time. "Pull & Sync", the checks for conflicts and the history from Decision-012 go away.
+2. **Lists with new names:** the sync reads all, merges, writes one and removes the others, with the part that issue 94 built for keyrings. Don't build it a second time. A list then never has files that still wait for upload (L2), so a fetch no longer needs `add_waiting_blobs` (`fetched_vault.rs`) and `take_over_newer_files` (`recover_with_phrase.rs`). "Pull & Sync", the checks for conflicts and the history from Decision-012 go away.
 3. **Backups** (L11 and F1 to F3): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again.
 
 **How to test:** a scenario test for each of the rules L1 to L12 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. For L12, let a blob never show up in the mock cloud: its copy must stay on the device, and it must be sent again. For M5, pack two files together and delete one on each device. After the first deletion the other file must still open, and after both devices have synced, the key must be gone. For F1, sync a file to the vault's storage and let its upload to the backup fail: the list in the backup must not have the file. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. Update the invariants 10 and 20 and `.claude/rules`.
@@ -824,6 +813,40 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 **Suggested fix:** remove the mode (chosen on 27 December 2026). Rule M5 of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md) makes sure that the key of a deleted file is gone, so the mode can't do what it promises. All backups then work like "Mirror", so the choice disappears from the window, the database and `docs/use-cases`. A backup that had the mode loses the contents of deleted files at its next sync. Nobody could open them.
 
 **How to test:** delete a file and sync a backup: its blobs must be gone there too. A vault with a backup in the old mode must still open and sync.
+
+### 101. A vault with a damaged database can't be fetched again
+
+**What happens:** if a vault's database is damaged but its `vault-header.json` isn't, the app still shows the vault, but it can't be opened. The same goes for a header that can be read but has a wrong salt. "Recover vault from cloud" stops with "This vault is already on this computer", although the copy in the cloud is fine. It is rare, because something must have damaged the file, for example a full disk (issue 84).
+
+**Why:** `refuse_vault_on_this_computer` (`src-tauri/src/auth/ceremonies/fetched_vault.rs`) only looks if there is a database and a header that can be read. It doesn't try to open the vault.
+
+**Until it's fixed:** remove `vault-header.json` from the vault's folder, and fetch the vault. The damaged copy is then kept in the folder `replaced-vaults`.
+
+**Suggested fix:** the rest of the fetch already handles a damaged database. So let `find_fitting_header` also try the header that is there, and only refuse the vault if that one fits. Someone who types the new password from another device then needs a message of its own, because the old header is fine and the vault may not be put aside.
+
+**How to test:** damage the database of a vault that has its header, and fetch the vault. It must open, and the damaged copy must be in `replaced-vaults`.
+
+### 102. Unlocking says "Invalid credentials" while another program uses the vault
+
+**What happens:** if a virus scanner or backup program has the vault's database open for more than a few seconds, unlocking fails with "Invalid credentials", although the password is right. It also counts as a wrong try, so the next one takes longer.
+
+**Why:** `authenticate` in `src-tauri/src/auth/session/manager.rs` turns every error of `SqlCipherMetadataStore::open` into `InvalidCredentials`. `StorageError::Io` says that the file can't be used now, and nothing about the password.
+
+**Suggested fix:** return `VaultFilesInUse` for `StorageError::Io`, as `finalize_session_install` does, and don't count it as a wrong try. `swap_active_session` has the same line.
+
+**How to test:** on Windows, open `vault.db` without sharing it (`hold_open` in `src-tauri/src/auth/ceremonies/test_support.rs`), and unlock. The error must be `VaultFilesInUse`, and the next try must not have to wait.
+
+### 103. Deleting a vault says that it worked, also when files stay behind
+
+**What happens:** if another program has a file in the vault's folder open, "Delete Vault" can't delete the whole folder on Windows. The app still says nothing. What is left stays on the computer, encrypted, and the vault may still be in the list.
+
+The same happens if the user has moved the vault's folder to another drive and put a link in its place: only the link is deleted. That also goes for a linked copy in `replaced-vaults`.
+
+**Why:** `delete_vault` in `src-tauri/src/ui/auth_commands.rs` only logs an error from `remove_dir_all`. It can't show one in the form either: the vault is locked by then, so the window has already left the page.
+
+**Suggested fix:** first rename the vault's folder, after the lock. A rename either works for the whole folder or changes nothing, so an error can then say that the vault is still there. Show it on the page with the list of vaults. `rename_when_closed` in `src-tauri/src/platform/files_in_use.rs` waits a few seconds for other programs. Don't delete the files behind a link: it can lead to a whole drive. Tell the user where they are instead.
+
+**How to test:** on Windows, open `vault.db` without sharing it (`hold_open` in `src-tauri/src/auth/ceremonies/test_support.rs`) and delete the vault. There must be an error, and the vault must still open afterwards.
 
 ## Security and privacy improvements
 

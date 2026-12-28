@@ -23,7 +23,8 @@ use super::scenarios_two_devices::{
 };
 use crate::auth::ceremonies::test_support::*;
 use crate::auth::ceremonies::{
-    Argon2MigrationIntent, RecoverWithPhraseRequest, recover_with_phrase, unlock_vault,
+    Argon2MigrationIntent, RecoverWithPhraseRequest, VaultLocation, recover_with_phrase,
+    unlock_vault,
 };
 use crate::auth::{SessionManager, Tier};
 use crate::crypto::{KeyEncryptionKey, VaultId};
@@ -48,7 +49,7 @@ use crate::ui::vault_paths::vault_staging_dir;
 
 /// Returns the ID of the top folder of the vault. It is created with the first file, so two devices can
 /// have different ones.
-async fn root_of(device: &VaultOnDisk) -> Uuid {
+pub(super) async fn root_of(device: &VaultOnDisk) -> Uuid {
     get_or_create_root(&*device.open_store().await)
         .await
         .expect("the vault must have a top folder")
@@ -64,7 +65,7 @@ async fn key_encryption_key(device: &VaultOnDisk) -> KeyEncryptionKey {
 
 /// Adds a file that waits to be uploaded, and returns its ID. Its contents are its first name, so it can
 /// be recognised after it got another name.
-async fn add_file(device: &VaultOnDisk, folder: Uuid, name: &str) -> Uuid {
+pub(super) async fn add_file(device: &VaultOnDisk, folder: Uuid, name: &str) -> Uuid {
     add_file_with(device, folder, name, name).await
 }
 
@@ -116,7 +117,7 @@ async fn blob_of(device: &VaultOnDisk, node_id: Uuid) -> String {
 }
 
 /// Opens every file in the vault, and returns the contents by path.
-async fn open_all_files(device: &VaultOnDisk) -> BTreeMap<String, String> {
+pub(super) async fn open_all_files(device: &VaultOnDisk) -> BTreeMap<String, String> {
     let store = device.open_store().await;
     let key = key_encryption_key(device).await;
     let staging = device.directory.join("staging");
@@ -145,7 +146,9 @@ async fn open_all_files(device: &VaultOnDisk) -> BTreeMap<String, String> {
     files
 }
 
-fn files<const COUNT: usize>(expected: [(&str, &str); COUNT]) -> BTreeMap<String, String> {
+pub(super) fn files<const COUNT: usize>(
+    expected: [(&str, &str); COUNT],
+) -> BTreeMap<String, String> {
     expected
         .map(|(path, contents)| (path.to_owned(), contents.to_owned()))
         .into()
@@ -210,7 +213,7 @@ async fn replace_the_list_of(
 }
 
 /// Syncs `device`, and checks that a computer that fetches the vault then has exactly these files.
-async fn assert_synced_files(device: &VaultOnDisk, expected: BTreeMap<String, String>) {
+pub(super) async fn assert_synced_files(device: &VaultOnDisk, expected: BTreeMap<String, String>) {
     device
         .sync_with(&device.cloud)
         .await
@@ -684,7 +687,7 @@ async fn test_pull_is_stopped_when_the_vault_is_recovered_meanwhile() {
                 new_key_file_path: None,
                 argon2_params: test_parameters(),
                 argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-                vault_header: Some(header),
+                vault_location: VaultLocation::ThisComputer(header),
             };
             recover_with_phrase(request, &session, &cloud)
                 .await

@@ -20,6 +20,13 @@ pub(crate) fn data_directory() -> Option<PathBuf> {
     application_directory(dirs::data_dir())
 }
 
+/// Returns the folder with the vaults. Each one has a folder in it that is named after its ID.
+///
+/// `None` if the platform has no data folder.
+pub(crate) fn vaults_directory() -> Option<PathBuf> {
+    data_directory().map(|directory| directory.join("vaults"))
+}
+
 /// Returns the folder for settings and pending vault headers.
 ///
 /// `None` if the platform has no config folder.

@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use thiserror::Error;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -40,17 +39,6 @@ pub(crate) struct SnapshotState {
     /// `None` if the copy is from version 0.1.10 or older.
     pub(crate) history: Option<ListHistory>,
     pub(crate) last_synced_at: Option<i64>,
-}
-
-/// Errors produced while opening and keying a SQLCipher connection.
-#[derive(Debug, Error)]
-pub enum SqlcipherOpenError {
-    /// Opening the SQLite database file failed.
-    #[error("failed to open SQLCipher database: {0}")]
-    Open(String),
-    /// SQLCipher rejected the provided key bytes.
-    #[error("SQLCipher key rejected")]
-    KeyRejected,
 }
 
 /// Production metadata store backed by a SQLCipher manifest database.
@@ -968,6 +956,9 @@ fn open_keyed_connection(
 }
 
 /// Applies a raw 32-byte SQLCipher key via `sqlite3_key`.
+///
+/// The key is only tried when the database is read. So an error here, for example because there is no memory,
+/// says nothing about the database.
 fn apply_sqlcipher_key(
     conn: &Connection,
     sqlcipher_key: &SqlcipherKey,
@@ -994,35 +985,26 @@ fn apply_sqlcipher_key(
                     .into_owned()
             }
         };
-        return Err(StorageError::Database(message));
+        return Err(StorageError::Io(message));
     }
     Ok(())
 }
 
 /// Opens a SQLCipher database and applies a raw 32-byte key.
+///
+/// # Errors
+/// [`StorageError::Io`] if it can't be opened now, for example because another program uses it, and
+/// [`StorageError::WrongKey`] if it has another key.
 pub(crate) fn open_sqlcipher(
     path: &Path,
     sqlcipher_key: &SqlcipherKey,
-) -> Result<Connection, SqlcipherOpenError> {
+) -> Result<Connection, StorageError> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|error| SqlcipherOpenError::Open(error.to_string()))?;
-    let rc = sqlcipher_key.with_exposed(|key_bytes| {
-        // SAFETY: `conn` is open for this thread and `sqlcipher_key` points to
-        // a valid 32-byte buffer for the duration of the call.
-        unsafe {
-            rusqlite::ffi::sqlite3_key(
-                conn.handle(),
-                key_bytes.as_ptr().cast(),
-                key_bytes.len() as i32,
-            )
-        }
-    });
-    if rc != rusqlite::ffi::SQLITE_OK {
-        return Err(SqlcipherOpenError::KeyRejected);
-    }
-    verify_sqlcipher_key(&conn).map_err(|_| SqlcipherOpenError::KeyRejected)?;
+        .map_err(StorageError::from_rusqlite)?;
+    apply_sqlcipher_key(&conn, sqlcipher_key)?;
+    verify_sqlcipher_key(&conn)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .map_err(|error| SqlcipherOpenError::Open(error.to_string()))?;
+        .map_err(StorageError::from_rusqlite)?;
     Ok(conn)
 }
 
@@ -2323,7 +2305,7 @@ mod tests {
 
         let result = super::open_sqlcipher(&db_path, &sqlcipher_key);
 
-        assert!(matches!(result, Err(super::SqlcipherOpenError::Open(_))));
+        assert!(matches!(result, Err(super::StorageError::Io(_))));
     }
 
     #[tokio::test]
@@ -2339,10 +2321,7 @@ mod tests {
 
         let result = super::open_sqlcipher(&db_path, &wrong_sqlcipher_key);
 
-        assert!(matches!(
-            result,
-            Err(super::SqlcipherOpenError::KeyRejected)
-        ));
+        assert!(matches!(result, Err(super::StorageError::WrongKey)));
     }
 
     #[tokio::test]

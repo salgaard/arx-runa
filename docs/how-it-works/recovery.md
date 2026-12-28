@@ -55,6 +55,17 @@ Moving to a new machine requires no special ceremony if you still know your cred
 
 If the old machine is gone and you have also forgotten your password, this is where the recovery phrase is essential: fetch the vault header, enter the phrase, set new credentials, and you are back.
 
+### If the Vault Is Still on the Computer
+
+You can also need this on a computer that already had the vault. The app doesn't show a vault if its small header file is gone or damaged, even when everything else is there. Files that you added and never synced are then only on that computer, so Arx Runa looks at what is there before it downloads anything:
+
+- **The copy on the computer fits your password or phrase.** Only the header was missing. Arx Runa puts it back and opens the vault, with the files that weren't synced yet.
+- **The copy doesn't fit, or it is damaged or incomplete**, for example because the password was changed on another device. Arx Runa downloads the vault, and moves the old copy to the folder `replaced-vaults`, inside the folder `vaults` in the app's data folder. The app can't open that copy by itself: it needs the header that belongs to it, for example from a backup of your computer. The copy stays encrypted, and it is deleted when you delete the vault.
+
+If your key file is in the folder of the old copy, Arx Runa asks you to move it to another place first, such as a USB drive.
+
+A wrong password or a lost connection changes nothing on the computer.
+
 ## Replacing a Lost USB Key
 
 If you use USB two-factor authentication and lose the drive — but still remember your password — you can rotate the key file without the recovery phrase. The rotation ceremony requires the old key file to be present, so you need to act before losing access to it entirely. Arx Runa generates a new key file on a replacement drive, re-derives the master key under the new combination, and re-wraps everything. Your sharing relationships survive: the underlying identity keypair does not change during rotation, only the wrapping around it.

@@ -1,23 +1,27 @@
+use std::path::Path;
+
 use rand::Rng;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::fetched_vault::{
+    FetchedVault, FittingHeader, after_recovery, exists, find_fitting_header,
+    refuse_vault_on_this_computer,
+};
 use super::helpers::*;
-use super::types::RecoverWithPhraseRequest;
+use super::types::{CopyOnThisComputer, RecoverWithPhraseRequest, RecoveredVault, VaultLocation};
 use crate::auth::TransportProvider;
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::derive_master_key_into;
 use crate::auth::session::{SessionKeys, SessionManager};
 use crate::auth::{local_header, staging};
 use crate::crypto::{
-    RecoveryKey, SqlcipherKey, VaultId, WrappedMasterKey, unwrap_master_key_from_recovery,
-    wrap_master_key_for_recovery,
+    ManifestKey, RecoveryKey, SqlcipherKey, VaultId, WrappedMasterKey,
+    unwrap_master_key_from_recovery, wrap_master_key_for_recovery,
 };
-use crate::storage;
-use crate::storage::cloud::folder_check::remember_seen_manifest;
-use crate::storage::cloud::key_upload::{FetchedManifest, download_manifest_for_header};
+use crate::storage::cloud::pull::take_over_newer_list;
 use crate::storage::cloud::vault_header::{VaultHeader, VaultHeaderTrustPolicy};
-use crate::storage::cloud::{ManifestBackupSyncError, download_vault_header};
+use crate::storage::cloud::{ManifestBackupSyncError, SyncError, download_vault_header};
 
 #[cfg(test)]
 use super::VAULT_HEADER_BLOB_NAME;
@@ -25,13 +29,16 @@ use super::VAULT_HEADER_BLOB_NAME;
 /// Unlocks a vault using a BIP-39 recovery phrase, re-keys it to the supplied
 /// new credentials, uploads the updated vault header, and installs the session.
 ///
-/// The returned [`VaultHeader`] reflects the post-rekey state (new argon2 salt,
-/// new params, updated recovery slot). It is already saved next to the database.
+/// The vault is on this computer or in its storage. In the storage, a database that is still on this
+/// computer is used if it fits. Otherwise the vault is downloaded, see [`super::fetched_vault`].
+///
+/// The returned header reflects the post-rekey state (new argon2 salt, new params, updated recovery
+/// slot). It is already saved next to the database.
 pub async fn recover_with_phrase(
     request: RecoverWithPhraseRequest<'_>,
     session_manager: &SessionManager,
     cloud_transport: &dyn TransportProvider,
-) -> Result<(VaultId, VaultHeader), AuthenticationError> {
+) -> Result<RecoveredVault, AuthenticationError> {
     let install_reservation = session_manager.reserve_session_install().await?;
 
     let phrase_str = std::str::from_utf8(request.phrase)
@@ -39,31 +46,28 @@ pub async fn recover_with_phrase(
     let mnemonic = parse_mnemonic(phrase_str)?;
     let canonical = canonicalize_phrase(&mnemonic);
 
-    let db_exists = tokio::fs::try_exists(&request.vault_db_path)
-        .await
-        .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
-
-    let staging_dir = staging::staging_directory().await?;
-
-    // Use the caller-supplied local header when available; otherwise download
-    // from cloud. Cloud download requires an active transport (not possible in
-    // the pre-auth recovery flow from LoginPage).
-    let mut header = match request.vault_header {
-        Some(h) => h,
-        None => {
-            precheck_recovery_destination(&request.vault_db_path).await?;
-            download_vault_header(
+    let (mut header, is_on_this_computer) = match request.vault_location {
+        VaultLocation::ThisComputer(header) => (header, true),
+        VaultLocation::Storage(Some(header)) => (header, false),
+        VaultLocation::Storage(None) => {
+            let header = download_vault_header(
                 cloud_transport,
-                &staging_dir,
+                &staging::staging_directory().await?,
                 VaultHeaderTrustPolicy::Bootstrap,
             )
             .await
-            .map_err(map_vault_header_sync_error)?
+            .map_err(map_vault_header_sync_error)?;
+            (header, false)
         }
     };
     let vault_uuid =
         Uuid::parse_str(&header.vault_id).map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
     let vault_id = VaultId::from_uuid(vault_uuid);
+    if !is_on_this_computer {
+        refuse_vault_on_this_computer(&request.vault_db_path, &vault_id).await?;
+    } else if !exists(&request.vault_db_path).await? {
+        return Err(AuthenticationError::VaultHeaderInvalid);
+    }
 
     if header.recovery_slots.is_empty() {
         return Err(AuthenticationError::NoRecoverySlot);
@@ -77,63 +81,69 @@ pub async fn recover_with_phrase(
                 .new_key_file_path
                 .as_deref()
                 .ok_or(AuthenticationError::VaultHeaderInvalid)?;
-            refuse_existing_key_file(path).await?;
+            check_place_for_new_key_file(path).await?;
             Some(path)
         }
         _ => return Err(AuthenticationError::VaultHeaderInvalid),
     };
 
+    let header_path = local_header::header_path_for(&request.vault_db_path)?;
     let mut replaced_salts = Vec::new();
-    let mut opened = open_recovery_slot(&header, &canonical, &vault_id);
-    if db_exists {
-        // An interrupted key change can leave the header that fits the database under another name.
-        let header_path = local_header::header_path_for(&request.vault_db_path)?;
-        let others = local_header::find_other_headers(&header_path, &header).await;
-        if !others.is_empty() && !fits_database(&opened, &request.vault_db_path).await {
-            for other in others {
-                let other_opened = open_recovery_slot(&other.header, &canonical, &vault_id);
-                if fits_database(&other_opened, &request.vault_db_path).await {
-                    local_header::adopt_header(&header_path, &other).await?;
-                    replaced_salts.push(header.argon2_salt);
-                    header = other.header;
-                    opened = other_opened;
-                    break;
-                }
+    let mut fetched = None;
+    let mut fitting_header = None;
+    let open = |header: &VaultHeader| open_recovery_slot(header, &canonical, &vault_id);
+    let opened = match find_fitting_header(&request.vault_db_path, &header, open).await? {
+        FittingHeader::Given(opened) => {
+            if !is_on_this_computer {
+                take_over_newer_files(
+                    &request.vault_db_path,
+                    &header,
+                    &opened.session_keys,
+                    cloud_transport,
+                )
+                .await?;
+                fitting_header = Some(SavedHeader::Missing(header.clone()));
             }
+            opened
         }
-    }
+        // The database has newer keys than the header, so an interrupted key change left this one.
+        FittingHeader::Other(other, opened) => {
+            // The keys in the storage can be from another device, and then this vault never had them.
+            if is_on_this_computer {
+                replaced_salts.push(header.argon2_salt);
+            }
+            header = other.header.clone();
+            fitting_header = Some(SavedHeader::Waiting(other));
+            opened
+        }
+        FittingHeader::None(opened) => {
+            let opened = opened?;
+            if is_on_this_computer {
+                return Err(AuthenticationError::InvalidCredentials);
+            }
+            fetched = Some(
+                FetchedVault::download(
+                    cloud_transport,
+                    &header,
+                    &vault_id,
+                    &opened.session_keys,
+                    &request.vault_db_path,
+                )
+                .await?,
+            );
+            opened
+        }
+    };
     let OpenedRecoverySlot {
         session_keys: original_session_keys,
         recovery_key,
-    } = opened?;
-    let manifest_key_bytes = Zeroizing::new(*original_session_keys.manifest_key.expose());
-    let original_sqlcipher_key =
-        SqlcipherKey::from_slice(original_session_keys.sqlcipher_key.expose());
-
-    let storage_staging_dir = storage::staging::default_staging_directory()
-        .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
-    storage::staging::ensure_staging_directory(&storage_staging_dir)
-        .await
-        .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
-
-    // Skip cloud download when a local DB copy already exists (local recovery
-    // path). The existing DB will be re-keyed in place below.
-    let mut fetched = None;
-    if !db_exists {
-        let manifest = download_manifest_for_header(
-            cloud_transport,
-            &storage_staging_dir,
-            &manifest_key_bytes,
-            &vault_id,
-            &header.argon2_salt,
-            &request.vault_db_path,
-            &original_sqlcipher_key,
-        )
-        .await
-        .map_err(map_manifest_backup_sync_error)?;
-        fetched = Some(manifest);
-    }
-
+    } = opened;
+    // A vault that was fetched gets its new keys before it is put in place.
+    let vault_db_path = fetched
+        .as_ref()
+        .map_or(request.vault_db_path.clone(), |fetched: &FetchedVault| {
+            fetched.vault_db_path().to_path_buf()
+        });
     // Resolve argon2 params for the new primary slot.
     let resolved_argon2_params = {
         let current_params = argon2_parameters_from_json(&header.argon2_params);
@@ -149,14 +159,7 @@ pub async fn recover_with_phrase(
         Some(path) => {
             let mut key_file: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
             rand::rng().fill_bytes(key_file.as_mut_slice());
-            if let Err(error) = staging::write_owner_only_new(path, key_file.as_slice()).await {
-                // Only a database that this recovery downloaded: another one may have files that
-                // are nowhere else.
-                if !db_exists {
-                    remove_file_if_exists(&request.vault_db_path).await;
-                }
-                return Err(error);
-            }
+            staging::write_owner_only_new(path, key_file.as_slice()).await?;
             Some(key_file)
         }
     };
@@ -196,8 +199,28 @@ pub async fn recover_with_phrase(
     drop(recovery_key);
     drop(new_master_key);
 
+    // Only now, and only if the database can be used, so that the next try can be the same.
+    let header_in_place = async {
+        refuse_other_keys(&vault_db_path, &original_session_keys).await?;
+        match &fitting_header {
+            None => Ok(()),
+            Some(SavedHeader::Missing(header)) => {
+                local_header::replace_header(&header_path, header).await
+            }
+            Some(SavedHeader::Waiting(other)) => {
+                local_header::adopt_header(&header_path, other).await
+            }
+        }
+    }
+    .await;
+    if let Err(error) = header_in_place {
+        if let Some(path) = new_key_file_path {
+            remove_file_if_exists(path).await;
+        }
+        return Err(error);
+    }
     if let Err(failure) = change_vault_keys(
-        &request.vault_db_path,
+        &vault_db_path,
         &original_session_keys,
         &new_session_keys,
         &replaced_salts,
@@ -206,7 +229,8 @@ pub async fn recover_with_phrase(
     )
     .await
     {
-        if failure.nothing_changed
+        // A vault that was fetched is thrown away now, and fetched again by the next try.
+        if (failure.nothing_changed || fetched.is_some())
             && let Some(path) = new_key_file_path
         {
             remove_file_if_exists(path).await;
@@ -215,20 +239,29 @@ pub async fn recover_with_phrase(
     }
     drop(original_session_keys);
 
-    session_manager
-        .finalize_session_install(
-            install_reservation,
-            new_session_keys,
-            vault_id.to_uuid().to_string(),
-            &request.vault_db_path,
-        )
-        .await?;
-    if let (Some(store), Some(checksum)) = (
-        session_manager.get_metadata_store().await,
-        fetched.as_ref().and_then(FetchedManifest::usual_checksum),
-    ) {
-        remember_seen_manifest(&store, checksum).await;
-    }
+    let open_session = session_manager.finalize_session_install(
+        install_reservation,
+        new_session_keys,
+        vault_id.to_uuid().to_string(),
+        &request.vault_db_path,
+    );
+    let copy_on_this_computer = match fetched {
+        None => {
+            open_session.await.map_err(after_recovery)?;
+            CopyOnThisComputer::Used
+        }
+        Some(fetched) => match fetched.put_in_place(open_session).await {
+            Ok(copy) => copy,
+            Err(failure) => {
+                if failure.nothing_changed
+                    && let Some(path) = new_key_file_path
+                {
+                    remove_file_if_exists(path).await;
+                }
+                return Err(failure.into());
+            }
+        },
+    };
     // Before the vault is open, there is often no connection to the cloud. Then the first sync sends
     // the new keys, and also when the vault is being locked already. Otherwise the lock waits.
     if let Ok(_operation_guard) = session_manager.begin_operation() {
@@ -245,7 +278,19 @@ pub async fn recover_with_phrase(
     drop(new_salt);
     drop(new_key_file_bytes);
 
-    Ok((vault_id, header))
+    Ok(RecoveredVault {
+        vault_id,
+        header,
+        copy_on_this_computer,
+    })
+}
+
+/// The header that fits the database on this computer, if it isn't in its normal place.
+enum SavedHeader {
+    /// It is only in the storage.
+    Missing(VaultHeader),
+    /// An interrupted key change left it under another name.
+    Waiting(local_header::OtherHeader),
 }
 
 /// What a recovery phrase gives access to.
@@ -254,6 +299,12 @@ struct OpenedRecoverySlot {
     session_keys: SessionKeys,
     /// Encrypts the new master key, so the phrase keeps working.
     recovery_key: RecoveryKey,
+}
+
+impl AsRef<SessionKeys> for OpenedRecoverySlot {
+    fn as_ref(&self) -> &SessionKeys {
+        &self.session_keys
+    }
 }
 
 /// Opens the header's recovery slot with the phrase.
@@ -297,29 +348,39 @@ fn open_recovery_slot(
     }
 }
 
-/// Returns whether the phrase opened the slot, and its keys open the database.
-async fn fits_database(
-    opened: &Result<OpenedRecoverySlot, AuthenticationError>,
-    vault_db_path: &std::path::Path,
-) -> bool {
-    match opened {
-        Ok(slot) => database_opens_with(vault_db_path, &slot.session_keys).await,
-        Err(_) => false,
-    }
-}
-
-/// Maps manifest-backup sync failures into ceremony-visible auth errors.
-fn map_manifest_backup_sync_error(error: ManifestBackupSyncError) -> AuthenticationError {
-    match error {
-        ManifestBackupSyncError::CryptoFailed | ManifestBackupSyncError::IntegrityCheckFailed => {
-            AuthenticationError::InvalidCredentials
+/// Takes over the list of files in the storage, if another device has synced since this one did.
+///
+/// The recovery makes new keys. With those, this device couldn't read that list any more.
+async fn take_over_newer_files(
+    vault_db_path: &Path,
+    header: &VaultHeader,
+    keys: &SessionKeys,
+    cloud_transport: &dyn TransportProvider,
+) -> Result<(), AuthenticationError> {
+    let vault_directory = vault_db_path
+        .parent()
+        .ok_or(AuthenticationError::VaultHeaderInvalid)?;
+    take_over_newer_list(
+        vault_db_path,
+        &vault_directory.join("staging"),
+        header,
+        &key_encryption_key_from_array(keys.key_encryption_key.expose()),
+        &ManifestKey::from_secret_box(secret_box_from_array(keys.manifest_key.expose())),
+        &SqlcipherKey::from_slice(keys.sqlcipher_key.expose()),
+        cloud_transport,
+    )
+    .await
+    .map_err(|error| match error {
+        SyncError::Io(_)
+        | SyncError::Storage { .. }
+        | SyncError::ManifestBackup {
+            source: ManifestBackupSyncError::StagingIo(_) | ManifestBackupSyncError::DbPersistIo(_),
+        } => {
+            tracing::error!(?error, "Failed to take over the newer files");
+            AuthenticationError::VaultFilesInUse
         }
-        ManifestBackupSyncError::Transport(_)
-        | ManifestBackupSyncError::StagingIo(_)
-        | ManifestBackupSyncError::Vacuum(_)
-        | ManifestBackupSyncError::ExportRead(_)
-        | ManifestBackupSyncError::DbPersistIo(_) => AuthenticationError::VaultHeaderInvalid,
-    }
+        error => map_storage_check_error(error),
+    })
 }
 
 #[cfg(test)]
@@ -357,7 +418,7 @@ mod tests {
             new_key_file_path: None,
             argon2_params: Argon2Params::DEFAULT,
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: None,
+            vault_location: VaultLocation::Storage(None),
         }
     }
 
@@ -433,10 +494,10 @@ mod tests {
         let new_temp = temp_dir();
         let new_db_path = new_temp.path().join("rp.db");
         let request = phrase_request(&phrase_string, new_db_path.clone());
-        let (recovered_id, _header) = recover_with_phrase(request, &new_session, &vault.cloud)
+        let recovered = recover_with_phrase(request, &new_session, &vault.cloud)
             .await
             .expect("recover_with_phrase must succeed");
-        assert_eq!(recovered_id, vault.vault_id);
+        assert_eq!(recovered.vault_id, vault.vault_id);
         assert_eq!(
             new_session.state().await,
             crate::auth::LifecycleState::Active
@@ -832,14 +893,14 @@ mod tests {
         let new_temp = temp_dir();
         let new_db_path = new_temp.path().join("rekeyed.db");
         let request = phrase_request(&phrase_string, new_db_path.clone());
-        let (recovered_id, header) = recover_with_phrase(request, &new_session, &vault.cloud)
+        let recovered = recover_with_phrase(request, &new_session, &vault.cloud)
             .await
             .expect("recover_with_phrase must succeed");
-        assert_eq!(recovered_id, vault.vault_id);
+        assert_eq!(recovered.vault_id, vault.vault_id);
 
         // Verify the DB opens with a key derived from the new password + returned header.
-        let new_salt = decode_base64_32(&header.argon2_salt).unwrap();
-        let new_params = argon2_parameters_from_json(&header.argon2_params);
+        let new_salt = decode_base64_32(&recovered.header.argon2_salt).unwrap();
+        let new_params = argon2_parameters_from_json(&recovered.header.argon2_params);
         let mut derived_master: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
         derive_master_key_into(
             TEST_NEW_PASSWORD,
@@ -881,7 +942,7 @@ mod tests {
 
         let new_session = test_session_manager();
         let new_temp = temp_dir();
-        let (_recovered_id, header) = recover_with_phrase(
+        let recovered = recover_with_phrase(
             phrase_request(&phrase_string, new_temp.path().join("rp.db")),
             &new_session,
             &vault.cloud,
@@ -890,8 +951,8 @@ mod tests {
         .expect("recover_with_phrase must succeed");
 
         // Recovery slot must still be present and must unwrap to the NEW master key.
-        assert_eq!(header.recovery_slots.len(), 1);
-        let slot = &header.recovery_slots[0];
+        assert_eq!(recovered.header.recovery_slots.len(), 1);
+        let slot = &recovered.header.recovery_slots[0];
         let slot_salt = decode_base64_32(&slot.argon2_salt).unwrap();
         let slot_params = argon2_parameters_from_json(&slot.argon2_params);
         let wrapped = WrappedMasterKey::new(decode_base64_72(&slot.wrapped_master_key).unwrap());
@@ -908,18 +969,19 @@ mod tests {
         )
         .unwrap();
         let recovery_key = RecoveryKey::from_bytes(*recovery_key_bytes);
-        let vault_id_for_check = header
+        let vault_id_for_check = recovered
+            .header
             .vault_id
             .parse::<Uuid>()
             .map(VaultId::from_uuid)
             .unwrap();
-        let recovered =
+        let unwrapped =
             unwrap_master_key_from_recovery(&wrapped, &recovery_key, &vault_id_for_check)
                 .expect("slot must unwrap with original phrase after rekey");
 
         // The unwrapped master key must match what we'd derive from the new password.
-        let new_salt = decode_base64_32(&header.argon2_salt).unwrap();
-        let new_params = argon2_parameters_from_json(&header.argon2_params);
+        let new_salt = decode_base64_32(&recovered.header.argon2_salt).unwrap();
+        let new_params = argon2_parameters_from_json(&recovered.header.argon2_params);
         let mut expected_master: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
         derive_master_key_into(
             TEST_NEW_PASSWORD,
@@ -929,7 +991,7 @@ mod tests {
             &mut expected_master,
         )
         .unwrap();
-        assert_eq!(recovered.expose(), &*expected_master);
+        assert_eq!(unwrapped.expose(), &*expected_master);
     }
 
     /// Reads the `pending_post_recovery_push` flag from a re-keyed vault DB using
@@ -968,12 +1030,12 @@ mod tests {
         let new_temp = temp_dir();
         let new_db_path = new_temp.path().join("flag-clear.db");
         let request = phrase_request(&phrase_string, new_db_path.clone());
-        let (_id, header) = recover_with_phrase(request, &new_session, &vault.cloud)
+        let recovered = recover_with_phrase(request, &new_session, &vault.cloud)
             .await
             .expect("recover_with_phrase must succeed");
 
         assert_eq!(
-            read_post_recovery_flag(&new_db_path, &header)
+            read_post_recovery_flag(&new_db_path, &recovered.header)
                 .await
                 .as_deref(),
             Some("0"),
@@ -1015,14 +1077,14 @@ mod tests {
             new_key_file_path: None,
             argon2_params: Argon2Params::DEFAULT,
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(header),
+            vault_location: VaultLocation::ThisComputer(header),
         };
-        let (_id, recovered_header) = recover_with_phrase(request, &new_session, &vault.cloud)
+        let recovered = recover_with_phrase(request, &new_session, &vault.cloud)
             .await
             .expect("recover_with_phrase must succeed even when cloud uploads fail");
 
         assert_eq!(
-            read_post_recovery_flag(&db_path, &recovered_header)
+            read_post_recovery_flag(&db_path, &recovered.header)
                 .await
                 .as_deref(),
             Some("1"),
@@ -1042,7 +1104,8 @@ mod tests {
         let new_session = test_session_manager();
         let new_temp = temp_dir();
         let new_db_path = new_temp.path().join("rp-t2.db");
-        let new_key_file_path = new_temp.path().join("new-key.bin");
+        let key_drive = temp_dir();
+        let new_key_file_path = key_drive.path().join("new-key.bin");
         let request = RecoverWithPhraseRequest {
             phrase: phrase_string.as_bytes(),
             vault_db_path: new_db_path.clone(),
@@ -1050,9 +1113,9 @@ mod tests {
             new_key_file_path: Some(new_key_file_path.clone()),
             argon2_params: Argon2Params::DEFAULT,
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(vault.header.clone()),
+            vault_location: VaultLocation::Storage(Some(vault.header.clone())),
         };
-        let (_recovered_id, header) = recover_with_phrase(request, &new_session, &vault.cloud)
+        let recovered = recover_with_phrase(request, &new_session, &vault.cloud)
             .await
             .expect("Tier 2 recover_with_phrase must succeed");
 
@@ -1066,14 +1129,14 @@ mod tests {
         // header.key_file_blake3 must match the new key file.
         let expected_blake3 = hex::encode(blake3::hash(&key_file_bytes).as_bytes());
         assert_eq!(
-            header.key_file_blake3.as_deref(),
+            recovered.header.key_file_blake3.as_deref(),
             Some(expected_blake3.as_str()),
             "key_file_blake3 in header must match new key file"
         );
 
         // Rekeyed DB must open with new credentials (new password + new key file).
-        let new_salt = decode_base64_32(&header.argon2_salt).unwrap();
-        let new_params = argon2_parameters_from_json(&header.argon2_params);
+        let new_salt = decode_base64_32(&recovered.header.argon2_salt).unwrap();
+        let new_params = argon2_parameters_from_json(&recovered.header.argon2_params);
         let mut derived_master: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
         derive_master_key_into(
             TEST_NEW_PASSWORD,
@@ -1125,7 +1188,7 @@ mod tests {
             new_key_file_path: Some(bad_key_file_path),
             argon2_params: Argon2Params::DEFAULT,
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(vault.header.clone()),
+            vault_location: VaultLocation::Storage(Some(vault.header.clone())),
         };
         let result = recover_with_phrase(request, &new_session, &vault.cloud).await;
         assert!(result.is_err(), "key file write failure must return Err");

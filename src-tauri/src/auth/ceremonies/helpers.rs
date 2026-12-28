@@ -21,6 +21,7 @@ use crate::crypto::{
     WrappedFileKey, WrappedMasterKey, unwrap_file_key, unwrap_master_key_from_recovery,
     wrap_file_key,
 };
+use crate::platform::application_directories;
 use crate::storage::cloud::folder_check::{
     ManifestContents, StoredCopy, check_folder_before_writing, note_key_change,
     remember_seen_manifest,
@@ -28,6 +29,7 @@ use crate::storage::cloud::folder_check::{
 use crate::storage::cloud::key_upload::{VaultToSend, remove_next_manifests};
 use crate::storage::cloud::vault_header::{Argon2ParametersJson, VaultHeader};
 use crate::storage::cloud::{PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, VaultHeaderSyncError};
+use crate::storage::error::StorageError;
 use crate::storage::metadata_store::MetadataStore;
 
 /// Fails if the storage folder holds another vault, or keys or files that this device doesn't know, or
@@ -63,17 +65,21 @@ pub(super) async fn check_storage_folder(
         &sqlcipher_key,
     )
     .await;
-    match checked {
-        Ok(stored_copy) => Ok(Some(stored_copy)),
-        Err(SyncError::FolderHasAnotherVault) => Err(AuthenticationError::FolderHasAnotherVault),
-        Err(SyncError::KeysChangedElsewhere) => Err(AuthenticationError::KeysChangedElsewhere),
-        Err(SyncError::KeyChangeUnfinishedElsewhere) => {
-            Err(AuthenticationError::KeyChangeUnfinishedElsewhere)
+    checked.map(Some).map_err(map_storage_check_error)
+}
+
+/// Maps an error from before anything was changed.
+pub(super) fn map_storage_check_error(error: SyncError) -> AuthenticationError {
+    match error {
+        SyncError::FolderHasAnotherVault => AuthenticationError::FolderHasAnotherVault,
+        SyncError::KeysChangedElsewhere => AuthenticationError::KeysChangedElsewhere,
+        SyncError::KeyChangeUnfinishedElsewhere => {
+            AuthenticationError::KeyChangeUnfinishedElsewhere
         }
-        Err(SyncError::OldKeysSyncedElsewhere) => Err(AuthenticationError::OldKeysSyncedElsewhere),
-        Err(error) => {
+        SyncError::OldKeysSyncedElsewhere => AuthenticationError::OldKeysSyncedElsewhere,
+        error => {
             tracing::warn!(error = %error, "could not check the storage folder; nothing was changed");
-            Err(AuthenticationError::StorageUnreachable)
+            AuthenticationError::StorageUnreachable
         }
     }
 }
@@ -180,31 +186,43 @@ pub(super) async fn ensure_parent_directory_exists(path: &Path) -> Result<(), Au
     Ok(())
 }
 
-/// Validates that recovery import can target `path` without overwriting an
-/// existing database file.
-pub(super) async fn precheck_recovery_destination(path: &Path) -> Result<(), AuthenticationError> {
-    if tokio::fs::try_exists(path)
-        .await
-        .map_err(|_| AuthenticationError::VaultHeaderInvalid)?
-    {
-        return Err(AuthenticationError::VaultHeaderInvalid);
-    }
-    Ok(())
-}
-
-/// Fails if there already is a file where the new key file goes, because it may open another vault.
+/// Fails if a new key file can't be saved at `path`: there already is a file, which may open another vault, or
+/// it is in the folder with the vaults.
+///
+/// Fetching a vault moves its folder there, and deleting it deletes the folder. The key file may not go with it.
+/// It also belongs on another drive, because whoever copies the vault would have both.
 ///
 /// Call it before anything changes, so there is nothing to clean up.
-pub(super) async fn refuse_existing_key_file(
-    new_key_file_path: &Path,
-) -> Result<(), AuthenticationError> {
-    if tokio::fs::try_exists(new_key_file_path)
+pub(super) async fn check_place_for_new_key_file(path: &Path) -> Result<(), AuthenticationError> {
+    if let Some(vaults) = application_directories::vaults_directory()
+        && is_inside(path, &vaults).await
+    {
+        return Err(AuthenticationError::NewKeyFileInVaultsFolder);
+    }
+    if tokio::fs::try_exists(path)
         .await
         .map_err(|_| AuthenticationError::VaultHeaderInvalid)?
     {
         return Err(AuthenticationError::KeyFileAlreadyExists);
     }
     Ok(())
+}
+
+/// Returns whether `path` goes through `folder` or leads into it, for example through a link or with another
+/// spelling. There doesn't have to be a file yet.
+pub(super) async fn is_inside(path: &Path, folder: &Path) -> bool {
+    if path.starts_with(folder) {
+        return true;
+    }
+    let Ok(folder) = tokio::fs::canonicalize(folder).await else {
+        return false;
+    };
+    for part in path.ancestors() {
+        if let Ok(part) = tokio::fs::canonicalize(part).await {
+            return part.starts_with(&folder);
+        }
+    }
+    false
 }
 
 /// Removes `path` if it exists, logging unexpected cleanup failures.
@@ -458,20 +476,20 @@ pub(super) fn resolve_recovery_slot_action(
     }
 }
 
-/// A key change that failed.
-pub(super) struct KeyChangeFailure {
-    error: AuthenticationError,
-    /// The database certainly has its old keys, so what was made for the new ones can be removed.
+/// A change of the vault on this computer that failed: new keys, or a vault that was fetched.
+pub(super) struct VaultChangeFailure {
+    pub(super) error: AuthenticationError,
+    /// The vault certainly has its old keys, so what was made for the new ones can be removed.
     pub(super) nothing_changed: bool,
 }
 
-impl From<KeyChangeFailure> for AuthenticationError {
-    fn from(failure: KeyChangeFailure) -> Self {
+impl From<VaultChangeFailure> for AuthenticationError {
+    fn from(failure: VaultChangeFailure) -> Self {
         failure.error
     }
 }
 
-impl From<AuthenticationError> for KeyChangeFailure {
+impl From<AuthenticationError> for VaultChangeFailure {
     /// For errors from before the database is touched.
     fn from(error: AuthenticationError) -> Self {
         Self {
@@ -494,12 +512,10 @@ pub(super) async fn change_vault_keys(
     replaced_salts: &[String],
     new_header: &VaultHeader,
     vault_id: &VaultId,
-) -> Result<(), KeyChangeFailure> {
+) -> Result<(), VaultChangeFailure> {
     // Checked before the new header is saved: if the current header doesn't fit the database, the
     // one that does may be waiting from an earlier change, and saving would replace it.
-    if !database_opens_with(vault_db_path, current_keys).await {
-        return Err(AuthenticationError::InvalidCredentials.into());
-    }
+    refuse_other_keys(vault_db_path, current_keys).await?;
     let header_path = local_header::header_path_for(vault_db_path)?;
     local_header::save_next_header(&header_path, new_header).await?;
 
@@ -525,7 +541,7 @@ pub(super) async fn change_vault_keys(
         if crate::storage::sqlcipher::open_sqlcipher(&database_path, &new_sqlcipher).is_ok() {
             return Ok(());
         }
-        Err(KeyChangeFailure {
+        Err(VaultChangeFailure {
             error: result
                 .err()
                 .unwrap_or(AuthenticationError::VaultHeaderInvalid),
@@ -537,7 +553,7 @@ pub(super) async fn change_vault_keys(
         })
     })
     .await
-    .unwrap_or(Err(KeyChangeFailure {
+    .unwrap_or(Err(VaultChangeFailure {
         error: AuthenticationError::VaultHeaderInvalid,
         nothing_changed: false,
     }));
@@ -559,15 +575,29 @@ pub(super) async fn change_vault_keys(
     result
 }
 
-/// Returns whether the vault's database has these keys.
-pub(super) async fn database_opens_with(vault_db_path: &Path, keys: &SessionKeys) -> bool {
+/// Fails if the vault's database has other keys than these.
+///
+/// # Errors
+/// - [`AuthenticationError::InvalidCredentials`] — it has other keys.
+/// - [`AuthenticationError::VaultFilesInUse`] — it can't be opened now, which says nothing about its keys.
+pub(super) async fn refuse_other_keys(
+    vault_db_path: &Path,
+    keys: &SessionKeys,
+) -> Result<(), AuthenticationError> {
     let vault_db_path = vault_db_path.to_path_buf();
     let sqlcipher_key = SqlcipherKey::from_slice(keys.sqlcipher_key.expose());
-    tokio::task::spawn_blocking(move || {
-        crate::storage::sqlcipher::open_sqlcipher(&vault_db_path, &sqlcipher_key).is_ok()
+    let opened = tokio::task::spawn_blocking(move || {
+        crate::storage::sqlcipher::open_sqlcipher(&vault_db_path, &sqlcipher_key).map(drop)
     })
     .await
-    .unwrap_or(false)
+    .map_err(|_| AuthenticationError::VaultFilesInUse)?;
+    opened.map_err(|error| {
+        tracing::warn!(?error, "Can't open the vault's database");
+        match error {
+            StorageError::Io(_) => AuthenticationError::VaultFilesInUse,
+            _ => AuthenticationError::InvalidCredentials,
+        }
+    })
 }
 
 /// Sends the header and the manifest backup with the new keys to the cloud.
@@ -812,5 +842,81 @@ fn rekey_vault_db(
             }
             Err(error)
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::auth::Tier;
+    use crate::auth::ceremonies::test_support::*;
+
+    #[tokio::test]
+    async fn test_is_inside_sees_through_links_and_spelling() {
+        let temp = temp_dir();
+        let [folder, elsewhere, namesake] =
+            ["vaults", "elsewhere", "vaults-2"].map(|name| temp.path().join(name));
+        for directory in [&folder, &elsewhere, &namesake] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let link_to_folder = elsewhere.join("link");
+        link_folder(&link_to_folder, &folder);
+        let link_to_elsewhere = folder.join("link");
+        link_folder(&link_to_elsewhere, &elsewhere);
+
+        let mut inside = vec![
+            folder.clone(),
+            folder.join("missing").join("arx-runa.key"),
+            link_to_folder.join("arx-runa.key"),
+            // This path is gone when the folder moves.
+            link_to_elsewhere.join("arx-runa.key"),
+        ];
+        if cfg!(windows) {
+            inside.push(folder.to_str().unwrap().to_uppercase().into());
+        }
+        for path in inside {
+            assert!(is_inside(&path, &folder).await, "{path:?}");
+        }
+        for path in [&elsewhere, &namesake, &temp.path().join("missing")] {
+            assert!(
+                !is_inside(&path.join("arx-runa.key"), &folder).await,
+                "{path:?}"
+            );
+        }
+        assert!(!is_inside(&elsewhere, &temp.path().join("missing")).await);
+    }
+
+    /// Virus scanners open new files. The user typed the right password or phrase then.
+    #[tokio::test]
+    async fn test_change_vault_keys_while_the_database_is_in_use_does_not_blame_the_login() {
+        const NOTHING: u32 = 0;
+        let _lock = ceremony_lock().await;
+        let vault = create_vault_on_disk(Tier::One).await;
+        vault.session.lock().await;
+        let header = vault.saved_header();
+        let keys = SessionKeys::derive(
+            TEST_PASSWORD,
+            None,
+            &decode_base64_32(&header.argon2_salt).unwrap(),
+            &argon2_parameters_from_json(&header.argon2_params),
+        )
+        .unwrap();
+        let _scanner = hold_open(&vault.vault_db_path, NOTHING);
+
+        let result = change_vault_keys(
+            &vault.vault_db_path,
+            &keys,
+            &keys,
+            &[],
+            &header,
+            &vault.vault_id,
+        )
+        .await;
+
+        let failure = result.err().map(AuthenticationError::from);
+        assert!(
+            matches!(failure, Some(AuthenticationError::VaultFilesInUse)),
+            "{failure:?}"
+        );
     }
 }
