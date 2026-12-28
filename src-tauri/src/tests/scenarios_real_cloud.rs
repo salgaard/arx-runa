@@ -6,9 +6,7 @@
 //! concurrent runs never collide, and blobs are deleted before assertions so
 //! the folder stays clean even when a test fails.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::path::Path;
 
 use uuid::Uuid;
 
@@ -17,7 +15,6 @@ use crate::auth::ceremonies::test_support::*;
 use crate::crypto::{
     FileId, KeyEncryptionKey, ManifestKey, SqlcipherKey, WrappedFileKey, unwrap_file_key,
 };
-use crate::storage::cloud::rclone_subprocess::run_rclone;
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
@@ -25,6 +22,7 @@ use crate::storage::{
     BackupSyncMode, CloudEndpoint, DestinationSessionPublic, DestinationType, MetadataStore,
     RcloneTransport, SqlCipherMetadataStore, SyncConfig, decrypt_file, push_vault, upload_file,
 };
+use crate::tests::bundled_rclone::bundled_rclone;
 use crate::tests::scenarios_key_change::change_test_password;
 
 // ---------------------------------------------------------------------------
@@ -58,61 +56,6 @@ fn b2_test_config() -> B2TestConfig {
         app_key: login_variable("ARX_TEST_B2_APP_KEY"),
         bucket: login_variable("ARX_TEST_B2_BUCKET"),
     }
-}
-
-/// Returns the bundled rclone sidecar binary path for the current target.
-pub(crate) fn bundled_rclone() -> PathBuf {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin");
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    return base.join("rclone-x86_64-pc-windows-msvc.exe");
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    return base.join("rclone-aarch64-apple-darwin");
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    return base.join("rclone-x86_64-apple-darwin");
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    return base.join("rclone-aarch64-unknown-linux-gnu");
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    return base.join("rclone-x86_64-unknown-linux-gnu");
-    #[allow(unreachable_code)]
-    base.join("rclone")
-}
-
-/// Returns the bundled rclone, or `None` where it isn't in `src-tauri/bin`. The CI has an empty file in its
-/// place, which Linux may run without an error.
-pub(crate) async fn bundled_rclone_if_present() -> Option<PathBuf> {
-    let rclone = bundled_rclone();
-    let timeout = std::time::Duration::from_secs(30);
-    let version = run_rclone(&rclone, vec!["version".into()], timeout).await;
-    let is_real = version.is_ok_and(|output| output.starts_with("rclone v"));
-    is_real.then_some(rclone)
-}
-
-/// Returns the bundled rclone, and shows its version once per run, because the one on a
-/// developer's computer can be newer than the one in the releases.
-fn bundled_rclone_with_version_shown() -> PathBuf {
-    static SHOW_VERSION: Once = Once::new();
-
-    let rclone = bundled_rclone();
-    let output = std::process::Command::new(&rclone)
-        .arg("version")
-        .output()
-        .expect("rclone must be in src-tauri/bin, see docs/guides/development.md");
-    let output = String::from_utf8_lossy(&output.stdout);
-    let version = output.lines().next().unwrap_or_default();
-    assert!(
-        version.starts_with("rclone v"),
-        "{} must be a real rclone, see docs/guides/development.md",
-        rclone.display()
-    );
-
-    SHOW_VERSION.call_once(|| {
-        // Not `eprintln!`: the output of a test that passes is hidden.
-        let _ = writeln!(
-            std::io::stderr(),
-            "Testing with {version}. The releases use RCLONE_VERSION in .github/workflows/release.yml."
-        );
-    });
-    rclone
 }
 
 fn b2_rclone_config_content(key_id: &str, app_key: &str) -> String {
@@ -149,7 +92,7 @@ fn build_b2_transport(
     };
 
     RcloneTransport::new(
-        bundled_rclone_with_version_shown(),
+        bundled_rclone(),
         config_path.to_path_buf(),
         &endpoint,
         &destination,
@@ -309,7 +252,7 @@ fn build_gdrive_transport(
     };
 
     RcloneTransport::new(
-        bundled_rclone_with_version_shown(),
+        bundled_rclone(),
         config_path.to_path_buf(),
         &endpoint,
         &destination,
@@ -375,7 +318,7 @@ fn build_onedrive_transport(
     };
 
     RcloneTransport::new(
-        bundled_rclone_with_version_shown(),
+        bundled_rclone(),
         config_path.to_path_buf(),
         &endpoint,
         &destination,

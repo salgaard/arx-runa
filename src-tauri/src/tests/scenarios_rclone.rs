@@ -1,17 +1,14 @@
-use std::path::PathBuf;
+//! Scenario test: a real rclone, with a local folder as the cloud. It needs no login.
 
-use arx_runa_tauri_lib::storage::{
+use crate::storage::{
     BackupSyncMode, CloudEndpoint, CloudTransport, DestinationSessionPublic, DestinationType,
     RcloneTransport, SyncConfig, delete_vault_from_cloud,
 };
-
-fn resolve_rclone_binary() -> PathBuf {
-    PathBuf::from("rclone")
-}
+use crate::tests::bundled_rclone::bundled_rclone;
 
 #[tokio::test]
-#[ignore = "needs rclone on the PATH, see docs/guides/development.md"]
 async fn test_rclone_transport_round_trip_with_local_remote() {
+    let rclone = bundled_rclone();
     let temp = tempfile::tempdir().expect("tempdir should be created");
     let remote_name = format!("arx-runa-test-{}", uuid::Uuid::new_v4());
     let config_path = temp.path().join("rclone.conf");
@@ -21,7 +18,7 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         .await
         .expect("bucket directory should be created");
 
-    let status = tokio::process::Command::new(resolve_rclone_binary())
+    let status = tokio::process::Command::new(&rclone)
         .arg("config")
         .arg("create")
         .arg(&remote_name)
@@ -54,7 +51,7 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         backup_mode: Some(BackupSyncMode::Mirror),
     };
     let transport = RcloneTransport::new(
-        resolve_rclone_binary(),
+        rclone,
         config_path.clone(),
         &endpoint,
         &destination,

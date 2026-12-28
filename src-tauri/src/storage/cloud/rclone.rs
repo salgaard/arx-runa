@@ -797,7 +797,7 @@ mod tests {
 
     use super::*;
     use crate::storage::cloud::{BackupSyncMode, DestinationSessionPublic, DestinationType};
-    use crate::tests::scenarios_real_cloud::bundled_rclone_if_present;
+    use crate::tests::bundled_rclone::bundled_rclone;
     use tokio::sync::Mutex;
 
     #[derive(Default)]
@@ -1051,12 +1051,10 @@ mod tests {
     }
 
     /// Runs the bundled rclone: whatever the other person puts in the cloud, at most one file of the allowed
-    /// size arrives. Does nothing where rclone isn't in `src-tauri/bin`.
+    /// size arrives.
     #[tokio::test]
     async fn test_bundled_rclone_only_downloads_files_up_to_the_limit() {
-        let Some(rclone) = bundled_rclone_if_present().await else {
-            return;
-        };
+        let rclone = bundled_rclone();
         let folder = tempfile::tempdir().unwrap();
         let path = |name: &str| folder.path().join(name);
         std::fs::create_dir_all(path("cloud/folder.blob/more")).unwrap();

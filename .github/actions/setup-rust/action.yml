@@ -1,7 +1,7 @@
-name: Setup Rust CI
+name: Set up the Rust build
 description: >-
-  Install the pinned Rust toolchain and what Tauri and OpenSSL need to build, restore the
-  cargo cache, and create the CI rclone sidecar stub. Shared by all jobs of the CI workflow.
+  Install the pinned Rust toolchain, rclone, and what Tauri and OpenSSL need to build, and restore
+  the cargo cache. Shared by the CI and the release, so both use the same versions.
 
 inputs:
   components:
@@ -9,7 +9,7 @@ inputs:
     required: false
     default: ""
   targets:
-    description: Comma-separated rustup targets to install (e.g. "wasm32-unknown-unknown").
+    description: Comma-separated rustup targets to install (e.g. "x86_64-apple-darwin").
     required: false
     default: ""
   linux-packages:
@@ -23,7 +23,7 @@ runs:
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-03-27
       with:
-        # A fixed version, so a new Rust release can't make the checks fail by itself.
+        # A fixed version, so a new Rust release can't make the checks or a release fail by itself.
         toolchain: 1.101.0
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
@@ -35,19 +35,10 @@ runs:
         # Only master saves, and all pull requests start from its cache.
         save-if: ${{ github.ref == 'refs/heads/master' }}
 
-    - name: Prepare CI rclone sidecar stub
+    # All runners have Node. Not cached, so the checksum is checked in every build.
+    - name: Download rclone
       shell: bash
-      run: |
-        mkdir -p src-tauri/bin
-        if [[ "$RUNNER_OS" == "Linux" ]]; then
-          touch src-tauri/bin/rclone-x86_64-unknown-linux-gnu
-          chmod +x src-tauri/bin/rclone-x86_64-unknown-linux-gnu
-        elif [[ "$RUNNER_OS" == "Windows" ]]; then
-          touch src-tauri/bin/rclone-x86_64-pc-windows-msvc.exe
-        elif [[ "$RUNNER_OS" == "macOS" ]]; then
-          touch src-tauri/bin/rclone-aarch64-apple-darwin
-          chmod +x src-tauri/bin/rclone-aarch64-apple-darwin
-        fi
+      run: node scripts/download-tools.js rclone
 
     - name: Install Tauri system dependencies (Linux)
       if: runner.os == 'Linux'

@@ -77,9 +77,9 @@ Area 1 is decided. Areas 3, 5 and 6 need no review of their own. A new review of
 - Hard cases: two actions at once, a lock during an action, an error that the user must act on, a new page or command is added
 
 **6. Tests, build, releases, docs and the Claude setup**
-- Code: `src-tauri/src/tests`, `src-tauri/tests`, `.github`, `.claude`, `CLAUDE.md`, `docs`
+- Code: `src-tauri/src/tests`, `src-tauri/tests`, `.github`, `scripts`, `.claude`, `CLAUDE.md`, `docs`
 - Pull requests: #46 to #59, #62 to #67
-- Start from known issue 106. Which tests check the same thing, or a design that is gone? Which rules contradict each other or are out of date?
+- Which tests check the same thing, or a design that is gone? Which rules contradict each other or are out of date?
 - Hard cases: a new session without any background, two sessions at once, a failed release
 
 **7. The open vault:** what exists from unlocking until locking, and who owns it

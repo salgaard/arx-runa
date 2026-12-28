@@ -1,10 +1,12 @@
+pub(crate) mod bundled_rclone;
 mod scenarios_auth;
 mod scenarios_backup;
 mod scenarios_destinations;
 mod scenarios_fetch_vault;
 mod scenarios_interrupted_key_upload;
 mod scenarios_key_change;
-pub(crate) mod scenarios_real_cloud;
+mod scenarios_rclone;
+mod scenarios_real_cloud;
 mod scenarios_sharing;
 mod scenarios_simultaneous_sync;
 mod scenarios_sync;
