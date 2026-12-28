@@ -321,6 +321,7 @@ impl From<crate::storage::CloudTransportError> for IpcError {
             C::Timeout => IpcError::CloudError(
                 "Cloud connection timed out — check your network and retry".into(),
             ),
+            C::TooLarge => IpcError::CloudError("A file in the cloud is too large".into()),
             C::IoError(_) => IpcError::CloudError("Cloud local I/O error".into()),
             C::RcloneProcessFailed { .. } => IpcError::CloudError(
                 "Cloud sync process failed — check rclone configuration".into(),

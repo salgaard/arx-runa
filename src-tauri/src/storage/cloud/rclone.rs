@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::b2_versions::{self, B2Folder, delete_all_versions};
 use super::destination_session::DestinationSessionPublic;
-use super::rclone_subprocess::run_rclone;
+use super::rclone_subprocess::{run_rclone, run_rclone_into_file};
 use super::remote_path::{compose_remote_root, validate_remote_path, validate_remote_prefix};
 use super::{CloudEndpoint, CloudTransport, CloudTransportError, DestinationType, SyncConfig};
 use async_trait::async_trait;
@@ -24,6 +24,9 @@ const MOVE_TO_TRASH: [&str; 3] = [
     "--onedrive-hard-delete=false",
     "--b2-hard-delete=false",
 ];
+
+/// How often a limited download is started, as often as rclone does it for the others.
+const LIMITED_DOWNLOAD_TRIES: usize = 3;
 
 /// How long a sync or a password change waits for B2 to log in, and to remove old lists. The next sync does
 /// the rest.
@@ -60,6 +63,15 @@ trait RcloneRunner: Send + Sync {
         args: Vec<OsString>,
         timeout: Duration,
     ) -> Result<String, CloudTransportError>;
+
+    /// See [`run_rclone_into_file`].
+    async fn run_into_file(
+        &self,
+        args: Vec<OsString>,
+        timeout: Duration,
+        path: &Path,
+        largest_size: u64,
+    ) -> Result<(), CloudTransportError>;
 }
 
 struct RealRclone {
@@ -74,6 +86,16 @@ impl RcloneRunner for RealRclone {
         timeout: Duration,
     ) -> Result<String, CloudTransportError> {
         run_rclone(&self.binary_path, args, timeout).await
+    }
+
+    async fn run_into_file(
+        &self,
+        args: Vec<OsString>,
+        timeout: Duration,
+        path: &Path,
+        largest_size: u64,
+    ) -> Result<(), CloudTransportError> {
+        run_rclone_into_file(&self.binary_path, args, timeout, path, largest_size).await
     }
 }
 
@@ -291,6 +313,44 @@ impl CloudTransport for RcloneTransport {
             )
             .await
             .map(|_| ())
+    }
+
+    /// rclone only reads the file here, and the app writes it. `copyto` writes whatever is in the cloud under
+    /// this name, also a whole folder, and it reserves the space for a file before its own limits count.
+    async fn download_blob_up_to(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        largest_size: u64,
+    ) -> Result<(), CloudTransportError> {
+        let remote_path = validate_remote_path(remote_path)?;
+        let args = vec![
+            OsString::from("--config"),
+            self.session_config_path.as_os_str().to_os_string(),
+            // rclone would print a file that it starts again behind the part that it has printed already.
+            OsString::from("--retries"),
+            OsString::from("1"),
+            OsString::from("cat"),
+            OsString::from(self.remote_target(remote_path)),
+            OsString::from("--quiet"),
+            // Otherwise rclone lists the folder first, and the key in a share package from B2 may not do that.
+            OsString::from("--no-traverse"),
+        ];
+        let timeout = Duration::from_secs(self.sync_config.operation_timeout_seconds);
+
+        tracing::debug!(remote_path = %remote_path, largest_size, "rclone limited download");
+        let mut tries_left = LIMITED_DOWNLOAD_TRIES;
+        loop {
+            tries_left -= 1;
+            let result = self
+                .runner
+                .run_into_file(args.clone(), timeout, local_path, largest_size)
+                .await;
+            match result {
+                Err(CloudTransportError::RcloneProcessFailed { .. }) if tries_left > 0 => {}
+                result => return result,
+            }
+        }
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
@@ -737,6 +797,7 @@ mod tests {
 
     use super::*;
     use crate::storage::cloud::{BackupSyncMode, DestinationSessionPublic, DestinationType};
+    use crate::tests::scenarios_real_cloud::bundled_rclone_if_present;
     use tokio::sync::Mutex;
 
     #[derive(Default)]
@@ -769,6 +830,16 @@ mod tests {
                 .await
                 .pop_front()
                 .unwrap_or_else(|| Ok(String::new()))
+        }
+
+        async fn run_into_file(
+            &self,
+            args: Vec<OsString>,
+            timeout: Duration,
+            _path: &Path,
+            _largest_size: u64,
+        ) -> Result<(), CloudTransportError> {
+            self.run(args, timeout).await.map(|_| ())
         }
     }
 
@@ -926,6 +997,121 @@ mod tests {
 
         let calls = rclone.calls.lock().await;
         assert!(calls[0].windows(2).any(|pair| pair == ["--retries", "3"]));
+    }
+
+    /// Verifies that a bad connection gets another try, and that other errors don't.
+    #[tokio::test]
+    async fn test_limited_download_is_tried_again_after_a_failure_of_rclone() {
+        let failed = || {
+            Err(CloudTransportError::RcloneProcessFailed {
+                exit_code: 5,
+                stderr_sanitised: String::new(),
+            })
+        };
+        let works = || Ok(String::new());
+        for (answers, expected_calls, expected_error) in [
+            (vec![works()], 1, None),
+            (vec![failed(), failed(), works()], 3, None),
+            (
+                vec![failed(), failed(), failed(), works()],
+                3,
+                Some("rclone process failed with exit code 5"),
+            ),
+            (
+                vec![Err(CloudTransportError::TooLarge), works()],
+                1,
+                Some("the file in the cloud is larger than allowed"),
+            ),
+            (
+                vec![Err(CloudTransportError::NotFound), works()],
+                1,
+                Some("blob not found at remote path"),
+            ),
+        ] {
+            let rclone = StubRclone::from(answers);
+            let transport = RcloneTransport::with_runner(
+                PathBuf::from("session.conf"),
+                &destination(),
+                SyncConfig::default(),
+                rclone.clone(),
+            )
+            .unwrap();
+
+            let result = transport
+                .download_blob_up_to("shared/a.blob", Path::new("local.bin"), 100)
+                .await;
+
+            let error = result.err().map(|error| error.to_string());
+            assert_eq!(error.as_deref(), expected_error);
+            let calls = rclone.calls.lock().await;
+            assert_eq!(calls.len(), expected_calls);
+            // The key in a share package from B2 may not list the folder.
+            assert!(calls[0].iter().any(|arg| arg == "--no-traverse"));
+        }
+    }
+
+    /// Runs the bundled rclone: whatever the other person puts in the cloud, at most one file of the allowed
+    /// size arrives. Does nothing where rclone isn't in `src-tauri/bin`.
+    #[tokio::test]
+    async fn test_bundled_rclone_only_downloads_files_up_to_the_limit() {
+        let Some(rclone) = bundled_rclone_if_present().await else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        std::fs::create_dir_all(path("cloud/folder.blob/more")).unwrap();
+        std::fs::create_dir(path("local")).unwrap();
+        std::fs::write(path("rclone.conf"), "").unwrap();
+        let transport = RcloneTransport::new_for_share_download(
+            rclone,
+            path("rclone.conf"),
+            path("cloud").to_str().unwrap().to_owned(),
+        );
+        let local_path = path("local/fetched");
+
+        // A receipt, and a chunk of the smallest and of the usual size.
+        for limit in [4096, 131_072 + 40, 4_194_304 + 40] {
+            for (size, is_allowed) in [
+                (limit - 1, true),
+                (limit, true),
+                (limit + 1, false),
+                (limit * 5, false),
+            ] {
+                let contents: Vec<u8> = (0..size).map(|index| (index / 7) as u8).collect();
+                std::fs::write(path("cloud/a.blob"), &contents).unwrap();
+
+                let result = transport
+                    .download_blob_up_to("a.blob", &local_path, limit as u64)
+                    .await;
+
+                let what = format!("{size} bytes with a limit of {limit}: {result:?}");
+                if is_allowed {
+                    assert!(result.is_ok(), "{what}");
+                    assert!(std::fs::read(&local_path).unwrap() == contents, "{what}");
+                    std::fs::remove_file(&local_path).unwrap();
+                } else {
+                    assert!(
+                        matches!(result, Err(CloudTransportError::TooLarge)),
+                        "{what}"
+                    );
+                    assert!(!local_path.exists(), "{what}");
+                }
+            }
+        }
+
+        let missing = transport
+            .download_blob_up_to("b.blob", &local_path, 100)
+            .await;
+        assert!(matches!(missing, Err(CloudTransportError::NotFound)));
+
+        // A folder in the place of a file. Its files must not be copied.
+        std::fs::write(path("cloud/folder.blob/one.exe"), "one").unwrap();
+        std::fs::write(path("cloud/folder.blob/more/two.exe"), "two").unwrap();
+        let _ = transport
+            .download_blob_up_to("folder.blob", &local_path, 100)
+            .await;
+        assert!(!local_path.is_dir());
+        assert!(std::fs::read_dir(path("local")).unwrap().count() <= 1);
     }
 
     #[test]

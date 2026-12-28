@@ -17,7 +17,7 @@ use crate::crypto::{FileId, WrappedFileKey, unwrap_file_key};
 use crate::sharing::received_remote::{DriveScope, b2_remote, drive_remote};
 use crate::sharing::{
     Contact, ContactId, DisplayName, ReceivedFiles, SharingStore, X25519PublicKey,
-    export_public_key_bytes, import_share_package, public_key_qr_string,
+    export_public_key_bytes, import_share_package, public_key_qr_string, read_receipt,
 };
 use crate::storage::{MetadataStore, StorageError};
 use crate::ui::commands_common::{
@@ -580,14 +580,14 @@ pub async fn import_share(
             Some((
                 received_share.sender_public_key,
                 received_share.cloud_endpoint.clone(),
-                received_share.share_id.clone(),
+                received_share.share_id.to_string(),
             ))
         } else {
             None
         };
 
         (
-            received_share.share_id,
+            received_share.share_id.to_string(),
             received_share.file_name,
             sender_name,
             import_receipt_ctx,
@@ -813,7 +813,7 @@ pub async fn list_received_shares(
         let size_bytes = rs.file_size();
         let is_expired = rs.is_expired(now_unix_seconds());
         entries.push(ReceivedShareEntry {
-            share_id: rs.share_id,
+            share_id: rs.share_id.to_string(),
             file_name: rs.file_name,
             sender_name,
             imported_at: unix_ts_to_iso8601(rs.imported_at),
@@ -910,7 +910,7 @@ pub async fn download_received_share(
         .unwrap_or(false);
     if receipt_requested {
         write_receipt_blob(
-            &share.share_id,
+            &share_id,
             &share.sender_public_key,
             &share.cloud_endpoint,
             &staging_dir,
@@ -1219,47 +1219,23 @@ pub async fn check_share_receipts(state: State<'_, AppState>) -> Result<Vec<Shar
         let mut earliest_downloaded_at: Option<i64> = None;
 
         for blob_name in &blob_names {
-            let local_path = staging_dir.join(format!("rcpt-chk-{}.blob", Uuid::new_v4()));
-            if transport
-                .download_blob(blob_name, &local_path)
-                .await
-                .is_err()
-            {
+            let Some(ts) = read_receipt(
+                &*transport,
+                blob_name,
+                &private_key_bytes,
+                &staging_dir,
+                "downloaded_at",
+            )
+            .await
+            else {
                 continue;
-            }
-            let bytes = match tokio::fs::read(&local_path).await {
-                Ok(b) => b,
-                Err(_) => {
-                    let _ = tokio::fs::remove_file(&local_path).await;
-                    continue;
-                }
             };
-            let _ = tokio::fs::remove_file(&local_path).await;
-
-            // The owner pre-creates the receipt blob with this sentinel; skip it
-            // until the recipient overwrites it with a real sealed receipt.
-            if bytes == crate::sharing::RECEIPT_PLACEHOLDER {
+            let now = now_unix_seconds();
+            if ts < *share_created_at || ts > now + 300 {
+                tracing::warn!(%share_id, ts, "receipt timestamp out of range, skipping");
                 continue;
             }
-
-            match crate::sharing::hpke::open(&private_key_bytes, &bytes) {
-                Ok(plaintext) => {
-                    if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&plaintext)
-                        && let Some(ts) = payload.get("downloaded_at").and_then(|v| v.as_i64())
-                    {
-                        let now = now_unix_seconds();
-                        if ts < *share_created_at || ts > now + 300 {
-                            tracing::warn!(%share_id, ts, "receipt timestamp out of range, skipping");
-                            continue;
-                        }
-                        earliest_downloaded_at =
-                            Some(earliest_downloaded_at.map_or(ts, |prev| prev.min(ts)));
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(%share_id, %e, "receipt HPKE open failed");
-                }
-            }
+            earliest_downloaded_at = Some(earliest_downloaded_at.map_or(ts, |prev| prev.min(ts)));
         }
 
         if let Some(ts) = earliest_downloaded_at {
@@ -1334,47 +1310,23 @@ pub async fn check_share_receipts(state: State<'_, AppState>) -> Result<Vec<Shar
         let mut earliest_imported_at: Option<i64> = None;
 
         for blob_name in &blob_names {
-            let local_path = staging_dir.join(format!("import-rcpt-chk-{}.blob", Uuid::new_v4()));
-            if transport
-                .download_blob(blob_name, &local_path)
-                .await
-                .is_err()
-            {
+            let Some(ts) = read_receipt(
+                &*transport,
+                blob_name,
+                &private_key_bytes,
+                &staging_dir,
+                "imported_at",
+            )
+            .await
+            else {
                 continue;
-            }
-            let bytes = match tokio::fs::read(&local_path).await {
-                Ok(b) => b,
-                Err(_) => {
-                    let _ = tokio::fs::remove_file(&local_path).await;
-                    continue;
-                }
             };
-            let _ = tokio::fs::remove_file(&local_path).await;
-
-            // The owner pre-creates the receipt blob with this sentinel; skip it
-            // until the recipient overwrites it with a real sealed receipt.
-            if bytes == crate::sharing::RECEIPT_PLACEHOLDER {
+            let now = now_unix_seconds();
+            if ts < *share_created_at || ts > now + 300 {
+                tracing::warn!(%share_id, ts, "import receipt timestamp out of range, skipping");
                 continue;
             }
-
-            match crate::sharing::hpke::open(&private_key_bytes, &bytes) {
-                Ok(plaintext) => {
-                    if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&plaintext)
-                        && let Some(ts) = payload.get("imported_at").and_then(|v| v.as_i64())
-                    {
-                        let now = now_unix_seconds();
-                        if ts < *share_created_at || ts > now + 300 {
-                            tracing::warn!(%share_id, ts, "import receipt timestamp out of range, skipping");
-                            continue;
-                        }
-                        earliest_imported_at =
-                            Some(earliest_imported_at.map_or(ts, |prev| prev.min(ts)));
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(%share_id, %e, "import receipt HPKE open failed");
-                }
-            }
+            earliest_imported_at = Some(earliest_imported_at.map_or(ts, |prev| prev.min(ts)));
         }
 
         if let Some(ts) = earliest_imported_at {

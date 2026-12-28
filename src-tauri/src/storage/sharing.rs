@@ -184,18 +184,12 @@ impl SharingStore for SqlCipherMetadataStore {
 
     /// Inserts one received-share row in SQLCipher.
     async fn insert_received_share(&self, row: &ReceivedShare) -> Result<(), SharingError> {
-        if !is_uuid_v4_string(&row.share_id) {
-            return Err(SharingError::InvalidJsonPayload(format!(
-                "share_id is not UUID v4: {}",
-                row.share_id
-            )));
-        }
-        let share_id = row.share_id.clone();
+        let share_id = row.share_id.hyphenated().to_string();
         let sender_contact_id = row
             .sender_contact_id
             .map(|contact_id| contact_id.to_uuid().hyphenated().to_string());
         let sender_public_key_blob = row.sender_public_key.as_bytes().to_vec();
-        let file_id = row.file_id.clone();
+        let file_id = row.file_id.hyphenated().to_string();
         let file_name = row.file_name.clone();
         let file_key_wrapped_blob = row.file_key_wrapped.to_vec();
         let chunk_count = row.chunk_count as i64;
@@ -273,7 +267,13 @@ impl SharingStore for SqlCipherMetadataStore {
             })
             .await
             .map_err(map_received_share_error)?;
-        rows.into_iter().map(parse_received_share_row).collect()
+        // A share that can't be read must not hide the others.
+        let shares = rows.into_iter().filter_map(|row| {
+            parse_received_share_row(row)
+                .inspect_err(|error| tracing::warn!(%error, "a received share can't be read"))
+                .ok()
+        });
+        Ok(shares.collect())
     }
 
     /// Inserts one outgoing share row.
@@ -556,12 +556,6 @@ impl SharingStore for SqlCipherMetadataStore {
 }
 
 /// Checks whether a string is a valid hyphenated UUID v4.
-fn is_uuid_v4_string(value: &str) -> bool {
-    Uuid::parse_str(value)
-        .map(|uuid| uuid.get_version_num() == 4)
-        .unwrap_or(false)
-}
-
 /// Raw row tuple from a `received_shares` SELECT.
 type ReceivedShareRow = (
     String,
@@ -629,17 +623,19 @@ fn parse_received_share_row(row: ReceivedShareRow) -> Result<ReceivedShare, Shar
         .try_into()
         .map_err(|_| SharingError::Backend("file_key_wrapped is not 72 bytes".to_owned()))?;
 
-    let chunk_uuids: Vec<String> = serde_json::from_str(&chunk_uuids_json)
+    let chunk_uuids: Vec<Uuid> = serde_json::from_str(&chunk_uuids_json)
         .map_err(|error| SharingError::InvalidJsonPayload(error.to_string()))?;
 
     let cloud_endpoint: serde_json::Value = serde_json::from_str(&cloud_endpoint_json)
         .map_err(|error| SharingError::InvalidJsonPayload(error.to_string()))?;
 
+    let parse_id = |id: &str| Uuid::parse_str(id).map_err(|_| SharingError::InvalidSharePackage);
+
     Ok(ReceivedShare {
-        share_id,
+        share_id: parse_id(&share_id)?,
         sender_contact_id,
         sender_public_key: X25519PublicKey::new(sender_public_key_bytes),
-        file_id,
+        file_id: parse_id(&file_id)?,
         file_name,
         file_key_wrapped,
         chunk_count: chunk_count as u32,
@@ -1122,18 +1118,15 @@ mod tests {
     /// Creates a sample `ReceivedShare` for testing.
     fn sample_received_share(marker: u8) -> crate::sharing::ReceivedShare {
         crate::sharing::ReceivedShare {
-            share_id: Uuid::new_v4().hyphenated().to_string(),
+            share_id: Uuid::new_v4(),
             sender_contact_id: None,
             sender_public_key: X25519PublicKey::new([marker; 32]),
-            file_id: Uuid::new_v4().hyphenated().to_string(),
+            file_id: Uuid::new_v4(),
             file_name: format!("shared-doc-{marker}.pdf"),
             file_key_wrapped: [marker; 72],
             chunk_count: 2,
             chunk_size: 4_194_304,
-            chunk_uuids: vec![
-                Uuid::new_v4().hyphenated().to_string(),
-                Uuid::new_v4().hyphenated().to_string(),
-            ],
+            chunk_uuids: vec![Uuid::new_v4(), Uuid::new_v4()],
             cloud_endpoint: serde_json::json!({"provider": "s3", "bucket": "test"}),
             expires_at: Some(1_800_000_000),
             imported_at: 1_700_000_000 + marker as i64,
@@ -1152,7 +1145,7 @@ mod tests {
             .expect("insert should succeed");
 
         let fetched = store
-            .get_received_share(&share.share_id)
+            .get_received_share(&share.share_id.to_string())
             .await
             .expect("get should succeed");
         assert_eq!(fetched.share_id, share.share_id);
@@ -1217,7 +1210,7 @@ mod tests {
             .expect("insert should succeed");
 
         let fetched = store
-            .get_received_share(&share.share_id)
+            .get_received_share(&share.share_id.to_string())
             .await
             .expect("get should succeed");
         assert_eq!(fetched.expires_at, None);

@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::crypto::{FileId, FileKey, KeyEncryptionKey, WrappedFileKey, unwrap_file_key};
@@ -43,9 +42,10 @@ impl<'a> ReceivedFiles<'a> {
             return Err(SharingError::FileTooLargeToOpen);
         }
         let file_key = self.file_key(&share)?;
-        let file = encrypted_file(&share, &file_key, self.staging_directory)?;
+        let blob_names = share.blob_names();
+        let file = encrypted_file(&share, &blob_names, &file_key, self.staging_directory)?;
 
-        let blobs = self.fetch(share_id).await?;
+        let blobs = self.fetch(&share, file.blob_length()).await?;
         let contents = file.decrypt_to_memory(None).await;
         remove_fetched_blobs(&blobs).await;
         contents.map_err(decryption_error)
@@ -62,9 +62,10 @@ impl<'a> ReceivedFiles<'a> {
     ) -> Result<ReceivedShare, SharingError> {
         let share = self.usable_share(share_id, now_unix_seconds).await?;
         let file_key = self.file_key(&share)?;
-        let file = encrypted_file(&share, &file_key, self.staging_directory)?;
+        let blob_names = share.blob_names();
+        let file = encrypted_file(&share, &blob_names, &file_key, self.staging_directory)?;
 
-        let blobs = self.fetch(share_id).await?;
+        let blobs = self.fetch(&share, file.blob_length()).await?;
         on_fetched();
         let saved = file.decrypt_to_file(destination, None).await;
         remove_fetched_blobs(&blobs).await;
@@ -88,17 +89,21 @@ impl<'a> ReceivedFiles<'a> {
     fn file_key(&self, share: &ReceivedShare) -> Result<FileKey, SharingError> {
         unwrap_file_key(
             &WrappedFileKey::new(share.file_key_wrapped),
-            &FileId::from_uuid(file_id_of(share)?),
+            &FileId::from_uuid(share.file_id),
             self.key_encryption_key,
         )
         .map_err(|_| SharingError::Backend("file key unwrap failed".to_owned()))
     }
 
     /// Downloads the encrypted chunks of a file, and lets go of the database.
-    async fn fetch(self, share_id: &str) -> Result<Vec<PathBuf>, SharingError> {
+    async fn fetch(
+        self,
+        share: &ReceivedShare,
+        blob_length: u64,
+    ) -> Result<Vec<PathBuf>, SharingError> {
         fetch_received_share_to_local(
-            share_id,
-            &*self.sharing_store,
+            share,
+            blob_length,
             self.cloud,
             self.staging_directory,
             self.rclone_binary_path,
@@ -110,12 +115,12 @@ impl<'a> ReceivedFiles<'a> {
 /// Describes the file. This also checks the sizes, before anything is fetched: they come from the sender, and
 /// decide how much memory is used.
 fn encrypted_file<'a>(
-    share: &'a ReceivedShare,
+    share: &ReceivedShare,
+    blob_names: &'a [String],
     file_key: &'a FileKey,
     staging_directory: &'a Path,
 ) -> Result<EncryptedFile<'a>, SharingError> {
-    let chunks = share
-        .chunk_uuids
+    let chunks = blob_names
         .iter()
         .map(|blob_name| EncryptedChunk {
             blob_name,
@@ -123,7 +128,7 @@ fn encrypted_file<'a>(
         })
         .collect();
     EncryptedFile::new(
-        file_id_of(share)?,
+        share.file_id,
         file_key,
         share.file_size(),
         u64::from(share.chunk_size),
@@ -131,10 +136,6 @@ fn encrypted_file<'a>(
         staging_directory,
     )
     .map_err(|_| SharingError::InvalidSharePackage)
-}
-
-fn file_id_of(share: &ReceivedShare) -> Result<Uuid, SharingError> {
-    Uuid::parse_str(&share.file_id).map_err(|_| SharingError::InvalidSharePackage)
 }
 
 /// Tells a problem with the files on this computer, such as a full disk, from a damaged file.

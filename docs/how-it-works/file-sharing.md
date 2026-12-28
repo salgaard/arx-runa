@@ -64,6 +64,8 @@ sequenceDiagram
 
 To let the recipient download the file, Arx Runa copies the encrypted blobs into a separate folder in your cloud storage, under `shared/<share_id>/`. The share package embeds scoped cloud credentials (inside the HPKE envelope) that allow the recipient to download from that folder — without accessing your main cloud account or vault. For B2 this is a scoped application key restricted to that prefix (read + write, so the recipient can also upload the receipt blob); for Google Drive it is a Service Account JSON with read permission on the shared folder.
 
+The recipient's app doesn't trust the package or the folder either, because anyone with their public key can make a package. It only accepts random identifiers (UUIDs) as identifiers, it uses the file name only as a suggestion when the file is saved, and it stops downloading a blob that is larger than the package says.
+
 The cloud sees ciphertext. The share package is the only thing that unlocks it, and the share package is only readable by the recipient.
 
 ## Snapshot semantics
@@ -122,7 +124,7 @@ Both uploads are best-effort and non-fatal: if they fail, the download still com
 
 ### How you check for receipts
 
-Arx Runa polls both prefixes using your own cloud credentials. For each blob found, it downloads and attempts `HPKE.Open` with your private key. Any blob it cannot open — because it is malformed or was not sealed to your key — is silently skipped.
+Arx Runa polls both prefixes using your own cloud credentials. For each blob found, it downloads and attempts `HPKE.Open` with your private key. Any blob it cannot open — because it is malformed or was not sealed to your key — is silently skipped. A blob that is much larger than a receipt is not downloaded, because the recipient can write anything there.
 
 A valid receipt's timestamp is range-checked: it must fall between when you created the share and five minutes into the future (to tolerate clock skew). The earliest valid timestamp across all blobs in each prefix is recorded separately as the download time and import time in your manifest.
 

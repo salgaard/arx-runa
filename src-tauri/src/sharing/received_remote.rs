@@ -10,6 +10,10 @@ use serde_json::Value;
 use crate::sharing::error::SharingError;
 use crate::storage::cloud::remote_path::validate_remote_root_component;
 
+/// rclone replaces `%(name)s` in its configuration with the value of `name`. A value that refers to itself can
+/// fill the memory.
+const REFERENCE_START: &str = "%(";
+
 /// Google Drive access requested for a received share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DriveScope {
@@ -76,6 +80,7 @@ pub(crate) fn drive_remote(
             .ok()
             .filter(Value::is_object)
             .and_then(|parsed| serde_json::to_string(&parsed).ok())
+            .filter(|service_account| !service_account.contains(REFERENCE_START))
             .ok_or(SharingError::InvalidSharePackage)?;
 
     Ok(ReceivedRemote {
@@ -114,12 +119,12 @@ fn text_field<'a>(endpoint: &'a Value, field: &str) -> Result<&'a str, SharingEr
 /// Returns an identifier or key that is safe as a single rclone configuration value.
 ///
 /// Only visible ASCII is allowed, so whitespace and line breaks are rejected. Quote
-/// characters are rejected because rclone's configuration parser gives them meaning.
+/// characters and references are rejected because rclone's configuration parser gives them meaning.
 fn credential_field<'a>(endpoint: &'a Value, field: &str) -> Result<&'a str, SharingError> {
     let value = text_field(endpoint, field)?;
     let is_allowed =
         |character: char| character.is_ascii_graphic() && !matches!(character, '"' | '\'' | '`');
-    if value.is_empty() || !value.chars().all(is_allowed) {
+    if value.is_empty() || !value.chars().all(is_allowed) || value.contains(REFERENCE_START) {
         return Err(SharingError::InvalidSharePackage);
     }
     Ok(value)
@@ -266,6 +271,34 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    /// rclone replaces `%(name)s` with another value of its configuration. A value that names itself twice grows
+    /// until the memory is full.
+    #[test]
+    fn test_credentials_reject_references_to_other_values() {
+        for field in ["key_id", "application_key"] {
+            let endpoint = with_field(b2_endpoint(), field, "%(key)s%(key)s");
+            assert!(is_rejected(b2_remote("test", &endpoint)), "{field}");
+            assert!(is_rejected(validate_received_endpoint(&endpoint)));
+        }
+        for (field, value) in [
+            ("folder_id", "%(root_folder_id)s"),
+            ("sa_credentials_json", r#"{ "client_email": "%(scope)s" }"#),
+            (
+                "sa_credentials_json",
+                r#"{ "client_email": "\u0025(scope)s" }"#,
+            ),
+        ] {
+            let endpoint = with_field(drive_endpoint(), field, value);
+            let remote = drive_remote("test", DriveScope::ReadOnly, &endpoint);
+            assert!(is_rejected(remote), "{field}: {value}");
+        }
+
+        // Real service accounts have such an address.
+        let address = r#"{ "client_x509_cert_url": "https://example.com/sa%40example.com" }"#;
+        let endpoint = with_field(drive_endpoint(), "sa_credentials_json", address);
+        assert!(drive_remote("test", DriveScope::ReadOnly, &endpoint).is_ok());
     }
 
     #[test]

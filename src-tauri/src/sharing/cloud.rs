@@ -18,12 +18,14 @@ use crate::crypto::{
 use crate::sharing::error::SharingError;
 use crate::sharing::packages::create_share_package;
 use crate::sharing::received_remote::{DriveScope, ReceivedRemote, b2_remote, drive_remote};
-use crate::sharing::store::{FileShareSnapshot, ShareRecord, SharingStore};
+use crate::sharing::store::{FileShareSnapshot, ReceivedShare, ShareRecord, SharingStore};
 use crate::sharing::types::ContactId;
 use crate::storage::CloudTransport;
-use crate::storage::cloud::CloudTransportError;
+use crate::storage::cloud::destination_session::TemporaryRcloneConfig;
+use crate::storage::cloud::{CloudTransportError, RcloneTransport};
 use crate::storage::metadata_store::MetadataStore;
 use crate::storage::pipeline::{decrypt_epoch_file_to_memory, decrypt_file_to_memory};
+use crate::storage::staging::{ensure_staging_directory, write_owner_only};
 use crate::storage::types::{ChunkRecord, NodeType};
 
 /// Output of a successful [`create_share`] call.
@@ -376,199 +378,107 @@ async fn ensure_vault_blobs_local(
     Ok(())
 }
 
-/// Writes a temporary rclone conf and builds an `RcloneTransport` for a B2 shared download.
-async fn build_b2_share_transport(
-    bin: &Path,
-    endpoint: &serde_json::Value,
-    conf_path: &Path,
-) -> Result<crate::storage::cloud::RcloneTransport, SharingError> {
-    let remote = b2_remote("arxshare-dl", endpoint)?;
-    write_share_download_config(bin, conf_path, remote).await
+/// A connection to the cloud of a sender, with the login from the share package.
+struct SenderCloud {
+    transport: RcloneTransport,
+    /// The file with the login, which is deleted when the connection is dropped.
+    _config: TemporaryRcloneConfig,
 }
 
-/// Writes a temporary rclone conf and builds an `RcloneTransport` for a Google Drive shared download.
-async fn build_gdrive_share_transport(
-    bin: &Path,
-    endpoint: &serde_json::Value,
-    conf_path: &Path,
-) -> Result<crate::storage::cloud::RcloneTransport, SharingError> {
-    let remote = drive_remote("arxshare-gdl", DriveScope::ReadOnly, endpoint)?;
-    write_share_download_config(bin, conf_path, remote).await
+impl SenderCloud {
+    async fn connect(
+        rclone_binary_path: PathBuf,
+        remote: ReceivedRemote,
+    ) -> Result<Self, SharingError> {
+        let config = TemporaryRcloneConfig::create()
+            .await
+            .map_err(|error| SharingError::FileSystem(error.to_string()))?;
+        write_owner_only(&config.path(), remote.config.as_bytes())
+            .await
+            .map_err(|error| SharingError::FileSystem(error.to_string()))?;
+        Ok(Self {
+            transport: RcloneTransport::new_for_share_download(
+                rclone_binary_path,
+                config.path(),
+                remote.root,
+            ),
+            _config: config,
+        })
+    }
 }
 
-/// Writes the rclone conf of a validated remote and returns a transport that uses it.
-async fn write_share_download_config(
-    bin: &Path,
-    conf_path: &Path,
-    remote: ReceivedRemote,
-) -> Result<crate::storage::cloud::RcloneTransport, SharingError> {
-    tokio::fs::write(conf_path, remote.config.as_bytes())
-        .await
-        .map_err(|e| SharingError::CloudOperation(format!("temp conf write failed: {e}")))?;
-
-    Ok(
-        crate::storage::cloud::RcloneTransport::new_for_share_download(
-            bin.to_path_buf(),
-            conf_path.to_path_buf(),
-            remote.root,
-        ),
-    )
-}
-
-/// Fetches the encrypted chunk blobs for a received share into the local
+/// Fetches the encrypted chunk blobs of a received share into the local
 /// staging directory so the caller can decrypt them for preview or export.
 ///
 /// Blobs are stored in the staging directory as `<blob_name>.blob`.
 /// The function does not decrypt the data: [`crate::sharing::ReceivedFiles`] does that.
 ///
+/// `blob_length` is the size that every chunk must have. The sender's cloud can hold anything, so a larger one
+/// is refused before it fills the disk.
+///
 /// Returns the list of local staging paths (one per chunk). The caller removes them with
 /// [`remove_fetched_blobs`].
-///
-/// # Path prefix validation
-///
-/// `cloud_endpoint.path_prefix` is read from the share row and validated to be non-empty.
-/// It is then prepended to each chunk UUID to construct the remote blob path.
-/// The path_prefix must follow the standard share namespace pattern: `shared/<file_share_id>/`.
 pub(crate) async fn fetch_received_share_to_local(
-    share_id: &str,
-    sharing_store: &dyn SharingStore,
+    share: &ReceivedShare,
+    blob_length: u64,
     cloud: &dyn CloudTransport,
     staging_directory: &Path,
-    rclone_binary_path: Option<std::path::PathBuf>,
+    rclone_binary_path: Option<PathBuf>,
 ) -> Result<Vec<PathBuf>, SharingError> {
-    let received_share = sharing_store.get_received_share(share_id).await?;
-
-    // Ensure the staging directory exists before writing the rclone conf file or
-    // receiving any blob downloads into it.
-    crate::storage::staging::ensure_staging_directory(staging_directory)
+    ensure_staging_directory(staging_directory)
         .await
         .map_err(|e| SharingError::CloudOperation(format!("staging directory: {e}")))?;
 
-    // Determine the provider from the embedded share credentials.
-    let provider = received_share
-        .cloud_endpoint
-        .get("provider")
-        .and_then(|v| v.as_str());
-    let conf_path = staging_directory.join(format!("dl-{share_id}.conf"));
-
-    // If the share has embedded B2 scoped credentials, build a temporary rclone
-    // transport so the download bypasses the vault owner's own cloud config.
-    let b2_transport: Option<crate::storage::cloud::RcloneTransport> =
-        if let (Some(bin), Some("b2")) = (rclone_binary_path.as_deref(), provider) {
-            Some(build_b2_share_transport(bin, &received_share.cloud_endpoint, &conf_path).await?)
-        } else {
-            None
-        };
-
-    // If the share has embedded Google Drive Service Account credentials, build a
-    // temporary rclone transport using the SA JSON and the pre-permissioned folder ID.
-    let drive_transport: Option<crate::storage::cloud::RcloneTransport> =
-        if let (Some(bin), Some("drive")) = (rclone_binary_path.as_deref(), provider) {
-            Some(
-                build_gdrive_share_transport(bin, &received_share.cloud_endpoint, &conf_path)
-                    .await?,
-            )
-        } else {
-            None
-        };
-
-    // If no scoped transport was built and the share has no provider field, the
-    // sender did not embed credentials.  Using the recipient's own transport would
-    // target the wrong bucket and silently produce nothing.
-    let has_scoped_transport = b2_transport.is_some() || drive_transport.is_some();
-    if !has_scoped_transport && provider.is_none() {
-        return Err(SharingError::CloudOperation(
-            "share download requires sender cloud credentials; \
-             only Backblaze B2 and Google Drive shares support cross-user download"
-                .into(),
-        ));
-    }
-
-    let effective_cloud: &dyn CloudTransport = match (&b2_transport, &drive_transport) {
-        (Some(t), _) | (_, Some(t)) => t,
-        _ => cloud,
+    let endpoint = &share.cloud_endpoint;
+    let text_field = |name: &str| endpoint.get(name).and_then(|value| value.as_str());
+    let remote = match text_field("provider") {
+        Some("b2") => Some(b2_remote("arxshare-dl", endpoint)?),
+        Some("drive") => Some(drive_remote(
+            "arxshare-gdl",
+            DriveScope::ReadOnly,
+            endpoint,
+        )?),
+        Some(_) => None,
+        // The sender did not embed credentials. Using the recipient's own transport would
+        // target the wrong bucket and silently produce nothing.
+        None => {
+            return Err(SharingError::CloudOperation(
+                "share download requires sender cloud credentials; \
+                 only Backblaze B2 and Google Drive shares support cross-user download"
+                    .into(),
+            ));
+        }
+    };
+    let sender_cloud = match (rclone_binary_path, remote) {
+        (Some(binary_path), Some(remote)) => Some(SenderCloud::connect(binary_path, remote).await?),
+        _ => None,
+    };
+    let (cloud, folder): (&dyn CloudTransport, &str) = match &sender_cloud {
+        // Its root is the folder of the share, so the blobs lie directly in it.
+        Some(sender_cloud) => (&sender_cloud.transport, ""),
+        None => {
+            let folder = text_field("path_prefix").filter(|folder| !folder.is_empty());
+            (cloud, folder.ok_or(SharingError::InvalidSharePackage)?)
+        }
     };
 
-    let path_prefix = received_share
-        .cloud_endpoint
-        .get("path_prefix")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
     let mut local_paths: Vec<PathBuf> = Vec::new();
-
-    for (i, chunk_uuid) in received_share.chunk_uuids.iter().enumerate() {
-        if !is_uuid_v4_str(chunk_uuid) {
+    for (index, blob_name) in share.blob_names().iter().enumerate() {
+        let local_path = staging_directory.join(format!("{blob_name}.blob"));
+        local_paths.push(local_path.clone());
+        let remote_path = format!("{folder}{blob_name}.blob");
+        let fetched = cloud
+            .download_blob_up_to(&remote_path, &local_path, blob_length)
+            .await;
+        if let Err(error) = fetched {
             remove_fetched_blobs(&local_paths).await;
-            if has_scoped_transport {
-                let _ = tokio::fs::remove_file(&conf_path).await;
-            }
-            return Err(SharingError::InvalidSharePackage);
-        }
-
-        let local_path = staging_directory.join(format!("{}.blob", chunk_uuid));
-
-        if !local_path.starts_with(staging_directory) {
-            remove_fetched_blobs(&local_paths).await;
-            return Err(SharingError::InvalidSharePackage);
-        }
-
-        // Scoped transports (B2 and Drive) bake the path_prefix into their
-        // remote root, so blobs are addressed as bare UUIDs relative to that root.
-        let remote_path = if has_scoped_transport {
-            format!("{chunk_uuid}.blob")
-        } else {
-            if path_prefix.is_empty() {
-                remove_fetched_blobs(&local_paths).await;
-                return Err(SharingError::InvalidSharePackage);
-            }
-            format!("{path_prefix}{chunk_uuid}.blob")
-        };
-
-        if let Err(transport_err) = effective_cloud
-            .download_blob(&remote_path, &local_path)
-            .await
-        {
-            remove_fetched_blobs(&local_paths).await;
-            if has_scoped_transport {
-                let _ = tokio::fs::remove_file(&conf_path).await;
-            }
             return Err(SharingError::CloudOperation(format!(
-                "download failed (chunk {}): {}",
-                i, transport_err
+                "download failed (chunk {index}): {error}"
             )));
         }
-
-        // Guard against rclone reporting success (exit 0) without writing the
-        // blob file.  Without this check the missing file would only be
-        // discovered later as a cryptic "decrypt failed: file not found" error.
-        if !tokio::fs::try_exists(&local_path).await.unwrap_or(false) {
-            remove_fetched_blobs(&local_paths).await;
-            if has_scoped_transport {
-                let _ = tokio::fs::remove_file(&conf_path).await;
-            }
-            return Err(SharingError::CloudOperation(format!(
-                "blob not written by transport after reporting success (chunk {})",
-                i
-            )));
-        }
-
-        local_paths.push(local_path);
-    }
-
-    // Clean up temp rclone conf after successful download.
-    if has_scoped_transport {
-        let _ = tokio::fs::remove_file(&conf_path).await;
     }
 
     Ok(local_paths)
-}
-
-/// Returns `true` if `s` is a valid hyphenated UUID v4 string.
-fn is_uuid_v4_str(s: &str) -> bool {
-    Uuid::parse_str(s)
-        .map(|u| u.get_version_num() == 4)
-        .unwrap_or(false)
 }
 
 /// Removes the encrypted chunks that [`fetch_received_share_to_local`] has fetched, as far as possible.
@@ -580,295 +490,89 @@ pub(crate) async fn remove_fetched_blobs(paths: &[PathBuf]) {
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
+    use serde_json::json;
 
     use super::*;
-    use crate::sharing::store::{Contact, ReceivedShare, ShareRecord, SharingStore};
-    use crate::sharing::types::{ContactId, X25519PublicKey};
+    use crate::sharing::types::X25519PublicKey;
     use crate::storage::cloud::mock::MockCloudTransport;
 
-    /// Minimal `SharingStore` mock that returns a fixed `ReceivedShare`.
-    struct MockSharingStoreForFetch {
-        received_share: ReceivedShare,
-    }
+    const BLOB_LENGTH: u64 = 4096 + 40;
 
-    #[async_trait]
-    impl SharingStore for MockSharingStoreForFetch {
-        async fn get_own_public_key(&self) -> Result<X25519PublicKey, SharingError> {
-            unimplemented!()
-        }
-
-        async fn insert_contact(&self, _contact: &Contact) -> Result<(), SharingError> {
-            unimplemented!()
-        }
-
-        async fn get_contact(&self, _contact_id: ContactId) -> Result<Contact, SharingError> {
-            unimplemented!()
-        }
-
-        async fn list_contacts(&self) -> Result<Vec<Contact>, SharingError> {
-            unimplemented!()
-        }
-
-        async fn delete_contact(&self, _contact_id: ContactId) -> Result<(), SharingError> {
-            unimplemented!()
-        }
-
-        async fn insert_received_share(&self, _row: &ReceivedShare) -> Result<(), SharingError> {
-            unimplemented!()
-        }
-
-        async fn get_received_share(&self, _share_id: &str) -> Result<ReceivedShare, SharingError> {
-            Ok(self.received_share.clone())
-        }
-
-        async fn list_received_shares(&self) -> Result<Vec<ReceivedShare>, SharingError> {
-            unimplemented!()
-        }
-
-        async fn insert_share(&self, _share: &ShareRecord) -> Result<(), SharingError> {
-            unimplemented!()
-        }
-
-        async fn get_share(&self, _share_id: &str) -> Result<ShareRecord, SharingError> {
-            unimplemented!()
-        }
-
-        async fn list_shares_by_file(
-            &self,
-            _file_id: &str,
-        ) -> Result<Vec<ShareRecord>, SharingError> {
-            unimplemented!()
-        }
-
-        async fn list_active_shares_by_file(
-            &self,
-            _file_id: &str,
-        ) -> Result<Vec<ShareRecord>, SharingError> {
-            unimplemented!()
-        }
-
-        async fn list_active_shares_by_file_share_id(
-            &self,
-            _file_share_id: &str,
-        ) -> Result<Vec<ShareRecord>, SharingError> {
-            unimplemented!()
-        }
-
-        async fn set_share_revoked_at(
-            &self,
-            _share_id: &str,
-            _revoked_at: i64,
-        ) -> Result<(), SharingError> {
-            unimplemented!()
-        }
-
-        async fn insert_file_share(
-            &self,
-            _snapshot: &crate::sharing::FileShareSnapshot,
-        ) -> Result<(), SharingError> {
-            unimplemented!()
-        }
-
-        async fn get_file_share(
-            &self,
-            _file_share_id: &str,
-        ) -> Result<Option<crate::sharing::FileShareSnapshot>, SharingError> {
-            unimplemented!()
-        }
-
-        async fn delete_file_share(&self, _file_share_id: &str) -> Result<(), SharingError> {
-            unimplemented!()
+    fn received_share(cloud_endpoint: serde_json::Value) -> ReceivedShare {
+        ReceivedShare {
+            share_id: Uuid::new_v4(),
+            sender_contact_id: None,
+            sender_public_key: X25519PublicKey::new([0u8; 32]),
+            file_id: Uuid::new_v4(),
+            file_name: "test.txt".to_owned(),
+            file_key_wrapped: [0u8; 72],
+            chunk_count: 1,
+            chunk_size: 4096,
+            chunk_uuids: vec![Uuid::new_v4()],
+            cloud_endpoint,
+            expires_at: None,
+            imported_at: 0,
         }
     }
 
-    /// Verifies that `is_uuid_v4_str` returns `true` for a freshly generated UUID v4.
-    #[test]
-    fn test_is_uuid_v4_str_accepts_valid_v4() {
-        let uuid_v4 = Uuid::new_v4().hyphenated().to_string();
-        assert!(is_uuid_v4_str(&uuid_v4));
-    }
-
-    /// Verifies that `is_uuid_v4_str` returns `false` for arbitrary strings and
-    /// non-v4 UUID strings.
-    #[test]
-    fn test_is_uuid_v4_str_rejects_non_v4() {
-        assert!(!is_uuid_v4_str("not-a-uuid"));
-        assert!(!is_uuid_v4_str("shared-copy-1234"));
-        // RFC 4122 name-based (v5) UUID
-        assert!(!is_uuid_v4_str("6ba7b810-9dad-11d1-80b4-00c04fd430c8"));
-        // All-zeros UUID (version 0)
-        assert!(!is_uuid_v4_str("00000000-0000-0000-0000-000000000000"));
-    }
-
-    /// Verifies that `fetch_received_share_to_local` rejects a path-traversal
-    /// chunk UUID before any cloud download is attempted.
+    /// Verifies that a share needs a login and a folder before anything is fetched.
     #[tokio::test]
-    async fn test_fetch_validates_chunk_uuid_rejects_path_traversal() {
-        let store = MockSharingStoreForFetch {
-            received_share: ReceivedShare {
-                share_id: "share-1".to_owned(),
-                sender_contact_id: None,
-                sender_public_key: X25519PublicKey::new([0u8; 32]),
-                file_id: Uuid::new_v4().hyphenated().to_string(),
-                file_name: "test.txt".to_owned(),
-                file_key_wrapped: [0u8; 72],
-                chunk_count: 1,
-                chunk_size: 4096,
-                chunk_uuids: vec!["../../../etc/passwd".to_owned()],
-                cloud_endpoint: serde_json::json!({
-                    "provider": "webdav",
-                    "path_prefix": "shared/test/"
-                }),
-                expires_at: None,
-                imported_at: 0,
-            },
-        };
-        let cloud = MockCloudTransport::new();
-        let staging = std::path::Path::new("/tmp/staging");
+    async fn test_fetch_refuses_a_share_without_login_or_folder() {
+        for (cloud_endpoint, expected) in [
+            (json!({ "provider": "mock" }), "invalid share package"),
+            (
+                json!({ "provider": "mock", "path_prefix": "" }),
+                "invalid share package",
+            ),
+            (
+                json!({ "path_prefix": "shared/a/" }),
+                "sender cloud credentials",
+            ),
+            // The share is fine, but its chunk isn't in the cloud.
+            (
+                json!({ "provider": "mock", "path_prefix": "shared/a/" }),
+                "download failed (chunk 0)",
+            ),
+        ] {
+            let staging = tempfile::tempdir().unwrap();
+            let share = received_share(cloud_endpoint);
+            let cloud = MockCloudTransport::new();
 
-        let result = fetch_received_share_to_local("share-1", &store, &cloud, staging, None).await;
+            let result =
+                fetch_received_share_to_local(&share, BLOB_LENGTH, &cloud, staging.path(), None)
+                    .await;
 
-        assert!(
-            matches!(result, Err(SharingError::InvalidSharePackage)),
-            "expected InvalidSharePackage, got {result:?}"
-        );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error} instead of {expected}");
+        }
     }
 
-    /// Verifies that `fetch_received_share_to_local` rejects a received share
-    /// with a missing path_prefix in the cloud_endpoint.
+    /// Verifies that chunks which were already fetched don't stay when a later one is refused.
     #[tokio::test]
-    async fn test_fetch_rejects_missing_path_prefix() {
-        let store = MockSharingStoreForFetch {
-            received_share: ReceivedShare {
-                share_id: "share-2".to_owned(),
-                sender_contact_id: None,
-                sender_public_key: X25519PublicKey::new([0u8; 32]),
-                file_id: Uuid::new_v4().hyphenated().to_string(),
-                file_name: "test.txt".to_owned(),
-                file_key_wrapped: [0u8; 72],
-                chunk_count: 1,
-                chunk_size: 4096,
-                chunk_uuids: vec![Uuid::new_v4().hyphenated().to_string()],
-                // provider present so credentials guard passes; path_prefix absent triggers InvalidSharePackage
-                cloud_endpoint: serde_json::json!({ "provider": "webdav" }),
-                expires_at: None,
-                imported_at: 0,
-            },
-        };
+    async fn test_fetch_removes_the_first_chunk_when_the_second_is_too_large() {
+        let staging = tempfile::tempdir().unwrap();
         let cloud = MockCloudTransport::new();
-        let staging = std::path::Path::new("/tmp/staging");
+        let mut share = received_share(json!({ "provider": "mock", "path_prefix": "shared/a/" }));
+        share.chunk_uuids = vec![Uuid::new_v4(), Uuid::new_v4()];
+        let source = staging.path().join("source");
+        for (name, length) in share
+            .blob_names()
+            .iter()
+            .zip([BLOB_LENGTH, BLOB_LENGTH + 1])
+        {
+            std::fs::write(&source, vec![0u8; length as usize]).unwrap();
+            let remote_path = format!("shared/a/{name}.blob");
+            cloud.upload_blob(&source, &remote_path).await.unwrap();
+        }
 
-        let result = fetch_received_share_to_local("share-2", &store, &cloud, staging, None).await;
+        let result =
+            fetch_received_share_to_local(&share, BLOB_LENGTH, &cloud, staging.path(), None).await;
 
-        assert!(
-            matches!(result, Err(SharingError::InvalidSharePackage)),
-            "expected InvalidSharePackage for missing path_prefix, got {result:?}"
-        );
-    }
-
-    /// Verifies that `fetch_received_share_to_local` rejects a received share
-    /// with an empty string path_prefix in the cloud_endpoint.
-    #[tokio::test]
-    async fn test_fetch_rejects_empty_path_prefix() {
-        let store = MockSharingStoreForFetch {
-            received_share: ReceivedShare {
-                share_id: "share-3".to_owned(),
-                sender_contact_id: None,
-                sender_public_key: X25519PublicKey::new([0u8; 32]),
-                file_id: Uuid::new_v4().hyphenated().to_string(),
-                file_name: "test.txt".to_owned(),
-                file_key_wrapped: [0u8; 72],
-                chunk_count: 1,
-                chunk_size: 4096,
-                chunk_uuids: vec![Uuid::new_v4().hyphenated().to_string()],
-                cloud_endpoint: serde_json::json!({ "provider": "webdav", "path_prefix": "" }),
-                expires_at: None,
-                imported_at: 0,
-            },
-        };
-        let cloud = MockCloudTransport::new();
-        let staging = std::path::Path::new("/tmp/staging");
-
-        let result = fetch_received_share_to_local("share-3", &store, &cloud, staging, None).await;
-
-        assert!(
-            matches!(result, Err(SharingError::InvalidSharePackage)),
-            "expected InvalidSharePackage for empty path_prefix, got {result:?}"
-        );
-    }
-
-    /// Verifies that `fetch_received_share_to_local` accepts a valid path_prefix
-    /// and continues to validate other share fields (chunk UUIDs, etc).
-    #[tokio::test]
-    async fn test_fetch_accepts_valid_path_prefix() {
-        let valid_chunk_uuid = Uuid::new_v4().hyphenated().to_string();
-        let store = MockSharingStoreForFetch {
-            received_share: ReceivedShare {
-                share_id: "share-4".to_owned(),
-                sender_contact_id: None,
-                sender_public_key: X25519PublicKey::new([0u8; 32]),
-                file_id: Uuid::new_v4().hyphenated().to_string(),
-                file_name: "test.txt".to_owned(),
-                file_key_wrapped: [0u8; 72],
-                chunk_count: 1,
-                chunk_size: 4096,
-                chunk_uuids: vec![valid_chunk_uuid.clone()],
-                // provider present (non-B2) so the no-credentials early-return is skipped
-                cloud_endpoint: serde_json::json!({
-                    "provider": "webdav",
-                    "path_prefix": "shared/file-share-id-123/"
-                }),
-                expires_at: None,
-                imported_at: 0,
-            },
-        };
-        let cloud = MockCloudTransport::new();
-        let staging = std::path::Path::new("/tmp/staging");
-
-        let result = fetch_received_share_to_local("share-4", &store, &cloud, staging, None).await;
-
-        // MockCloudTransport has no blobs so the download fails, but path_prefix
-        // validation passed and the no-credentials guard was not triggered.
-        assert!(
-            matches!(result, Err(SharingError::CloudOperation(_))),
-            "expected CloudOperation error (blob not found), got {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_fetch_rejects_share_without_provider_credentials() {
-        let store = MockSharingStoreForFetch {
-            received_share: ReceivedShare {
-                share_id: "share-5".to_owned(),
-                sender_contact_id: None,
-                sender_public_key: X25519PublicKey::new([0u8; 32]),
-                file_id: Uuid::new_v4().hyphenated().to_string(),
-                file_name: "test.txt".to_owned(),
-                file_key_wrapped: [0u8; 72],
-                chunk_count: 1,
-                chunk_size: 4096,
-                chunk_uuids: vec![Uuid::new_v4().hyphenated().to_string()],
-                // Only path_prefix stored — sender used a non-B2 backend and
-                // generate_share_credentials returned None.
-                cloud_endpoint: serde_json::json!({ "path_prefix": "shared/file-share-id-456/" }),
-                expires_at: None,
-                imported_at: 0,
-            },
-        };
-        let cloud = MockCloudTransport::new();
-        let staging = std::path::Path::new("/tmp/staging");
-
-        let result = fetch_received_share_to_local("share-5", &store, &cloud, staging, None).await;
-
-        match result {
-            Err(SharingError::CloudOperation(msg)) => {
-                assert!(
-                    msg.contains("sender cloud credentials"),
-                    "expected credentials error, got: {msg}"
-                );
-            }
-            other => panic!("expected CloudOperation(credentials), got {other:?}"),
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("chunk 1"), "{error}");
+        assert!(error.contains("larger than allowed"), "{error}");
+        for name in share.blob_names() {
+            assert!(!staging.path().join(format!("{name}.blob")).exists());
         }
     }
 }
