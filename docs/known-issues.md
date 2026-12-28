@@ -18,83 +18,83 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 ## Overview
 
-The most important issues are first, both the groups and the issues in each group.
+The most important issues are first, both the groups and the issues in each group. Two things count: how bad it is, and how many people would meet it. It doesn't matter if it is a bug or a security problem. Some have to wait for another issue or a review, also when they are important. The list says so.
 
-### Can lose files or access, or leave an old password working
+### Can lose files or access, or let the wrong person in
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
 | 91 | Trial: sync without overwriting files, on real clouds | Not tried | Medium |
 | 94 | A vault key of its own, in keyrings that are never overwritten | Read | Large |
 | 95 | Lists of files that are never overwritten, and one way to merge them | Read | Large |
-| 49 | Backup copies keep the old password until the next sync (94 will solve it) | Read | Medium |
 | 5 | "Pull & Sync" throws away local changes (95 will solve it) | Read | Large |
+| 2 | After a password change, other devices must fetch the vault again (94 and 95 will solve it) | Read | Large |
+| 15 | Some points that aren't described here | Read | Medium |
+| 64 | Revoked and expired shares can stay open | Read | Medium |
+| 6 | Key file vaults can't be managed from Settings after unlocking | Tested | Small |
 | 4 | Shared files stop working after a new password, new key file or recovery (94 will solve it) | Tested | Medium |
+| 49 | Backup copies keep the old password until the next sync (94 will solve it) | Read | Medium |
+| 57 | The OneDrive login stops working after about 90 days (waits for its review) | Read | Medium |
 | 54 | A file added during "Pull & Sync" can disappear (95 will solve it) | Read | Medium |
 | 84 | A full disk during "Pull & Sync" can damage the vault's database (95 will solve it) | Read | Small |
-
-### Doesn't work as it should
-
-| No. | Issue | How sure | Size |
-|-----|-------|----------|------|
-| 6 | Key file vaults can't be managed from Settings after unlocking | Tested | Small |
-| 58 | The automatic lock stops a long sync (waits for its review) | Read | Medium |
-| 57 | The OneDrive login stops working after about 90 days (waits for its review) | Read | Medium |
-| 2 | After a password change, other devices must fetch the vault again (94 and 95 will solve it) | Read | Large |
-| 70 | Dropped files can end up in another vault (waits for its review) | Read | Small |
-| 52 | A fetched vault doesn't use the storage you chose (95 will solve it) | Read | Medium |
 | 101 | A vault with a damaged database can't be fetched again | Read | Small |
-| 102 | Unlocking says "Invalid credentials" while another program uses the vault | Read | Small |
-| 103 | Deleting a vault says that it worked, also when files stay behind | Read | Small |
-| 72 | A backup to a drive that isn't mounted lands on the computer's own disk | Partly tested | Small |
-| 78 | A new backup says "In sync" before anything was copied to it | Partly tested | Small |
-| 99 | Files in a backup that keeps deleted files can't be opened | Read | Medium |
-| 79 | Errors on the Settings page can appear out of sight | Tested | Small |
-| 80 | A recovery says that it worked, also if the cloud refused the vault (94 will solve it) | Read | Small |
-| 39 | A vault can be created without choosing a folder | Tested | Small |
-| 76 | Inside a folder, the path shows an ID instead of the folder's name | Tested | Small |
-| 109 | An empty shared file arrives as a file full of zeros | Tested | Small |
-| 68 | The upload window can stay open after an upload | Read | Small |
-| 74 | HDR photos lose their HDR effect | Read | Medium |
-| 41 | Starting the app twice removes the first one's cloud login (waits for its review) | Read | Small |
-| 44 | OneDrive still depends on rclone's shared login | Read | Medium |
-| 63 | The "click here to authorize" link does nothing | Partly tested | Small |
-| 8 | Key files aren't detected on macOS | Read | Medium |
-| 50 | Key files aren't detected on a new device | Read | Small |
-| 46 | Three cloud steps haven't been tried on a real cloud | Not tried | Small |
-| 9 | Large photos are read into memory all at once | Read | Small |
-| 73 | A locked vault can still warn that it will lock soon (waits for its review) | Read | Small |
-| 82 | Very large vaults may not be backed up | Not tried | Small |
-| 88 | Deleting many files makes the next sync very slow (waits for its review) | Read | Small |
 
-### Security and privacy
+### Breaks something that people rely on, or weakens the protection
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 64 | Revoked and expired shares can stay open | Read | Medium |
-| 15 | Some points that aren't described here | Read | Medium |
-| 59 | Removing the USB drive doesn't lock the vault (waits for its review) | Read | Small |
-| 66 | Sleep doesn't lock the vault, and memory can end up on disk (waits for its review) | Read | Medium |
+| 58 | The automatic lock stops a long sync (waits for its review) | Read | Medium |
+| 39 | A vault can be created without choosing a folder | Tested | Small |
+| 78 | A new backup says "In sync" before anything was copied to it | Partly tested | Small |
+| 52 | A fetched vault doesn't use the storage you chose (95 will solve it) | Read | Medium |
 | 60 | Cloud logins can stay on disk after a crash (waits for its review) | Read | Medium |
-| 111 | Copies of the keys aren't protected against being written to disk | Read | Medium |
-| 113 | A crash dump can have the keys and decrypted files | Read | Small |
-| 85 | Old lists of files can stay on disk after a crash (95 will solve it) | Read | Small |
-| 38 | Weak password settings from the cloud give no warning | Read | Small |
-| 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
-| 107 | Nothing says that a login can't delete old lists | Read | Small |
-| 108 | Old lists go to the trash of other providers, such as Mega | Read | Small |
-| 23 | An old copy in the cloud isn't noticed (95 will solve it) | Read | Medium |
+| 66 | Sleep doesn't lock the vault, and memory can end up on disk (waits for its review) | Read | Medium |
+| 99 | Files in a backup that keeps deleted files can't be opened | Read | Medium |
+| 74 | HDR photos lose their HDR effect | Read | Medium |
+| 70 | Dropped files can end up in another vault (waits for its review) | Read | Small |
+| 24 | Videos, HEIC and TIFF files keep their metadata | Read | Medium |
 | 65 | You can't see who a shared file is from | Read | Medium |
 | 19 | Contact fingerprints are short and can't be marked as verified | Read | Medium |
+| 59 | Removing the USB drive doesn't lock the vault (waits for its review) | Read | Small |
+| 41 | Starting the app twice removes the first one's cloud login (waits for its review) | Read | Small |
+| 44 | OneDrive still depends on rclone's shared login | Read | Medium |
+| 72 | A backup to a drive that isn't mounted lands on the computer's own disk (94 will solve it) | Partly tested | Small |
+| 103 | Deleting a vault says that it worked, also when files stay behind | Read | Small |
+| 102 | Unlocking says "Invalid credentials" while another program uses the vault | Read | Small |
+| 80 | A recovery says that it worked, also if the cloud refused the vault (94 will solve it) | Read | Small |
+| 18 | `rclone.conf` is on disk while the vault is open (waits for its review) | Read | Large |
+| 111 | Copies of the keys aren't protected against being written to disk (waits for its review) | Read | Medium |
+| 113 | A crash dump can have the keys and decrypted files | Read | Small |
+| 79 | Errors on the Settings page can appear out of sight | Tested | Small |
+| 46 | Three cloud steps haven't been tried on a real cloud | Not tried | Small |
+| 88 | Deleting many files makes the next sync very slow (waits for its review) | Read | Small |
+| 76 | Inside a folder, the path shows an ID instead of the folder's name | Tested | Small |
+| 107 | Nothing says that a login can't delete old lists | Read | Small |
 | 98 | Sharing from Backblaze B2 needs a key for the whole account | Read | Small |
-| 24 | Videos, HEIC and TIFF files keep their metadata | Read | Medium |
+
+### Small or rare
+
+| No. | Issue | How sure | Size |
+|-----|-------|----------|------|
+| 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
+| 8 | Key files aren't detected on macOS | Read | Medium |
+| 50 | Key files aren't detected on a new device | Read | Small |
+| 68 | The upload window can stay open after an upload | Read | Small |
+| 109 | An empty shared file arrives as a file full of zeros | Tested | Small |
+| 63 | The "click here to authorize" link does nothing | Partly tested | Small |
+| 38 | Weak password settings from the cloud give no warning | Read | Small |
 | 69 | Data after the picture in a photo is kept | Read | Small |
 | 75 | Some damaged JPEG files keep their metadata without a warning | Read | Small |
-| 71 | File names can show on the lock screen after "Pull & Sync" (95 will solve it) | Read | Small |
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
-| 18 | `rclone.conf` is on disk while the vault is open (waits for its review) | Read | Large |
+| 85 | Old lists of files can stay on disk after a crash (95 will solve it) | Read | Small |
+| 23 | An old copy in the cloud isn't noticed (95 will solve it) | Read | Medium |
+| 108 | Old lists go to the trash of other providers, such as Mega | Read | Small |
+| 71 | File names can show on the lock screen after "Pull & Sync" (95 will solve it) | Read | Small |
 | 22 | The cloud can see the tier and the recovery method | Read | Medium |
 | 21 | Argon2id only uses one processor core | Read | Small |
+| 73 | A locked vault can still warn that it will lock soon (waits for its review) | Read | Small |
+| 82 | Very large vaults may not be backed up | Not tried | Small |
+| 9 | Large photos are read into memory all at once | Read | Small |
 
 ### Harmless today
 
@@ -105,10 +105,10 @@ The most important issues are first, both the groups and the issues in each grou
 | 106 | On GitHub, no test runs the real rclone | Read | Small |
 | 90 | A library used on Linux has a known security problem | Read | Small |
 | 87 | Encrypted leftovers can stay in the cloud (95 will solve it) | Read | Medium |
+| 105 | Opening the database hashes a key that is already strong (94 will solve it) | Tested | Small |
 | 12 | The database allows more than one primary destination | Read | Small |
 | 20 | The commitment in share packages differs from the paper | Read | Small |
 | 25 | One error type sends its text straight to the window | Read | Small |
-| 105 | Opening the database hashes a key that is already strong (94 will solve it) | Tested | Small |
 | 10 | Clean-up after a failed photo upload isn't waited for | Read | Small |
 | 67 | A key file that couldn't be written completely is left behind | Read | Small |
 | 112 | A new key file is left behind when a key change fails early | Read | Small |
@@ -514,6 +514,8 @@ If the drive is full or is removed while a new key file is written, the unfinish
 
 ### 72. A backup to a drive that isn't mounted lands on the computer's own disk
 
+**Don't fix this on its own:** issue 94 will solve it with rule F3 ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)).
+
 **What happens:** on Linux and macOS, a drive or network share is a folder. If it isn't connected, that folder can still be there, but empty and on the computer's own disk. If you can write to it, the next sync puts the backup there: the whole encrypted vault. The app shows the backup as up to date, although it is on the same disk as the vault. When the drive is mounted again, the copy is hidden and still takes up space.
 
 Most drives aren't affected. Their folder disappears or can't be written to, and on Windows the drive letter is gone. It happens with folders that you made and mount something in yourself.
@@ -699,6 +701,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 - A keyring with all keys so far, locked with the password (and the key file on the USB drive), and a second time with the recovery phrase. It replaces `vault-header.json`. The decision has a table of what goes in and where the rest goes.
 - A password change asks for the 24 words, as it does now. Without them the old phrase stops working. The window says so clearly, and offers a new phrase right away. After two password changes at the same moment, it always does (K13).
 - Remove old keyrings with `CloudTransport::delete_for_good`, and add their names to `old_versions_of` (`src-tauri/src/storage/cloud/b2_versions.rs`). Otherwise the app takes hidden ones on B2 for files of the user. Issue 95 needs the same for lists. When nothing is replaced any more, `remove_old_lists` can go.
+- Keep the vault keys where the open vault has its keys, in locked memory and without copies (issue 111).
 - The rule for keyrings: read all, write one that has everything, remove the others. Issue 95 needs the same one for lists. So build it once, in `storage`, and let `auth` only say what a keyring has. The waiting (K1 and K8) belongs to keyrings alone.
 - A window that asks for the new password when it was changed on another device, and for both if two were changed at the same moment.
 - When a device waits before it syncs, the window says why: the password was changed on another device and must be typed here (K1), or the keyring isn't in the cloud, and another device may have changed it (K8).
@@ -947,13 +950,25 @@ When you connect Backblaze B2, the window says where to make a key, but not whic
 
 ### 111. Copies of the keys aren't protected against being written to disk
 
+**Waits for its review:** the open vault (`/design-review 7`), which decides who holds the keys and how running work gets them. Issue 94 replaces the keys after that, and keeps the new ones in the same place. The names below are those from before issue 94.
+
 **What happens:** the keys of the open vault are locked in memory, so the system never writes them to its swap file. But while the app uploads, downloads, shares or syncs, it works with copies that aren't locked. If the computer runs low on memory during a long upload, such a copy can end up on the disk. The copies are wiped after use.
 
-**Why:** `extract_kek` (`src-tauri/src/ui/commands_common.rs`), and `extract_sqlcipher_key` and `extract_manifest_key` (`src-tauri/src/ui/sync_commands.rs`), copy a key into a `SecretBox`. That is ordinary memory which is wiped, but not locked. The same goes for the keys while they are derived (`src-tauri/src/crypto/hkdf.rs`).
+**Why:** the session has its keys in `SecureBytes`, but the functions that use them want a `KeyEncryptionKey`, `SqlcipherKey` or `ManifestKey` (`src-tauri/src/crypto/types/mod.rs`). Those keep their bytes in a `SecretBox`, which is ordinary memory that is wiped, but not locked. So the keys are copied each time: in `extract_kek`, `extract_sqlcipher_key` and `extract_manifest_key` in the command files, in `auth/ceremonies/helpers.rs`, and in `storage` where the work goes on in another thread. They are also in a `SecretBox` while they are derived (`src-tauri/src/crypto/hkdf.rs`).
 
-**Suggested fix:** let the key types in `src-tauri/src/crypto` keep their bytes in `SecureBytes` (`src-tauri/src/memory`). All keys share one locked page, so more of them cost nothing. Making a key can then fail, as `SecureBytes::new` can.
+**Suggested fix:** share the keys instead of copying them.
 
-**How to test:** make a key of each type, and ask the system if its memory is locked, with `is_locked` from `src-tauri/src/memory/platform`.
+1. The three key types keep their bytes in `SecureBytes`, and `derive_vault_keys` writes straight into them. All keys share one locked page, so this costs almost no locked memory.
+2. `SessionKeys` holds them as `Arc<KeyEncryptionKey>` and so on. An `Arc` is a counted reference: whoever needs a key gets another reference to the same bytes, and the key is wiped when the last one is gone.
+3. The functions that copy a key are removed.
+
+Only deriving the keys can then fail because memory can't be locked, and no longer an upload that is about to start. Most functions already borrow the keys (`&KeyEncryptionKey`), so they stay as they are. Locking the vault already waits for running work before it drops the keys, so they are still wiped then.
+
+The simpler way is to do only the first step and keep copying. But then every copy can fail, and there are still more copies than needed.
+
+**What stays:** the master key, the keys of single files and what SQLCipher needs to open the database are also in ordinary memory for a short time. Decide for each if it should use `SecureBytes` too.
+
+**How to test:** take each key as an upload or a sync gets it, and ask the system if its memory is locked, with `is_locked` from `src-tauri/src/memory/platform`. After the vault is locked, no reference to a key may be left.
 
 ### 112. A new key file is left behind when a key change fails early
 
