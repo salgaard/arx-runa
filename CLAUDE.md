@@ -18,7 +18,7 @@ Zero-knowledge bring-your-own-cloud file encryption. Client encrypts before uplo
 - Never push a version tag outside `/release`: it publishes the app to users.
 - Stay on the task. Write other problems and doubts you find in `docs/known-issues.md` instead of fixing them, and tell the user directly if one can lose data. Problems in your own change get fixed, not listed.
 - Fixing something in a command file (`src-tauri/src/ui/*_commands.rs`)? First move the logic you need to change to `auth`, `storage` or `sharing`, without changing what it does. Then fix it there, with a scenario test. Move only what the fix touches. Issue 61 in `docs/known-issues.md` has the plan.
-- A bug fix starts with a test that fails. All tests pass before you say you're done (about 7 minutes).
+- A bug fix starts with a test that fails. All tests pass before you say you're done (about a minute, or two with the logins for the real clouds).
 - After a change to the window, look at it with `run-app`.
 
 ## Docs

@@ -2,3 +2,5 @@
 pub(crate) mod application_directories;
 pub(crate) mod files_in_use;
 pub(crate) mod permissions;
+#[cfg(test)]
+pub(crate) mod test_directory;

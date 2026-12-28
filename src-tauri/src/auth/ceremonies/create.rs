@@ -327,7 +327,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_tier_one_produces_header_with_null_key_file_blake3_and_empty_recovery_slots()
      {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault().await;
         assert_eq!(vault.header.tier, 1);
         assert!(vault.header.key_file_blake3.is_none());
@@ -336,7 +335,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_tier_two_generates_key_file_and_sets_key_file_blake3() {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_two_vault().await;
         assert_eq!(vault.header.tier, 2);
         assert!(vault.key_file_path.exists());
@@ -364,7 +362,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_opens_sqlcipher_with_derived_sqlcipher_key() {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault().await;
         assert!(vault.vault_db_path.exists());
         assert_eq!(vault.header.schema_version, VaultHeader::SCHEMA_VERSION);
@@ -376,7 +373,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_rejects_non_default_argon2_params() {
-        let _lock = ceremony_lock().await;
         let temp = temp_dir();
         let vault_db_path = temp.path().join("vault.db");
         let cloud = MockCloudTransport::new();
@@ -404,7 +400,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_rejects_missing_target_key_file_path_for_tier_two() {
-        let _lock = ceremony_lock().await;
         let temp = temp_dir();
         let vault_db_path = temp.path().join("vault.db");
         let cloud = MockCloudTransport::new();
@@ -430,7 +425,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_rejects_writable_parent_missing_for_tier_two() {
-        let _lock = ceremony_lock().await;
         let temp = temp_dir();
         let vault_db_path = temp.path().join("vault.db");
         let nonexistent_parent = temp.path().join("does-not-exist").join("key.bin");
@@ -457,7 +451,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_when_the_key_file_already_exists_creates_nothing() {
-        let _lock = ceremony_lock().await;
         let temp = temp_dir();
         let vault_directory = temp.path().join("vault");
         let key_file_directory = temp.path().join("usb-drive");
@@ -499,7 +492,6 @@ mod tests {
     /// Fetching or deleting a vault moves or deletes folders there, with the key file.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_with_the_key_file_among_the_vaults_creates_nothing() {
-        let _lock = ceremony_lock().await;
         let vaults = crate::platform::application_directories::vaults_directory().unwrap();
         let vault_directory = vaults.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&vaults).unwrap();
@@ -536,7 +528,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_when_session_active_returns_session_already_active_without_new_side_effects()
      {
-        let _lock = ceremony_lock().await;
         let existing_vault = create_tier_one_vault().await;
         let temp = temp_dir();
         let new_vault_db_path = temp.path().join("new-vault.db");
@@ -589,7 +580,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_upload_failure_non_fatal_session_installed_vault_intact() {
-        let _lock = ceremony_lock().await;
         let temp = temp_dir();
         let session = test_session_manager();
         let cloud = UploadFailCloudTransport;
@@ -626,7 +616,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_staging_write_failure_non_fatal_session_installed_vault_intact() {
-        let _lock = ceremony_lock().await;
         let temp = temp_dir();
         let session = test_session_manager();
         let cloud = MockCloudTransport::new();
@@ -669,7 +658,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_with_primary_local_destination_inserts_destination_row() {
-        let _lock = ceremony_lock().await;
         let temp = temp_dir();
         let vault_db_path = temp.path().join("vault.db");
         let cloud = MockCloudTransport::new();
@@ -732,7 +720,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_tier_two_header_write_failure_cleans_key_file_and_db() {
-        let _lock = ceremony_lock().await;
         let temp = temp_dir();
         let vault_db_path = temp.path().join("vault.db");
         let key_file_path = temp.path().join("new-key.bin");
@@ -776,7 +763,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_success_cleans_pending_header_staging_file() {
-        let _lock = ceremony_lock().await;
         let temp = temp_dir();
         let session = test_session_manager();
         let cloud = MockCloudTransport::new();

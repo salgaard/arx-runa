@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 104.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 106.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -77,6 +77,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 59 | Removing the USB drive doesn't lock the vault (waits for its review) | Read | Small |
 | 66 | Sleep doesn't lock the vault, and memory can end up on disk (waits for its review) | Read | Medium |
 | 60 | Cloud logins can stay on disk after a crash (waits for its review) | Read | Medium |
+| 104 | Keys can lose their protection against being written to disk | Tested | Small |
 | 85 | Old lists of files can stay on disk after a crash (95 will solve it) | Read | Small |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
 | 23 | An old copy in the cloud isn't noticed (95 will solve it) | Read | Medium |
@@ -98,15 +99,13 @@ The most important issues are first, both the groups and the issues in each grou
 |-----|-------|----------|------|
 | 45 | A vault header that can't be read is replaced (94 will solve it) | Read | Small |
 | 61 | The command files hold logic that belongs in the backend | Read | Large |
-| 62 | Two test runs at the same time make each other fail | Tested | Small |
 | 92 | The real cloud tests say "ok" without a login | Tested | Small |
-| 83 | A test can fail on a busy computer | Tested | Small |
-| 89 | The tests take seven minutes | Tested | Medium |
 | 90 | A library used on Linux has a known security problem | Read | Small |
 | 87 | Encrypted leftovers can stay in the cloud (95 will solve it) | Read | Medium |
 | 12 | The database allows more than one primary destination | Read | Small |
 | 20 | The commitment in share packages differs from the paper | Read | Small |
 | 25 | One error type sends its text straight to the window | Read | Small |
+| 105 | Opening the database hashes a key that is already strong | Tested | Small |
 | 10 | Clean-up after a failed photo upload isn't waited for | Read | Small |
 | 67 | A key file that couldn't be written completely is left behind | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
@@ -447,20 +446,6 @@ Smaller points about the structure:
 
 **How to test:** the existing tests must still pass, and the moved code gets scenario tests.
 
-### 62. Two test runs at the same time make each other fail
-
-**What happens:** if the backend tests run twice at the same time, for example from two Claude sessions, a few of them fail at random. It looks like a bug in the code, but nothing is wrong with the app.
-
-**Why:** all test runs share the folder `arx_runa_unit_tests` in the temporary folder (`application_directory` in `src-tauri/src/platform/application_directories.rs`), and some files in it have fixed names. `ceremony_lock` only keeps tests in the same run apart.
-
-**Tested:** two runs at the same time gave 2 and 5 failures out of 976. With a temporary folder for each run, both passed.
-
-**Until it's fixed:** set `TMP` and `TEMP` (`TMPDIR` on macOS and Linux) to a different folder for each run.
-
-**Suggested fix:** put the process ID in the folder's name, and delete the folder when the tests are done. Update `docs/guides/development.md`, which names the folder.
-
-**How to test:** run the backend tests twice at the same time. Both must pass.
-
 ### 63. The "click here to authorize" link does nothing
 
 **What happens:** when you connect Google Drive or OneDrive, the app opens your browser. If that fails, it shows the link "click here to authorize", but nothing happens when you click it. You can't sign in then.
@@ -623,12 +608,6 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **How to test:** list a folder with 500,000 small files on a real cloud, and measure the time.
 
-### 83. A test can fail on a busy computer
-
-`test_activity_does_not_stop_a_timeout_that_has_begun_to_lock` (`src-tauri/src/auth/session/manager.rs`) sometimes fails when other tests or clippy run at the same time. Alone, it passes. Nothing is wrong with the app.
-
-**Why:** the test's vault locks after 100 milliseconds, and its login file must be made before that. On a busy computer that can take longer. Then the lock doesn't know the file, and the test waits for its removal in vain. With a pause of 150 milliseconds before the file is made known, it always fails like that. **Fix:** make the file before the vault is opened. **Test:** run it while the computer is busy.
-
 ### 84. A full disk during "Pull & Sync" can damage the vault's database
 
 **Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The database is then never replaced.
@@ -680,18 +659,6 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **How to test:** delete a few thousand blobs on a real cloud and measure the time. Also let one of them fail: it must be tried again.
 
-### 89. The tests take seven minutes
-
-**What happens:** `cargo test` for everything takes about seven minutes on the main computer, and it gets longer with every scenario test. That is slow for a check after each change.
-
-**Why:** the scenario tests wait for each other (`ceremony_lock`), because they share a folder, and most of the computer has nothing to do meanwhile.
-
-**Tested:** the same 1,110 backend tests in 14 groups at the same time, each with its own temporary folder, took 50 to 60 seconds.
-
-**Suggested fix:** fix issue 62 first, so that test runs no longer share a folder. Then split the tests over several processes. Fix issue 83 with it, because that test fails when the computer is busy.
-
-**How to test:** the normal command must run all tests, and pass several times in a row.
-
 ### 90. A library used on Linux has a known security problem
 
 **What happens:** another program on the same Linux computer can send a strange message that breaks the app's connection to D-Bus, the system that programs on Linux use to talk to each other. At worst, a click to show a file in the file manager gives an error. Files, keys and syncing don't use it.
@@ -730,7 +697,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **Why:** each test starts with `let Some(creds) = … else { return; };`, and a test that returns has passed.
 
-**Tested:** without the variables, all six said "ok" in 0.01 seconds. With them, they pass on the real clouds.
+**Tested:** without the variables, all six said "ok" in 0.01 seconds. With them, they pass on the real clouds. They then take about 50 seconds, longer than all other backend tests together.
 
 **Suggested fix:** mark them with `#[ignore = "needs a login, see docs/guides/development.md"]`, so a normal run shows them as "ignored". When they are started on purpose (`cargo test -p arx-runa-tauri real_cloud -- --ignored`), a missing login must be an error that names the variable. Change `docs/guides/development.md` too. The tests should also print the version of rclone, because the one on a developer's computer can be newer than the one in the releases.
 
@@ -848,6 +815,18 @@ The same happens if the user has moved the vault's folder to another drive and p
 
 **How to test:** on Windows, open `vault.db` without sharing it (`hold_open` in `src-tauri/src/auth/ceremonies/test_support.rs`) and delete the vault. There must be an error, and the vault must still open afterwards.
 
+### 105. Opening the database hashes a key that is already strong
+
+**What happens:** each time the app opens the vault's database, it spends far more time on the key than needed. Nothing is wrong or unsafe, but it is wasted work.
+
+**Why:** `apply_sqlcipher_key` (`src-tauri/src/storage/sqlcipher.rs`) and `open_sqlcipher` (`src-tauri/src/auth/ceremonies/helpers.rs`) give SQLCipher the 32 bytes as if they were a password. SQLCipher then hashes them 256,000 times (PBKDF2) to make them harder to guess. They can't be guessed anyway, because they come from Argon2id and HKDF.
+
+**Tested:** opening a small database took 74 ms in a test build, and 6 ms with one round.
+
+**Suggested fix:** give the key as `x'…'` with 64 hexadecimal digits, which SQLCipher uses as it is. The text is as secret as the key, so wipe it afterwards. This changes the format: databases from before the change don't open any more, also not the copies in the cloud. Then `use_fast_key_derivation`, which the tests use now, can go.
+
+**How to test:** the existing tests must pass without `use_fast_key_derivation`, and just as fast.
+
 ## Security and privacy improvements
 
 None of these is known to have exposed anyone's files. Some are limits of the design that can be made smaller.
@@ -949,6 +928,18 @@ A JPEG with stray bytes right after its first two (`FF D8`) is saved unchanged, 
 When you connect Backblaze B2, the window says where to make a key, but not which rights it needs. With a key for one bucket, everything works except sharing. For a share, the app makes a new key (`src-tauri/src/sharing/b2_api.rs`), and that needs the right `writeKeys`. Backblaze [says](https://www.backblaze.com/docs/cloud-storage-application-key-capabilities) that this right gives full access to the account. So whoever wants to share has to give the app more than the folder of the vault, and the hint about `writeKeys` is only in the error of the backend.
 
 **Fix:** say in the window which key to make: one for a single bucket if you don't share, and what the other one can do if you do. Look for a way to share without `writeKeys` in the review of sharing. **Test:** with a key for one bucket on a real cloud, sharing must say what is missing, and everything else must work.
+
+### 104. Keys can lose their protection against being written to disk
+
+**What happens:** the app locks the keys of the open vault in memory, so the system never writes them to its swap file. Some of the time that protection is gone while the vault is open, for example after a password change. Then a key can end up on the disk.
+
+**Why:** the system locks whole pages of memory (4 KB, or 16 KB on newer Macs), but a key is only 32 bytes, so several keys can be on one page. `SecureBytes` (`src-tauri/src/memory/secure_buffer.rs`) unlocks its page when it is dropped, and the system doesn't count how often a page was locked. So dropping the old keys can also unlock the new ones.
+
+**Tested:** on Windows, with two keys on one page. After one was dropped, Windows said that the page wasn't locked any more. Linux and macOS work the same way, according to their documentation.
+
+**Suggested fix:** give each key a page of its own, so nothing else is on it. The three keys of a vault then need three pages. That fits easily in what Windows allows, which is less than 200 KB.
+
+**How to test:** make two keys, drop one, and ask the system if the other is still locked (`QueryWorkingSetEx` on Windows, `VmLck` in `/proc/self/status` on Linux).
 
 ## Ideas for later
 

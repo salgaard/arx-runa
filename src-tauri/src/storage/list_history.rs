@@ -127,8 +127,9 @@ mod tests {
     const KEY: [u8; 32] = [3; 32];
 
     struct TestList {
-        directory: tempfile::TempDir,
         store: SqlCipherMetadataStore,
+        /// Last, so the database is closed when the folder is removed.
+        directory: tempfile::TempDir,
     }
 
     impl TestList {

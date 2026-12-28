@@ -297,6 +297,8 @@ pub(super) fn open_sqlcipher(
         tracing::warn!(rc, error_message, "sqlite3_key failed");
         return Err(AuthenticationError::InvalidCredentials);
     }
+    #[cfg(test)]
+    crate::storage::sqlcipher::use_fast_key_derivation(&conn);
     Ok(conn)
 }
 
@@ -890,7 +892,6 @@ mod tests {
     #[tokio::test]
     async fn test_change_vault_keys_while_the_database_is_in_use_does_not_blame_the_login() {
         const NOTHING: u32 = 0;
-        let _lock = ceremony_lock().await;
         let vault = create_vault_on_disk(Tier::One).await;
         vault.session.lock().await;
         let header = vault.saved_header();

@@ -1269,7 +1269,7 @@ mod tests {
         assert_eq!(manager.state().await, LifecycleState::Expired);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_lock_is_idempotent_when_state_is_no_session() {
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
         let mut receiver = manager.subscribe();
@@ -1285,7 +1285,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_lock_is_idempotent_when_state_is_expired() {
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
         authenticate_tier1(&manager).await;
@@ -1303,7 +1303,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_timeout_fires_after_configured_duration_and_transitions_to_expired() {
         let manager = SessionManager::with_timeout_and_warning(
             Duration::from_millis(120),
@@ -1317,7 +1317,7 @@ mod tests {
         assert_eq!(manager.state().await, LifecycleState::Expired);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_reset_timer_extends_timeout_when_called_before_deadline() {
         let manager = SessionManager::with_timeout_and_warning(
             Duration::from_millis(240),
@@ -1359,7 +1359,7 @@ mod tests {
         assert_eq!(manager.state().await, LifecycleState::NoSession);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_operation_counter_delays_lock_until_guard_dropped() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
         authenticate_tier1(&manager).await;
@@ -1380,7 +1380,7 @@ mod tests {
         assert_eq!(manager.state().await, LifecycleState::Expired);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_operation_counter_delays_timeout_until_guard_dropped() {
         let manager = SessionManager::with_timeout_and_warning(
             Duration::from_millis(100),
@@ -1400,7 +1400,7 @@ mod tests {
 
     /// The timeout waits for a password change, and the user clicks something meanwhile. The
     /// vault then stays open, so new operations must be able to hold back the lock again.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_activity_during_a_waiting_timeout_allows_new_operations() {
         let manager = SessionManager::with_timeout_and_warning(
             Duration::from_millis(100),
@@ -1423,7 +1423,7 @@ mod tests {
     }
 
     /// Unlike a timeout, the lock button can't be undone by a click that comes after it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_activity_does_not_stop_a_waiting_lock() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
         authenticate_tier1(&manager).await;
@@ -1444,7 +1444,7 @@ mod tests {
     }
 
     /// Stopping halfway would leave an open vault without its cloud login or its keys.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_activity_does_not_stop_a_timeout_that_has_begun_to_lock() {
         let manager = Arc::new(SessionManager::with_timeout_and_warning(
             Duration::from_millis(100),
@@ -1486,7 +1486,7 @@ mod tests {
     }
 
     /// Otherwise work for the vault that was open before could start in the new one.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_operations_start_only_when_the_new_vault_id_is_known() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
         let id_in_use = manager.vault_id.read().await;
@@ -1501,7 +1501,7 @@ mod tests {
     }
 
     /// The app can stop right after a lock, so by then the work must have cleaned up its files.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_lock_and_timeout_wait_until_stopped_work_is_dropped() {
         struct CleanUp(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for CleanUp {
@@ -1534,7 +1534,7 @@ mod tests {
 
             if by_timeout {
                 while manager.state().await == LifecycleState::Active {
-                    tokio::task::yield_now().await;
+                    sleep(Duration::from_millis(1)).await;
                 }
             } else {
                 manager.lock().await;
@@ -1545,7 +1545,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_operation_counter_drops_guard_on_panic() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
         authenticate_tier1(&manager).await;
@@ -1591,7 +1591,7 @@ mod tests {
         assert_eq!(manager.state().await, LifecycleState::Active);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_session_event_timeout_warning_emitted_before_expiry() {
         let manager = SessionManager::with_timeout_and_warning(
             Duration::from_millis(200),
@@ -1613,7 +1613,7 @@ mod tests {
         wait_for_locked_event(&mut receiver).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_session_event_locked_emitted_on_manual_lock() {
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
         let mut receiver = manager.subscribe();
@@ -1628,7 +1628,7 @@ mod tests {
         assert!(matches!(event, SessionEvent::Locked));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_session_event_locked_emitted_on_timeout_expiry() {
         let manager = SessionManager::with_timeout(Duration::from_millis(120));
         let mut receiver = manager.subscribe();
@@ -1653,7 +1653,7 @@ mod tests {
         assert_eq!(snapshot, vec![0u8; 32]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_session_manager_manual_lock_during_pending_timeout_emits_single_locked_event() {
         let manager = Arc::new(SessionManager::with_timeout_and_warning(
             Duration::from_millis(100),
@@ -1691,7 +1691,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_timeout_shorter_than_pre_warning_does_not_emit_warning() {
         let manager = SessionManager::with_timeout(Duration::from_millis(120));
         let mut receiver = manager.subscribe();
@@ -1741,7 +1741,7 @@ mod tests {
         assert_eq!(manager.state().await, LifecycleState::Active);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_reserve_session_install_blocks_authenticate_until_reservation_dropped() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
         let reservation = manager

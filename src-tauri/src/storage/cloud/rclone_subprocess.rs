@@ -165,6 +165,9 @@ mod tests {
     use super::{classify_non_zero_exit, run_rclone};
     use crate::storage::cloud::CloudTransportError;
 
+    /// For tests that aren't about the timeout. Starting a program can take seconds on a busy computer.
+    const PLENTY_OF_TIME: Duration = Duration::from_secs(60);
+
     #[cfg(unix)]
     fn fixture_binary() -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -205,7 +208,7 @@ mod tests {
         let result = run_rclone(
             &fixture_binary(),
             vec![OsString::from("ok"), OsString::from("hello")],
-            Duration::from_secs(2),
+            PLENTY_OF_TIME,
         )
         .await
         .unwrap();
@@ -221,7 +224,7 @@ mod tests {
                 OsString::from("3"),
                 OsString::from("missing"),
             ],
-            Duration::from_secs(2),
+            PLENTY_OF_TIME,
         )
         .await;
         assert!(matches!(result, Err(CloudTransportError::NotFound)));
@@ -236,7 +239,7 @@ mod tests {
                 OsString::from("4"),
                 OsString::from("missing"),
             ],
-            Duration::from_secs(2),
+            PLENTY_OF_TIME,
         )
         .await;
         assert!(matches!(result, Err(CloudTransportError::NotFound)));
@@ -251,7 +254,7 @@ mod tests {
                 OsString::from("7"),
                 OsString::from("plain failure"),
             ],
-            Duration::from_secs(2),
+            PLENTY_OF_TIME,
         )
         .await;
 
@@ -276,7 +279,7 @@ mod tests {
                 OsString::from("7"),
                 OsString::from("Authentication failed: invalid credentials"),
             ],
-            Duration::from_secs(2),
+            PLENTY_OF_TIME,
         )
         .await;
         assert!(matches!(
@@ -294,7 +297,7 @@ mod tests {
                 OsString::from("7"),
                 OsString::from("AUTH failed token=abc"),
             ],
-            Duration::from_secs(2),
+            PLENTY_OF_TIME,
         )
         .await;
         assert!(matches!(

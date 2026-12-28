@@ -1,7 +1,7 @@
 name: Setup Rust CI
 description: >-
   Install the pinned Rust toolchain, restore the cargo cache, and create the
-  CI rclone sidecar stub. Shared by the build-and-test and e2e jobs.
+  CI rclone sidecar stub. Shared by the build-and-test, release-build and e2e jobs.
 
 inputs:
   components:

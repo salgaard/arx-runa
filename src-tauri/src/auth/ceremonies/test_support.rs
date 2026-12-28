@@ -12,6 +12,7 @@ use crate::auth::MockKeySource;
 use crate::auth::kdf::derive_master_key_into;
 use crate::auth::session::{SessionKeys, SessionManager};
 use crate::crypto::{SqlcipherKey, VaultId};
+use crate::platform::test_directory::directory_of_this_test;
 use crate::storage::cloud::CloudTransport;
 use crate::storage::cloud::manifest_backup::encrypt_manifest_backup;
 use crate::storage::cloud::mock::MockCloudTransport;
@@ -22,12 +23,9 @@ use crate::storage::metadata_store::MetadataStore;
 pub(crate) const TEST_PASSWORD: &[u8] = b"correct horse battery staple";
 pub(crate) const TEST_NEW_PASSWORD: &[u8] = b"stapler battery horse correct";
 pub(crate) const TEST_WRONG_PASSWORD: &[u8] = b"not the password";
-
-static CEREMONY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-pub(crate) async fn ceremony_lock() -> tokio::sync::MutexGuard<'static, ()> {
-    CEREMONY_TEST_LOCK.lock().await
-}
+/// The smallest chunk size that a vault may have. Every file is padded to it, and encrypting is slow
+/// in a test build, so the default of 4 MiB makes the tests much slower.
+pub(crate) const TEST_CHUNK_SIZE_BYTES: u64 = 128 * 1024;
 
 pub(crate) fn test_parameters() -> Argon2Params {
     Argon2Params {
@@ -63,8 +61,10 @@ pub(crate) async fn vault_id_in(cloud: &MockCloudTransport) -> Option<String> {
         .expect("the header must be readable")
 }
 
+/// Creates a folder in the folder of this test, so it's removed with it. By itself it can stay behind on
+/// Windows, which doesn't remove a folder with an open database.
 pub(crate) fn temp_dir() -> tempfile::TempDir {
-    tempfile::tempdir().expect("tempdir must be created")
+    tempfile::tempdir_in(directory_of_this_test()).expect("tempdir must be created")
 }
 
 pub(crate) struct TierOneVault {
@@ -87,7 +87,7 @@ pub(crate) async fn create_tier_one_vault() -> TierOneVault {
         target_key_file_path: None,
         vault_db_path: vault_db_path.clone(),
         argon2_params: Argon2Params::DEFAULT,
-        chunk_size_bytes: CreateVaultRequest::DEFAULT_CHUNK_SIZE_BYTES,
+        chunk_size_bytes: TEST_CHUNK_SIZE_BYTES,
         epoch_buffer_enabled: CreateVaultRequest::DEFAULT_EPOCH_BUFFER_ENABLED,
         vault_name: None,
         suggested_vault_id: None,
@@ -137,7 +137,7 @@ pub(crate) async fn create_tier_two_vault() -> TierTwoVault {
         target_key_file_path: Some(key_file_path.clone()),
         vault_db_path: vault_db_path.clone(),
         argon2_params: Argon2Params::DEFAULT,
-        chunk_size_bytes: CreateVaultRequest::DEFAULT_CHUNK_SIZE_BYTES,
+        chunk_size_bytes: TEST_CHUNK_SIZE_BYTES,
         epoch_buffer_enabled: CreateVaultRequest::DEFAULT_EPOCH_BUFFER_ENABLED,
         vault_name: None,
         suggested_vault_id: None,
@@ -196,7 +196,7 @@ pub(crate) async fn upload_manifest_backup_for(vault: &TierOneVault) {
     let keys = SessionKeys::from_master_key_bytes(&master).unwrap();
     let sqlcipher_key = SqlcipherKey::from_slice(keys.sqlcipher_key.expose());
     let manifest_key: [u8; 32] = *keys.manifest_key.expose();
-    let staging_root = tempfile::tempdir().expect("manifest backup staging tempdir must exist");
+    let staging_root = temp_dir();
     upload_manifest_backup(
         &vault.vault_db_path,
         &sqlcipher_key,
@@ -222,7 +222,7 @@ pub(crate) async fn upload_manifest_backup_payload_for(vault: &TierOneVault, pay
         &vault.vault_id,
     )
     .unwrap();
-    let staging_root = tempfile::tempdir().expect("payload bypass staging tempdir must exist");
+    let staging_root = temp_dir();
     let upload_path = staging_root
         .path()
         .join("test-support-manifest-backup.blob");
@@ -239,7 +239,7 @@ pub(crate) async fn upload_manifest_backup_payload_for(vault: &TierOneVault, pay
 
 pub(crate) async fn upload_corrupted_manifest_backup_for(vault: &TierOneVault) {
     upload_manifest_backup_for(vault).await;
-    let staging_root = tempfile::tempdir().expect("corruption staging tempdir must be created");
+    let staging_root = temp_dir();
     let wire_path = staging_root
         .path()
         .join("test-support-corrupt-manifest-backup.blob");
@@ -340,8 +340,7 @@ pub(crate) async fn upload_manifest_backup_for_tier_two(vault: &TierTwoVault) {
     let keys = SessionKeys::from_master_key_bytes(&master).unwrap();
     let sqlcipher_key = SqlcipherKey::from_slice(keys.sqlcipher_key.expose());
     let manifest_key: [u8; 32] = *keys.manifest_key.expose();
-    let staging_root =
-        tempfile::tempdir().expect("tier 2 manifest backup staging tempdir must exist");
+    let staging_root = temp_dir();
     upload_manifest_backup(
         &vault.vault_db_path,
         &sqlcipher_key,
@@ -407,8 +406,6 @@ pub(crate) async fn cloud_needs_new_keys(session: &SessionManager) -> Option<boo
 }
 
 /// A vault in the app's own (test) folder, where unlocking looks for it.
-///
-/// The folder and the drive are removed when the value is dropped.
 pub(crate) struct VaultOnDisk {
     pub(crate) directory: PathBuf,
     /// A folder that stands for the user's USB drive.
@@ -420,13 +417,6 @@ pub(crate) struct VaultOnDisk {
     pub(crate) cloud: MockCloudTransport,
     pub(crate) session: SessionManager,
     pub(crate) vault_id: VaultId,
-}
-
-impl Drop for VaultOnDisk {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
-        let _ = std::fs::remove_dir_all(&self.key_drive);
-    }
 }
 
 impl VaultOnDisk {
@@ -550,7 +540,7 @@ pub(crate) async fn create_vault_on_disk(tier: Tier) -> VaultOnDisk {
         target_key_file_path: key_file_path.clone(),
         vault_db_path: vault_db_path.clone(),
         argon2_params: Argon2Params::DEFAULT,
-        chunk_size_bytes: CreateVaultRequest::DEFAULT_CHUNK_SIZE_BYTES,
+        chunk_size_bytes: TEST_CHUNK_SIZE_BYTES,
         epoch_buffer_enabled: CreateVaultRequest::DEFAULT_EPOCH_BUFFER_ENABLED,
         vault_name: Some("On disk".to_owned()),
         suggested_vault_id: Some(vault_uuid),

@@ -21,7 +21,6 @@ use crate::storage::{SqlCipherMetadataStore, download_file_to_memory, upload_fil
 /// Happy path: create vault → add phrase → lock → recover → session active with same vault_id.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tier1_full_recovery_via_phrase_restores_active_session() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_tier_one_vault().await;
     let phrase = add_recovery_slot_and_return_phrase(&mut vault).await;
     upload_manifest_backup_for(&vault).await;
@@ -60,7 +59,6 @@ async fn test_tier1_full_recovery_via_phrase_restores_active_session() {
 /// Tier 2: rotate key file succeeds → second rotation with the stale key bytes is rejected.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tier2_key_rotation_old_key_rejected_on_reuse() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_tier_two_vault().await;
 
     let old_key_bytes: [u8; 32] = std::fs::read(&vault.key_file_path)
@@ -123,7 +121,6 @@ async fn test_tier2_key_rotation_old_key_rejected_on_reuse() {
 /// Password change supplying phrase → recovery slot count stays at 1 in the updated header.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_change_password_with_phrase_recovery_slot_preserved_in_header() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_tier_one_vault().await;
     let phrase = add_recovery_slot_and_return_phrase(&mut vault).await;
 
@@ -155,7 +152,6 @@ async fn test_change_password_with_phrase_recovery_slot_preserved_in_header() {
 /// Password change without phrase → recovery slot is cleared from the header.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_change_password_without_phrase_recovery_slot_cleared() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_tier_one_vault().await;
     add_recovery_slot_and_return_phrase(&mut vault).await;
 
@@ -191,7 +187,6 @@ async fn test_change_password_without_phrase_recovery_slot_cleared() {
 /// A phrase containing a non-BIP39 word fails checksum validation before any Argon2 derivation.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recovery_phrase_non_bip39_word_rejected_as_invalid_recovery_phrase() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_tier_one_vault().await;
     add_recovery_slot_and_return_phrase(&mut vault).await;
     upload_manifest_backup_for(&vault).await;
@@ -235,7 +230,6 @@ async fn test_recovery_phrase_non_bip39_word_rejected_as_invalid_recovery_phrase
 /// new key file written, session active, vault ID preserved.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tier2_full_recovery_via_phrase_creates_new_key_file_and_restores_session() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_tier_two_vault().await;
     let phrase = add_recovery_slot_and_return_phrase_tier_two(&mut vault).await;
     upload_manifest_backup_for_tier_two(&vault).await;
@@ -294,7 +288,6 @@ async fn test_tier2_full_recovery_via_phrase_creates_new_key_file_and_restores_s
 /// decrypted content intact end-to-end.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_change_password_existing_file_still_downloadable() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_tier_one_vault().await;
 
     // Upload a file using original credentials.
@@ -373,7 +366,6 @@ async fn test_change_password_existing_file_still_downloadable() {
 /// pipeline does not corrupt content when the Tier 2 factor changes.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tier2_key_rotate_existing_file_still_downloadable() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_tier_two_vault().await;
 
     // Upload using original Tier 2 credentials.
@@ -464,7 +456,6 @@ async fn test_tier2_key_rotate_existing_file_still_downloadable() {
 /// test verifies the re-wrap preserves the decryptable content end-to-end.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tier1_recovery_with_phrase_existing_file_still_downloadable() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_tier_one_vault().await;
     let phrase = add_recovery_slot_and_return_phrase(&mut vault).await;
 

@@ -35,6 +35,9 @@ jobs:
       fail-fast: false
       matrix:
         platform: ["ubuntu-24.04", "windows-latest", "macos-latest"]
+    env:
+      # Halves the size of the build and its cache. A failing test still shows the file and line.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
     steps:
       - name: Checkout repository
@@ -72,9 +75,29 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-targets --all-features
 
-      # On Linux, the e2e job already makes a release build.
+  # Next to the tests instead of after them, so the whole run is done sooner.
+  # On Linux, the e2e job already makes a release build.
+  release-build:
+    name: Release build (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ["windows-latest", "macos-latest"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust CI environment
+        uses: ./.github/actions/setup-rust-ci
+
+      - name: Prepend Strawberry Perl to PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Release build
-        if: runner.os != 'Linux'
         run: cargo build -p arx-runa-tauri --release
 
   e2e:

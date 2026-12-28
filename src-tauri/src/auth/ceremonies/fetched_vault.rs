@@ -441,7 +441,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_put_in_place_when_the_vault_does_not_open_leaves_it_there() {
-        let _lock = ceremony_lock().await;
         let (vault, keys, fetched) = fetch_for_damaged_vault().await;
 
         let result = fetched
@@ -458,7 +457,6 @@ mod tests {
     #[tokio::test]
     async fn test_put_in_place_while_a_scanner_locks_the_new_database_leaves_it_there() {
         const NOTHING: u32 = 0;
-        let _lock = ceremony_lock().await;
         let (vault, keys, fetched) = fetch_for_damaged_vault().await;
         let session = test_session_manager();
         let reservation = session.reserve_session_install().await.unwrap();
@@ -482,7 +480,6 @@ mod tests {
     #[tokio::test]
     async fn test_put_in_place_that_can_not_move_the_new_vault_tells_where_the_old_copy_is() {
         const READ: u32 = 1;
-        let _lock = ceremony_lock().await;
         for (has_old_copy, expected) in [(true, "OldCopyPutAside"), (false, "VaultFilesInUse")] {
             let (vault, _keys, fetched) = fetch_for_damaged_vault().await;
             if !has_old_copy {
@@ -513,7 +510,6 @@ mod tests {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::LockFile;
         const PAGE_SIZE: u32 = 4096;
-        let _lock = ceremony_lock().await;
         let vault = create_vault_on_disk(Tier::One).await;
         vault.session.lock().await;
         let header = vault.saved_header();
@@ -546,7 +542,6 @@ mod tests {
     /// When the keys of a header can't be made, nothing shows that they don't fit.
     #[tokio::test]
     async fn test_find_fitting_header_without_memory_for_the_keys_does_not_guess() {
-        let _lock = ceremony_lock().await;
         let vault = create_vault_on_disk(Tier::One).await;
         vault.session.lock().await;
         let mut given = vault.saved_header();

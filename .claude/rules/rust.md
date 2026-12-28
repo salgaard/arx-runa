@@ -16,5 +16,6 @@ paths:
 - Stream via `BufReader`/`BufWriter`; all I/O async (`tokio::io`) — never block Tauri thread
 - `unsafe` requires `// SAFETY:` comment explaining soundness and invariants
 - Test naming: `test_<unit>_<scenario>_<expected_outcome>`; tests may use `unwrap()` and `expect()` freely
+- Tests run at the same time as each other and as other test runs. Save files in `tempfile` folders or the app's own folders (each `#[tokio::test]` has its own), never under a fixed name in a shared folder. A busy computer must not make a test fail: one with a short timeout uses `#[tokio::test(start_paused = true)]`, or a generous limit if it starts a real program, because the paused clock doesn't wait for that
 - Test the errors that a user can meet or that the code reacts to, not every variant
 - `cargo fmt --all` + `cargo clippy --workspace --all-targets --all-features -- -D warnings` before commit

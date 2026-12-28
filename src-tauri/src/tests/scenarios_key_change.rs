@@ -170,7 +170,6 @@ async fn leave_files_like_older_versions(vault: &VaultOnDisk, old_header: &Vault
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_change_password_with_failed_upload_vault_opens_with_new_password() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
 
     let result = change_test_password(&vault, &FullCloud, None).await;
@@ -188,7 +187,6 @@ async fn test_change_password_with_failed_upload_vault_opens_with_new_password()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_change_password_with_working_upload_reports_that_the_cloud_is_updated() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
 
     let result = change_test_password(&vault, &vault.cloud, None).await;
@@ -201,7 +199,6 @@ async fn test_change_password_with_working_upload_reports_that_the_cloud_is_upda
 /// would put its new keys into the memory of a vault that is locked by then.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_change_password_is_refused_once_the_vault_is_locking() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let other_work = vault.session.begin_operation().unwrap();
     let mut lock = std::pin::pin!(vault.session.lock());
@@ -224,7 +221,6 @@ async fn test_change_password_is_refused_once_the_vault_is_locking() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rotate_key_file_with_failed_upload_vault_opens_with_new_key_file() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::Two).await;
 
     let (new_key_file_path, result) = rotate_test_key_file(&vault, &FullCloud).await;
@@ -242,7 +238,6 @@ async fn test_rotate_key_file_with_failed_upload_vault_opens_with_new_key_file()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unlock_after_a_stop_before_the_database_change_opens_with_old_password() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let old_header = vault.saved_header();
     vault.session.lock().await;
@@ -263,7 +258,6 @@ async fn test_unlock_after_a_stop_before_the_database_change_opens_with_old_pass
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unlock_after_a_stop_before_the_new_header_is_in_place_opens_with_new_password() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let old_header = vault.saved_header();
     change_test_password(&vault, &vault.cloud, None)
@@ -284,7 +278,6 @@ async fn test_unlock_after_a_stop_before_the_new_header_is_in_place_opens_with_n
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unlock_with_wrong_password_after_a_stop_keeps_both_headers() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let old_header = vault.saved_header();
     change_test_password(&vault, &vault.cloud, None)
@@ -305,7 +298,6 @@ async fn test_unlock_with_wrong_password_after_a_stop_keeps_both_headers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recover_with_phrase_after_a_stop_before_the_new_header_is_in_place_succeeds() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD)
         .await
@@ -383,7 +375,6 @@ pub(super) async fn recover_test_vault_with(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recover_with_phrase_when_the_key_file_already_exists_changes_nothing() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::Two).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD)
         .await
@@ -415,7 +406,6 @@ async fn test_recover_with_phrase_when_the_key_file_already_exists_changes_nothi
 /// The key file can also fail for other reasons, such as a USB drive that was removed.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recover_with_phrase_when_the_key_file_cannot_be_written_keeps_the_vault() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::Two).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD)
         .await
@@ -439,7 +429,6 @@ async fn test_recover_with_phrase_when_the_key_file_cannot_be_written_keeps_the_
 /// The waiting header is the only one that fits the database, so nothing may replace it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_change_password_with_a_header_that_does_not_fit_keeps_the_waiting_header() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let old_header = vault.saved_header();
     change_test_password(&vault, &vault.cloud, None)
@@ -463,7 +452,6 @@ async fn test_change_password_with_a_header_that_does_not_fit_keeps_the_waiting_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unlock_opens_a_vault_that_an_older_version_locked() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::Two).await;
     let old_header = vault.saved_header();
     let (new_key_file_path, result) = rotate_test_key_file(&vault, &vault.cloud).await;
@@ -489,7 +477,6 @@ async fn test_unlock_opens_a_vault_that_an_older_version_locked() {
 /// may be the one, so the password isn't wrong for sure.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unlock_with_an_unreadable_leftover_uses_the_header_that_fits() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let old_header = vault.saved_header();
     change_test_password(&vault, &vault.cloud, None)
@@ -515,7 +502,6 @@ async fn test_unlock_with_an_unreadable_leftover_uses_the_header_that_fits() {
 /// The cloud still has the old keys then, so a new header alone would not fit the rest.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_setup_recovery_after_a_failed_upload_asks_for_a_sync_and_changes_nothing() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let header_in_cloud = vault_header_in(&vault.cloud).await;
     change_test_password(&vault, &FullCloud, None)
@@ -535,7 +521,6 @@ async fn test_setup_recovery_after_a_failed_upload_asks_for_a_sync_and_changes_n
 /// A phrase that isn't saved would never work, so the user must not get it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_setup_recovery_when_the_header_cannot_be_saved_returns_no_phrase() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     std::fs::create_dir(vault.directory.join("vault-header-next.json"))
         .expect("a folder must block the file");
@@ -548,7 +533,6 @@ async fn test_setup_recovery_when_the_header_cannot_be_saved_returns_no_phrase()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_setup_recovery_saves_the_phrase_in_the_header_on_the_computer() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
 
     set_up_test_recovery(&vault, TEST_PASSWORD)

@@ -264,7 +264,6 @@ async fn create_synced_vault(tier: Tier) -> (VaultOnDisk, String) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_copy_opens_at_every_moment_of_a_password_change() {
-    let _lock = ceremony_lock().await;
     let (vault, blob_name) = create_synced_vault(Tier::One).await;
     let cloud = CloudWithHistory::of(&vault.cloud);
 
@@ -279,7 +278,6 @@ async fn test_copy_opens_at_every_moment_of_a_password_change() {
 /// The password was changed without a connection, so the next sync sends the new keys.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_copy_opens_at_every_moment_of_a_sync_with_new_keys() {
-    let _lock = ceremony_lock().await;
     let (vault, blob_name) = create_synced_vault(Tier::One).await;
     change_test_password(&vault, &FullCloud, None)
         .await
@@ -298,7 +296,6 @@ async fn test_copy_opens_at_every_moment_of_a_sync_with_new_keys() {
 /// not take that away before its own header is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_copy_opens_at_every_moment_of_a_change_after_an_interrupted_one() {
-    let _lock = ceremony_lock().await;
     let (vault, blob_name) = create_synced_vault(Tier::Two).await;
     let interrupted = CloudThatDisconnects::after(2, &vault.cloud);
     let (_, _, cloud_has_new_keys) = rotate(&vault, &interrupted).await;
@@ -317,7 +314,6 @@ async fn test_copy_opens_at_every_moment_of_a_change_after_an_interrupted_one() 
 /// moved to.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_copy_opens_at_every_moment_when_a_backup_gets_new_keys() {
-    let _lock = ceremony_lock().await;
     let (vault, blob_name) = create_synced_vault(Tier::One).await;
     let backup = MockCloudTransport::new();
     assert_eq!(back_up(&vault, &backup).await.expect("backup"), 0);
@@ -358,7 +354,6 @@ async fn test_copy_opens_at_every_moment_when_a_backup_gets_new_keys() {
 /// finish it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_next_sync_finishes_a_key_change_that_was_interrupted_anywhere() {
-    let _lock = ceremony_lock().await;
     let (vault, blob_name) = create_synced_vault(Tier::Two).await;
     let mut changes = 0;
     loop {
@@ -393,7 +388,6 @@ async fn test_next_sync_finishes_a_key_change_that_was_interrupted_anywhere() {
 /// If a backup keeps its old keys, both parts of it are old, and the window must show that.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_interrupted_backup_of_new_keys_shows_a_failure_until_it_is_finished() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let backup = MockCloudTransport::new();
     assert_eq!(back_up(&vault, &backup).await.expect("backup"), 0);
@@ -427,7 +421,6 @@ async fn test_interrupted_backup_of_new_keys_shows_a_failure_until_it_is_finishe
 /// the old computer broke. That computer must then finish it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_device_that_fetched_an_unfinished_key_change_finishes_it() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::Two).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     let interrupted = CloudThatDisconnects::after(2, &vault.cloud);
@@ -459,7 +452,6 @@ async fn test_device_that_fetched_an_unfinished_key_change_finishes_it() {
 /// new keys, so the list of files in the backup doesn't say that something is missing.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_device_that_fetched_an_unfinished_backup_finishes_it() {
-    let _lock = ceremony_lock().await;
     let (mut vault, blob_name) = create_synced_vault(Tier::Two).await;
     let backup = MockCloudTransport::new();
     assert_eq!(back_up(&vault, &backup).await.expect("backup"), 0);
@@ -486,7 +478,6 @@ async fn test_device_that_fetched_an_unfinished_backup_finishes_it() {
 /// recovery with the phrase always does that. The old manifest there is no sync of another device.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_key_change_after_fetching_an_unfinished_backup_reaches_the_storage() {
-    let _lock = ceremony_lock().await;
     let (mut vault, blob_name) = create_synced_vault(Tier::Two).await;
     let backup = MockCloudTransport::new();
     assert_eq!(back_up(&vault, &backup).await.expect("backup"), 0);
@@ -505,7 +496,6 @@ async fn test_key_change_after_fetching_an_unfinished_backup_reaches_the_storage
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recovery_phrase_with_an_unfinished_backup_reaches_the_storage() {
-    let _lock = ceremony_lock().await;
     let (mut vault, blob_name) = create_synced_vault(Tier::Two).await;
     let backup = MockCloudTransport::new();
     assert_eq!(back_up(&vault, &backup).await.expect("backup"), 0);
@@ -543,7 +533,6 @@ async fn test_recovery_phrase_with_an_unfinished_backup_reaches_the_storage() {
 /// same keys then gets a conflict, and must be able to pull what the first device has sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_reads_the_next_manifest_if_it_is_newer() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     let blob_name = add_waiting_file(&first).await;
     first.sync_with(&first.cloud).await.expect("sync");
@@ -571,7 +560,6 @@ async fn test_pull_reads_the_next_manifest_if_it_is_newer() {
 /// it in place of the vault.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_does_not_read_a_next_manifest_that_is_not_newer() {
-    let _lock = ceremony_lock().await;
     let (vault, _) = create_synced_vault(Tier::One).await;
     change_password_until_the_usual_manifest(&vault).await;
     add_waiting_file(&vault).await;
@@ -625,7 +613,6 @@ async fn pull(vault: &VaultOnDisk) -> Result<Vec<String>, ManifestBackupSyncErro
 /// of the other must stay: its header may already be there.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_clean_up_keeps_the_next_manifest_of_another_device() {
-    let _lock = ceremony_lock().await;
     let (first, _) = create_synced_vault(Tier::Two).await;
     let interrupted = CloudThatDisconnects::after(3, &first.cloud);
     rotate(&first, &interrupted).await;
@@ -647,7 +634,6 @@ async fn test_clean_up_keeps_the_next_manifest_of_another_device() {
 /// nothing says that the change wasn't finished, but a sync on the new computer must still remove it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_next_manifest_that_was_left_behind_is_removed_by_a_sync_of_another_device() {
-    let _lock = ceremony_lock().await;
     let (vault, _) = create_synced_vault(Tier::Two).await;
     let interrupted = CloudThatDisconnects::after(3, &vault.cloud);
     rotate(&vault, &interrupted).await;
@@ -675,7 +661,6 @@ fn is_waiting(vault: &VaultOnDisk, blob_name: &str) -> bool {
 /// The last one gets a conflict, and then its own files must still wait for the next sync.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_conflict_while_old_keys_are_replaced_keeps_the_waiting_files() {
-    let _lock = ceremony_lock().await;
     let (first, _) = create_synced_vault(Tier::Two).await;
     let storage = MockCloudTransport::new();
     assert_eq!(back_up(&first, &storage).await.expect("backup"), 0);
@@ -705,7 +690,6 @@ async fn test_conflict_while_old_keys_are_replaced_keeps_the_waiting_files() {
 /// deleting the header and syncing the other device, the files from there must not be overwritten.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_old_keys_that_come_back_while_files_are_uploaded_are_not_replaced() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     let before = contents_of(&first.cloud).await;
     let blob_name = add_waiting_file(&second).await;
@@ -737,7 +721,6 @@ async fn test_old_keys_that_come_back_while_files_are_uploaded_are_not_replaced(
 /// the new header and manifest would take it off the list.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_file_synced_while_the_next_manifest_is_sent_is_not_lost() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     let before = contents_of(&first.cloud).await;
     let blob_name = add_waiting_file(&second).await;
@@ -766,7 +749,6 @@ async fn test_file_synced_while_the_next_manifest_is_sent_is_not_lost() {
 /// If both sync at almost the same time, the one that comes last must notice the new file of the other.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_of_a_device_with_the_same_keys_while_the_next_manifest_is_sent_is_a_conflict() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     let third = first.fetch_on_second_device().await;
     change_test_password(&third, &third.cloud, None)
@@ -802,7 +784,6 @@ async fn test_sync_of_a_device_with_the_same_keys_while_the_next_manifest_is_sen
 /// ones. It must not hide that another device has synced since.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unused_next_manifest_does_not_hide_a_sync_of_another_device() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     let cloud = CloudThatDisconnects::after(1, &first.cloud);
     change_test_password(&first, &cloud, None)
@@ -827,7 +808,6 @@ async fn test_unused_next_manifest_does_not_hide_a_sync_of_another_device() {
 /// one can't be reached for a moment, the older one must not take its place.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_next_manifest_is_not_used_when_the_usual_one_cannot_be_reached() {
-    let _lock = ceremony_lock().await;
     let (vault, _) = create_synced_vault(Tier::One).await;
     let interrupted = CloudThatDisconnects::after(3, &vault.cloud);
     let result = change_test_password(&vault, &interrupted, None).await;
@@ -853,7 +833,6 @@ async fn test_next_manifest_is_not_used_when_the_usual_one_cannot_be_reached() {
 /// is wrong, or to take the copy for a damaged one.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_next_manifest_that_cannot_be_reached_is_not_a_wrong_password() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     change_password_until_the_usual_manifest(&vault).await;
@@ -888,7 +867,6 @@ async fn test_next_manifest_that_cannot_be_reached_is_not_a_wrong_password() {
 /// The header without a manifest that fits it: versions up to 0.1.10 could leave that behind.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unfinished_key_change_without_a_next_manifest_is_repaired_by_a_sync() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     change_password_until_the_usual_manifest(&vault).await;

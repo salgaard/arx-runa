@@ -334,7 +334,7 @@ $env:E2E_SKIP_BUILD=1; npm test       # PowerShell
 
 Tests stay away from your own vaults:
 
-- `cargo test` uses the folder `arx_runa_unit_tests` in the system's temporary folder.
+- In `cargo test`, each backend test gets its own folder in the system's temporary folder (`arx_runa_unit_test_…`), and removes it when it is done. So the tests can run at the same time, also in several test runs. If you stop a run halfway, its folders stay behind, and you can delete them.
 - The e2e tests and `run-app.js` set `ARX_RUNA_DATA_DIR` to `target/e2e-data`, and delete that folder before and after each run. You can set the variable yourself to try something in a debug build without touching your vaults.
 - Release builds ignore the variable. With `E2E_RELEASE=1`, the tests therefore use the app's real folder, and only remove the vaults with the tests' own names.
 

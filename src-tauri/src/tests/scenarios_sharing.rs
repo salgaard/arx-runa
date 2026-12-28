@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::auth::ceremonies::test_support::temp_dir;
 use crate::crypto::{FileId, KeyEncryptionKey, WrappedFileKey, generate_file_key, unwrap_file_key};
 use crate::sharing::{
     Contact, ContactId, FileShareSnapshot, ReceivedShare, ShareRecord, SharingError, SharingStore,
@@ -294,7 +295,7 @@ async fn test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext()
     let (recipient_secret, recipient_public) = make_x25519_keypair();
     let (_sender_secret, sender_public) = make_x25519_keypair();
 
-    let staging = tempfile::tempdir().expect("staging temp dir");
+    let staging = temp_dir();
 
     // Two distinct files that will be packed into a single epoch blob.
     let other_plaintext =
@@ -434,7 +435,7 @@ async fn test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext()
         .as_u64()
         .expect("file_size present");
 
-    let download_dir = tempfile::tempdir().expect("download dir");
+    let download_dir = temp_dir();
     let recipient_chunk_size = received.chunk_size as usize;
     let mut recovered: Vec<u8> = Vec::new();
     for (index, blob_uuid) in received.chunk_uuids.iter().enumerate() {

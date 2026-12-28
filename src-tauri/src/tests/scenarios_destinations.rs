@@ -77,7 +77,6 @@ pub(super) async fn stage_one_file(
 /// and vault-header blobs, confirming that mirror semantics produce identical vault structure.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_mirror_destinations_receive_identical_blob_sets_after_sync() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -152,7 +151,6 @@ async fn test_mirror_destinations_receive_identical_blob_sets_after_sync() {
 /// from the cloud transport (pending_deletions drained).
 #[tokio::test(flavor = "multi_thread")]
 async fn test_mirror_destination_blob_absent_after_delete_and_sync() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -235,7 +233,6 @@ async fn test_mirror_destination_blob_absent_after_delete_and_sync() {
 /// from cloud if no subsequent push is made — the cloud acts as an accumulating destination.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_accumulating_destination_retains_blob_after_file_deleted() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -295,7 +292,6 @@ async fn test_accumulating_destination_retains_blob_after_file_deleted() {
 /// successful push.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_failure_on_one_destination_does_not_prevent_other_destination_sync() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -517,7 +513,6 @@ fn paths_of(blob_names: &[&String]) -> Vec<String> {
 /// computer, so they must be in the queue for the backup before the upload starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_push_interrupted_halfway_still_queues_every_file_for_the_backup() {
-    let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     let (first, second) = (
         vault.add_file().await.remove(0),
@@ -545,7 +540,6 @@ async fn test_push_interrupted_halfway_still_queues_every_file_for_the_backup() 
 /// A new backup gets every file in its queue, also those that wait for the first sync.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_backup_copies_a_file_that_is_only_on_this_computer() {
-    let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     let blob_name = vault.add_file().await.remove(0);
     vault
@@ -571,7 +565,6 @@ async fn test_backup_copies_a_file_that_is_only_on_this_computer() {
 /// Backups that lost files to an interrupted sync have nothing in the queue.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_backup_that_misses_a_file_is_repaired() {
-    let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     let (first, second) = (
         vault.add_file().await.remove(0),
@@ -599,7 +592,6 @@ async fn test_backup_that_misses_a_file_is_repaired() {
 /// neither the header nor the blobs. Only the folder that takes files gets the whole vault.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_backup_that_was_emptied_is_filled_but_a_missing_drive_is_not() {
-    let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     let blob_name = vault.add_file().await.remove(0);
     vault.push().await.unwrap();
@@ -632,7 +624,6 @@ async fn test_backup_that_was_emptied_is_filled_but_a_missing_drive_is_not() {
 /// must not download and upload everything again.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_backup_skips_queued_files_that_are_already_there() {
-    let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     let blob_name = vault.add_file().await.remove(0);
     vault.push().await.unwrap();
@@ -656,7 +647,6 @@ async fn test_backup_skips_queued_files_that_are_already_there() {
 /// Without the manifest and the header, the files in the backup can't be recovered.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_backup_without_manifest_or_folder_check_counts_as_failed_until_it_works() {
-    let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     vault.add_file().await;
     vault.push().await.unwrap();
@@ -681,7 +671,6 @@ async fn test_backup_without_manifest_or_folder_check_counts_as_failed_until_it_
 /// The backup can't be completed when the primary storage doesn't give the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_backup_of_a_file_the_primary_does_not_give_counts_as_failed_and_is_retried() {
-    let _lock = ceremony_lock().await;
     for error in [
         CloudTransportErrorKind::NotFound,
         CloudTransportErrorKind::AuthenticationFailed,
@@ -713,7 +702,6 @@ async fn test_backup_of_a_file_the_primary_does_not_give_counts_as_failed_and_is
 /// on the computer are uploaded to the new one, so they don't count.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_files_missing_from_backup_are_counted_once_and_without_waiting_files() {
-    let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     let missing = async || {
         count_files_missing_from_backup(
@@ -726,7 +714,7 @@ async fn test_files_missing_from_backup_are_counted_once_and_without_waiting_fil
     };
 
     let small = vault.add_file().await;
-    let large = vault.add_file_of(5 * 1024 * 1024).await;
+    let large = vault.add_file_of(TEST_CHUNK_SIZE_BYTES as usize + 1).await;
     assert_eq!(large.len(), 2, "the large file must have two blobs");
     assert_eq!(missing().await.unwrap(), 0, "both files still wait here");
 
@@ -793,7 +781,6 @@ impl CloudTransport for SilentCloud {
 /// the check needs must be gone from the disk afterwards.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_lock_stops_the_check_of_a_backup_and_removes_its_login() {
-    let _lock = ceremony_lock().await;
     let vault = VaultWithBackup::create().await;
     vault.add_file().await;
     vault.push().await.unwrap();
@@ -821,7 +808,7 @@ async fn test_lock_stops_the_check_of_a_backup_and_removes_its_login() {
         session.lock().await;
     };
     let (result, ()) =
-        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(check, lock) })
+        tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(check, lock) })
             .await
             .expect("the check must stop when the vault locks");
 
@@ -833,7 +820,6 @@ async fn test_lock_stops_the_check_of_a_backup_and_removes_its_login() {
 /// must finish before the lock does, and must not start after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_login_is_not_written_for_a_vault_that_is_locked() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let session = &vault.session;
     let vault_id = vault.vault_id.to_uuid().to_string();

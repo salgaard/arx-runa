@@ -347,9 +347,10 @@ mod tests {
 
     /// A vault that packs small files, and the folder with the list from the cloud.
     struct Vault {
-        directory: tempfile::TempDir,
         store: SqlCipherMetadataStore,
         cloud: MockCloudTransport,
+        /// Last, so the database is closed when the folder is removed.
+        directory: tempfile::TempDir,
     }
 
     impl Vault {
