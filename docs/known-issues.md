@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 109.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 111.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -53,6 +53,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 80 | A recovery says that it worked, also if the cloud refused the vault (94 will solve it) | Read | Small |
 | 39 | A vault can be created without choosing a folder | Tested | Small |
 | 76 | Inside a folder, the path shows an ID instead of the folder's name | Tested | Small |
+| 109 | An empty shared file arrives as a file full of zeros | Tested | Small |
 | 68 | The upload window can stay open after an upload | Read | Small |
 | 74 | HDR photos lose their HDR effect | Read | Medium |
 | 41 | Starting the app twice removes the first one's cloud login (waits for its review) | Read | Small |
@@ -70,7 +71,6 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 55 | Previewing a shared file writes it unencrypted to disk | Read | Medium |
 | 64 | Revoked and expired shares can stay open | Read | Medium |
 | 15 | Some points that aren't described here | Read | Medium |
 | 59 | Removing the USB drive doesn't lock the vault (waits for its review) | Read | Small |
@@ -79,6 +79,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 104 | Keys can lose their protection against being written to disk | Tested | Small |
 | 85 | Old lists of files can stay on disk after a crash (95 will solve it) | Read | Small |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
+| 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
 | 107 | Nothing says that a login can't delete old lists | Read | Small |
 | 108 | Old lists go to the trash of other providers, such as Mega | Read | Small |
 | 23 | An old copy in the cloud isn't noticed (95 will solve it) | Read | Medium |
@@ -148,7 +149,7 @@ People who already have a share package from you aren't affected.
 
 **Why:** each file key is encrypted with the vault's own key, which changes in all three cases. `rekey_vault_db` (`src-tauri/src/auth/ceremonies/helpers.rs:608`) re-encrypts the keys in `nodes`, `epoch_blobs` and `vault_identity`, but forgets two places:
 
-- `received_shares.file_key_wrapped`, used in `src-tauri/src/ui/sharing_commands.rs:901` and `:1086`
+- `received_shares.file_key_wrapped`, used in `src-tauri/src/sharing/received_file.rs` (`file_key`)
 - `file_shares.share_file_key_wrapped`, used in `src-tauri/src/sharing/cloud.rs:97`
 
 **Tested:** for all three cases. Both things worked before. Afterwards, opening a received file gave `DecryptionFailed`, and adding a person gave `share file key unwrap failed`. Importing again gave `UNIQUE constraint failed: received_shares.share_id`.
@@ -358,19 +359,6 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 **How to test:** pull from a slow simulated cloud, upload a file while it downloads, and check that the file is there afterwards. A test can call the command, as `test_pull_and_change_of_primary_wait_for_a_running_sync` does.
 
-### 55. Previewing a shared file writes it unencrypted to disk
-
-**What happens:** when you click a file that someone has shared with you to preview it, the decrypted file is written to the computer's temporary folder, read back and deleted. It isn't overwritten, so it may be possible to restore it, and it stays there if the app stops at that moment. This breaks invariant 7, the first rule in `CLAUDE.md` and what `docs/how-it-works/file-encryption.md` promises. Your own files aren't affected: they are decrypted in memory only.
-
-**Why:** `get_received_share_content` (`src-tauri/src/ui/sharing_commands.rs:1030`) uses `decrypt_received_share_blobs`, which can only write to a file. It is a second version of the decryption in `storage::pipeline`, and it has two more problems:
-
-- It compares each blob's checksum with one it has just calculated from the same blob, so the check always passes. The encryption still finds changed data.
-- When you save a shared file as `photo.jpg`, it first writes to `photo.tmp` in the same folder. If you already have a file with that name, it is lost. Downloads of your own files use a random name.
-
-**Suggested fix:** move the decryption to `sharing`, and give it one version for memory and one for a file, as `decrypt_file_to_memory` and `decrypt_file` do. Use a random name for the temporary file.
-
-**How to test:** preview a shared file, and check that no file is created in the temporary folder. Save one next to an existing `.tmp` file, which must still be there. `security_audit.rs` should cover previews of shared files too.
-
 ### 57. The OneDrive login stops working after about 90 days
 
 **Waits for its review:** the cloud connections (`/design-review 2`). Issues 18, 57, 60 and 88 have one cause: each step makes its own connection, with its own login file. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
@@ -416,7 +404,7 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 **What happens:** besides `rclone.conf`, the app makes files with cloud logins in the vault's `staging` folder: during a backup, a move to another storage, a new Google login and for shared files. If the app stops in the middle, the file stays there until the same step runs again, or for good. The clean-up at the start only looks in the temporary folder.
 
-**Why:** they are deleted by hand after use, in `sync_commands.rs:1073` and `:1575`, `destination_commands.rs:561`, `sharing_commands.rs:1196` and `sharing/cloud.rs:452`. Some errors also skip the clean-up, for example when `build_destination_transport` fails after it has written the file. That happens at every sync if the cloud folder or bucket of a backup has a space or a letter such as å in its name: `add_destination` accepts it, but `compose_remote_root` doesn't. In `sync_backup`, that error also stops the backups that come after it. If you lock the vault while a new Google login is checked, its file stays until rclone answers, which can take five minutes. The file in `sharing/cloud.rs` is written without limiting it to the user.
+**Why:** they are deleted by hand after use, in `sync_commands.rs:1073` and `:1575`, `destination_commands.rs:561`, `sharing_commands.rs:1068` and `sharing/cloud.rs:452`. Some errors also skip the clean-up, for example when `build_destination_transport` fails after it has written the file. That happens at every sync if the cloud folder or bucket of a backup has a space or a letter such as å in its name: `add_destination` accepts it, but `compose_remote_root` doesn't. In `sync_backup`, that error also stops the backups that come after it. If you lock the vault while a new Google login is checked, its file stays until rclone answers, which can take five minutes. The file in `sharing/cloud.rs` is written without limiting it to the user.
 
 **Suggested fix:** use `TemporaryRcloneConfig` in all five places. It deletes the file on errors too, and its folder is found by the clean-up at the start. Check the new login in `run_until_locked`, as `set_primary_destination` does with a backup. Check the folder and bucket names in `add_destination`. Delete old `.conf` files in `staging` when the vault is opened.
 
@@ -427,9 +415,9 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 **What happens:** nothing today, but it makes mistakes easier to make and harder to test. `.claude/rules/tauri.md` says that commands only check input, call the backend and translate errors. Several do much more:
 
 - `sync_commands.rs`, `sharing_commands.rs` and `auth_commands.rs` have 1,500 to 1,700 lines each without tests. Twelve commands in them are longer than 100 lines, and `check_share_receipts` is 283.
-- `sharing_commands.rs` has its own SQL in eight places, and its own decryption (issue 55).
+- `sharing_commands.rs` has its own SQL in eight places.
 - The code that builds a cloud connection is repeated six times, and the two ways to fetch a vault are nearly the same. Issue 52 is in the code that they share.
-- Commands are hard to test. `tauri::test::mock_app()` lets a scenario test call them, but not the ones that start rclone or need the real window. Issues 5, 52 and 54-56 are all in such code.
+- Commands are hard to test. `tauri::test::mock_app()` lets a scenario test call them, but not the ones that start rclone or need the real window. Issues 5, 52 and 54 are all in such code.
 
 Smaller points about the structure:
 
@@ -444,7 +432,7 @@ Smaller points about the structure:
 1. `vault_paths` to `platform`, and one function there that writes private files, made from the one in `auth/staging.rs`. Remove `AuthUserStore`.
 2. One function that builds a cloud connection. The two commands that fetch a vault only differ in that and in what the user types: the fetching itself is already in `auth/ceremonies`.
 3. The rest of pull and backup to `storage::cloud`. `storage/cloud/pull.rs` already adds the local files to a pulled database.
-4. Receipts, SQL and decryption to `sharing`.
+4. Receipts and SQL to `sharing`.
 5. Split `storage/sqlcipher.rs` (2,200 lines without tests) by subject. `storage/sharing.rs` already shows how.
 
 **How to test:** the existing tests must still pass, and the moved code gets scenario tests.
@@ -833,6 +821,26 @@ On a developer's computer, the first one runs with the rclone in `src-tauri/bin`
 
 **How to test:** `rclone deletefile` with all options must work with the rclone of the releases. The rest needs an account at the provider.
 
+### 109. An empty shared file arrives as a file full of zeros
+
+**What happens:** if you share an empty file from a vault that packs small files together, the other person gets a file of one whole chunk (normally 4 MiB) with only zeros. In other vaults, an empty file can't be shared at all: the error is "Sharing storage error".
+
+**Why:** `import_share_package` (`src-tauri/src/sharing/packages.rs`) only saves the size if it is larger than zero. Without it, `ReceivedShare::file_size` returns the size of all chunks, and the package of an empty file has one. In other vaults an empty file has no chunks, and `build_new_file_share` (`src-tauri/src/sharing/cloud.rs`) refuses that.
+
+**Suggested fix:** always save the size, and refuse a package that has none. Allow an empty file without chunks in `build_new_file_share`. `EncryptedFile::new` expects no chunks for an empty file, so the package should have none. Check that Google Drive then still has the folder of the share, because it is made by the first upload.
+
+**How to test:** share an empty file from both kinds of vault, and open and save it in another vault: it must be empty.
+
+### 110. A crash while a file is saved leaves a part of it in the folder
+
+**What happens:** if the app stops while you save a file from the vault, or one that somebody shared with you, a file such as `.arx-runa-decrypt-….tmp` stays in the folder that you chose. It has the part that was already decrypted. You did want the file there unencrypted, but not this copy, and nothing tells you about it. On macOS and Linux it is hidden, because its name starts with a dot.
+
+**Why:** `DestinationFile` (`src-tauri/src/storage/pipeline/destination_file.rs`) removes the file if something fails, but it can't do that after a crash. The app doesn't remember which folders it saved to.
+
+**Suggested fix:** save the path in the vault's database before the file is made, and remove it when it is done. When the vault is opened, delete the files that are still in that list. The path must not be saved unencrypted, because it can have the name of the user's folders.
+
+**How to test:** put such a file and its path in place, and open the vault: the file must be gone, and other files in the folder must still be there.
+
 ## Security and privacy improvements
 
 None of these is known to have exposed anyone's files. Some are limits of the design that can be made smaller.
@@ -843,7 +851,7 @@ The repo is public, so a few security points are only described on the maintaine
 
 ### 16. Decrypted files are sent to the window as text
 
-When you open a file, its contents are sent to the window as base64 text in a normal `String`, which isn't wiped from memory afterwards. **Where:** `src-tauri/src/ui/file_commands.rs:468`, `src-tauri/src/ui/sharing_commands.rs:1142`, `src-tauri/src/ui/types/file_content.rs:12`.
+When you open a file, its contents are sent to the window as base64 text in a normal `String`, which isn't wiped from memory afterwards. **Where:** `src-tauri/src/ui/file_commands.rs:468`, `src-tauri/src/ui/sharing_commands.rs:968`, `src-tauri/src/ui/types/file_content.rs:12`.
 
 **Fix:** send files through the `arxvault://` address that video already uses, or at least wipe the text on the Rust side. The video code also has one copy that Tauri owns and the app can't wipe (`src-tauri/src/ui/video_stream.rs:182-186`). That one is accepted.
 

@@ -3,7 +3,9 @@
 mod assign_node_id;
 mod chunk_size;
 mod decrypt_file;
+mod destination_file;
 mod encrypt_file;
+mod encrypted_file;
 pub(crate) mod exif;
 #[cfg(test)]
 pub(crate) mod test_images;
@@ -15,3 +17,4 @@ pub use decrypt_file::{
     decrypt_file_to_memory,
 };
 pub use encrypt_file::{encrypt_bytes, encrypt_file};
+pub(crate) use encrypted_file::{EncryptedChunk, EncryptedFile};

@@ -27,15 +27,18 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Fetching a vault from the cloud could delete files on the computer that weren't synced yet.
 - Files from an interrupted sync never reached the backups. The next sync now copies what is missing.
 - "Pull latest" could run during a sync, and lose what the sync had just saved.
+- Saving a file that somebody shared with you, for example as `photo.jpg`, deleted a file `photo.tmp` in the same folder.
 
 **Fixed: other problems**
 
 - Photos keep their rotation and colour profile, and thermal photos keep their temperatures. Photos that are already uploaded don't get them back.
 - A backup that only worked partly is now shown as failed, and one that can't be reached no longer stops the others.
+- Files can be saved to network drives that can't confirm that a file was written. Before, saving a file from the vault there failed.
 - Errors from the cloud are short and readable. If the Google Drive API is turned off, the message links to the page where you turn it on.
 
 **Security**
 
+- When you opened a file that somebody shared with you, it was written unencrypted to the computer's temporary folder for a moment. It now stays in memory, like your own files. Older versions deleted it right after, but special software may still be able to restore it.
 - On Backblaze B2, files that you had deleted or replaced stayed in the cloud forever, also the old list of files. Somebody with an old password and access to the bucket could still open them. Arx Runa now removes old lists with every sync, and deleted files after 30 days. The first syncs can take a minute longer, and a long history can take a few of them. This doesn't work if you have connected B2 through its S3 address. On Google Drive and OneDrive, old lists can still stay for a while, see [issue 94](https://salgaard.github.io/arx-runa/known-issues.html).
 - After a change of the password or key file, the extra list of files that is uploaded for it is deleted for good from Google Drive, OneDrive and Backblaze B2. Before, it stayed in the trash.
 - More copies of the vault's keys are wiped from memory after use.

@@ -50,6 +50,22 @@ pub struct ReceivedShare {
     pub imported_at: i64,
 }
 
+impl ReceivedShare {
+    /// Returns the size of the file in bytes, or of all its chunks if the package didn't say it.
+    pub fn file_size(&self) -> u64 {
+        self.cloud_endpoint
+            .get("_file_size")
+            .and_then(|value| value.as_u64())
+            .unwrap_or_else(|| u64::from(self.chunk_count) * u64::from(self.chunk_size))
+    }
+
+    /// Returns whether the share can't be used any more.
+    pub fn is_expired(&self, now_unix_seconds: i64) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| expires_at < now_unix_seconds)
+    }
+}
+
 /// Domain representation of a row in the `shares` (outgoing shares) table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareRecord {

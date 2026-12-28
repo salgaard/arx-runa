@@ -419,10 +419,10 @@ async fn write_share_download_config(
 /// staging directory so the caller can decrypt them for preview or export.
 ///
 /// Blobs are stored in the staging directory as `<blob_name>.blob`.
-/// The function does not decrypt the data — the caller must call
-/// `decrypt_file` with the wrapped file key from the `ReceivedShare` row.
+/// The function does not decrypt the data: [`crate::sharing::ReceivedFiles`] does that.
 ///
-/// Returns the list of local staging paths (one per chunk).
+/// Returns the list of local staging paths (one per chunk). The caller removes them with
+/// [`remove_fetched_blobs`].
 ///
 /// # Path prefix validation
 ///
@@ -499,7 +499,7 @@ pub(crate) async fn fetch_received_share_to_local(
 
     for (i, chunk_uuid) in received_share.chunk_uuids.iter().enumerate() {
         if !is_uuid_v4_str(chunk_uuid) {
-            cleanup_temp_files(&local_paths).await;
+            remove_fetched_blobs(&local_paths).await;
             if has_scoped_transport {
                 let _ = tokio::fs::remove_file(&conf_path).await;
             }
@@ -509,7 +509,7 @@ pub(crate) async fn fetch_received_share_to_local(
         let local_path = staging_directory.join(format!("{}.blob", chunk_uuid));
 
         if !local_path.starts_with(staging_directory) {
-            cleanup_temp_files(&local_paths).await;
+            remove_fetched_blobs(&local_paths).await;
             return Err(SharingError::InvalidSharePackage);
         }
 
@@ -519,7 +519,7 @@ pub(crate) async fn fetch_received_share_to_local(
             format!("{chunk_uuid}.blob")
         } else {
             if path_prefix.is_empty() {
-                cleanup_temp_files(&local_paths).await;
+                remove_fetched_blobs(&local_paths).await;
                 return Err(SharingError::InvalidSharePackage);
             }
             format!("{path_prefix}{chunk_uuid}.blob")
@@ -529,7 +529,7 @@ pub(crate) async fn fetch_received_share_to_local(
             .download_blob(&remote_path, &local_path)
             .await
         {
-            cleanup_temp_files(&local_paths).await;
+            remove_fetched_blobs(&local_paths).await;
             if has_scoped_transport {
                 let _ = tokio::fs::remove_file(&conf_path).await;
             }
@@ -543,7 +543,7 @@ pub(crate) async fn fetch_received_share_to_local(
         // blob file.  Without this check the missing file would only be
         // discovered later as a cryptic "decrypt failed: file not found" error.
         if !tokio::fs::try_exists(&local_path).await.unwrap_or(false) {
-            cleanup_temp_files(&local_paths).await;
+            remove_fetched_blobs(&local_paths).await;
             if has_scoped_transport {
                 let _ = tokio::fs::remove_file(&conf_path).await;
             }
@@ -571,9 +571,8 @@ fn is_uuid_v4_str(s: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Removes a list of local files on a best-effort basis, silently ignoring
-/// individual removal errors.
-async fn cleanup_temp_files(paths: &[PathBuf]) {
+/// Removes the encrypted chunks that [`fetch_received_share_to_local`] has fetched, as far as possible.
+pub(crate) async fn remove_fetched_blobs(paths: &[PathBuf]) {
     for path in paths {
         let _ = tokio::fs::remove_file(path).await;
     }

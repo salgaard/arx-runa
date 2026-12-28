@@ -232,6 +232,18 @@ impl CloudTransport for MockCloudTransport {
         Ok(matches)
     }
 
+    /// A share of this cloud can only be fetched through a clone of it, because it has no real login.
+    async fn generate_share_credentials(
+        &self,
+        path_prefix: &str,
+        _ttl_seconds: u32,
+    ) -> Result<Option<serde_json::Value>, CloudTransportError> {
+        Ok(Some(serde_json::json!({
+            "provider": "mock",
+            "path_prefix": path_prefix,
+        })))
+    }
+
     /// Each cloud has its own, and its clones have the same one.
     fn destination_id(&self) -> Option<&str> {
         let new_id = || uuid::Uuid::new_v4().to_string();

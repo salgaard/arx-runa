@@ -35,6 +35,28 @@ mod security_audit {
         results
     }
 
+    /// Returns the backend's source files without their tests.
+    fn production_sources() -> Vec<(std::path::PathBuf, String)> {
+        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let is_test_file = |path: &Path| {
+            path.components().any(|part| part.as_os_str() == "tests")
+                || path.ends_with("test_support.rs")
+                || path.ends_with("test_directory.rs")
+                || path.ends_with("security_audit.rs")
+        };
+        let tests_module = regex::Regex::new(r"#\[cfg\((?:test|all\(test, \w+\))\)\]\nmod ")
+            .expect("pattern must be valid");
+        collect_rs_source(&source_dir)
+            .into_iter()
+            .filter(|(path, _)| !is_test_file(path))
+            .map(|(path, content)| {
+                let content = content.replace("\r\n", "\n");
+                let production = tests_module.split(&content).next().unwrap_or_default();
+                (path, production.to_owned())
+            })
+            .collect()
+    }
+
     /// Verifies that no frontend `.rs` file calls the `local_storage` web_sys API.
     ///
     /// Direct `local_storage` access would persist sensitive data across sessions,
@@ -330,7 +352,6 @@ mod security_audit {
     /// make plain copies.
     #[test]
     fn test_key_copies_in_production_code_are_zeroized() {
-        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let plain_copy = regex::Regex::new(concat!(
             r"with_exposed\(\|(\w+)\| \*\w+\)",
             r"|\*[\w.]+\.expose\(\)",
@@ -340,20 +361,8 @@ mod security_audit {
 
         let mut checked_copies = 0;
         let mut violations = Vec::new();
-        for (path, content) in collect_rs_source(&source_dir) {
-            let is_test_file = path.components().any(|part| part.as_os_str() == "tests")
-                || path.ends_with("test_support.rs")
-                || path.ends_with("security_audit.rs");
-            if is_test_file {
-                continue;
-            }
-            let content = content.replace("\r\n", "\n");
-            let production = content
-                .split("#[cfg(test)]\nmod ")
-                .next()
-                .unwrap_or_default();
-
-            for copy in plain_copy.find_iter(production) {
+        for (path, production) in production_sources() {
+            for copy in plain_copy.find_iter(&production) {
                 checked_copies += 1;
                 let statement_start = production[..copy.start()]
                     .rfind([';', '{', '}'])
@@ -419,84 +428,51 @@ mod security_audit {
         assert!(checked_files > 0, "no capability files were checked");
     }
 
-    /// Verifies that the `tempfile` crate is not used inside the decrypt pipeline.
+    /// Verifies that only code that never has a decrypted file uses a temporary folder.
     ///
-    /// The decrypt pipeline must never write plaintext to OS temp directories.
-    /// Sibling atomic-swap files (`.arx-runa-decrypt-*.tmp`) use `std::fs`, not
-    /// the `tempfile` crate, and are in the user-chosen destination directory.
-    /// Any use of `tempfile::` in the pipeline would risk writing plaintext to
-    /// an OS-managed temp path (e.g. `%LOCALAPPDATA%\Temp`) where it could be
-    /// indexed by Windows Search or read by AV before deletion.
+    /// A preview, of the user's own file or of one from somebody else, must stay in memory: what was in a
+    /// temporary folder can often be restored, and it stays there if the app stops. A file that the
+    /// user saves only goes to the folder that they chose.
     #[test]
-    fn test_no_tempfile_crate_in_decrypt_pipeline() {
-        let manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let pipeline_src = Path::new(manifest_dir).join("src/storage/pipeline");
-        let target = concat!("tempfile", "::");
+    fn test_only_code_without_decrypted_files_uses_a_temporary_folder() {
+        let allowed = [
+            // The vault header, which isn't secret.
+            "ui/auth_commands.rs",
+            // `rclone.conf`, while the vault is open.
+            "storage/cloud/destination_session.rs",
+            // The empty receipts of a new share.
+            "storage/cloud/rclone.rs",
+            // The database, which is encrypted, next to the place where it belongs.
+            "storage/cloud/manifest_backup.rs",
+        ];
+        let temporary_folder =
+            regex::Regex::new(r"tempfile|temp_dir\(").expect("pattern must be valid");
 
-        let files = collect_rs_source(&pipeline_src);
-        assert!(
-            !files.is_empty(),
-            "No .rs files found under {pipeline_src:?} — check CARGO_MANIFEST_DIR",
-        );
-
-        let mut violations: Vec<String> = Vec::new();
-        for (path, content) in &files {
-            for (line_no, line) in content.lines().enumerate() {
-                let trimmed = line.trim_start();
-                // Skip comments and `use` import lines — test modules may import TempDir.
-                if line.contains(target)
-                    && !trimmed.starts_with("//")
-                    && !trimmed.starts_with("use ")
+        let mut allowed_uses = 0;
+        let mut violations = Vec::new();
+        for (path, production) in production_sources() {
+            for (index, line) in production.lines().enumerate() {
+                if line.trim_start().starts_with("//") || !temporary_folder.is_match(line) {
+                    continue;
+                }
+                if allowed
+                    .iter()
+                    .any(|allowed_path| path.ends_with(allowed_path))
                 {
-                    violations.push(format!(
-                        "{}:{}: {}",
-                        path.display(),
-                        line_no + 1,
-                        line.trim(),
-                    ));
+                    allowed_uses += 1;
+                } else {
+                    violations.push(format!("{}:{}", path.display(), index + 1));
                 }
             }
         }
 
         assert!(
-            violations.is_empty(),
-            "Zero-Trace violation: `{}` found in decrypt pipeline (plaintext must never \
-             be written to OS temp dirs):\n  {}",
-            target,
-            violations.join("\n  "),
+            allowed_uses > 0,
+            "the pattern no longer finds any use of a temporary folder"
         );
-    }
-
-    /// Verifies that the `tempfile` crate is not used in `file_commands.rs`.
-    ///
-    /// `get_file_content` must decrypt entirely in RAM via `download_file_to_memory`.
-    /// Any reintroduction of `tempfile::` here would write decrypted plaintext to
-    /// the OS temp directory before returning it over IPC.
-    #[test]
-    fn test_no_tempfile_crate_in_file_commands() {
-        let manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let file_commands = Path::new(manifest_dir).join("src/ui/file_commands.rs");
-        let target = concat!("tempfile", "::");
-
-        let content = fs::read_to_string(&file_commands).unwrap_or_else(|e| {
-            panic!(
-                "security audit: cannot read {}: {e}",
-                file_commands.display()
-            )
-        });
-
-        let violations: Vec<String> = content
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| line.contains(target) && !line.trim_start().starts_with("//"))
-            .map(|(i, line)| format!("{}:{}: {}", file_commands.display(), i + 1, line.trim()))
-            .collect();
-
         assert!(
             violations.is_empty(),
-            "Zero-Trace violation: `{}` found in file_commands.rs. \
-             `get_file_content` must decrypt to memory, not to OS temp dirs:\n  {}",
-            target,
+            "decrypted files must stay in memory, so don't use a temporary folder here:\n  {}",
             violations.join("\n  "),
         );
     }

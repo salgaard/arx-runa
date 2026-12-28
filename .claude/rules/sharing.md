@@ -18,3 +18,4 @@ paths:
 - Revocation blob deletion: sequential loop; on failure return `SharingError::RevocationPartial { failed_index }` with `shares.revoked_at` unchanged (retryable)
 - Shares never contain the vault's own `file_key`: `sharing::cloud` re-encrypts under a fresh share key, so revocation doesn't rotate `file_key`
 - `revoke_share` deletes the shared blobs and the `file_shares` snapshot only for the last active share of a `file_share_id`; before that, they stay for the other recipients
+- Files from others are opened and saved only with `ReceivedFiles` (`sharing/received_file.rs`). Everything in a share package comes from somebody else, so check it before it is used: the sizes decide how much memory is needed

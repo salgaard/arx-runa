@@ -16,6 +16,7 @@ pub mod wrap_key;
 
 pub use checksum::{VerifiedBlob, compute_checksum, verify_checksum};
 pub use decrypt_chunk::decrypt_chunk;
+pub(crate) use decrypt_chunk::decrypt_chunk_without_checksum;
 pub use encrypt_chunk::encrypt_chunk;
 pub use error::CryptoError;
 pub use generate_file_key::generate_file_key;

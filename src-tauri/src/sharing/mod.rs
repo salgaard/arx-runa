@@ -8,6 +8,7 @@ pub(crate) mod gdrive_api;
 pub(crate) mod hpke;
 mod identity;
 mod packages;
+mod received_file;
 pub(crate) mod received_remote;
 mod revocation;
 mod store;
@@ -18,6 +19,7 @@ pub use identity::{compute_fingerprint, export_public_key_bytes, public_key_qr_s
 #[cfg(test)]
 pub(crate) use packages::create_share_package;
 pub(crate) use packages::import_share_package;
+pub(crate) use received_file::ReceivedFiles;
 pub(crate) use revocation::revoke_share;
 pub use store::{Contact, FileShareSnapshot, ReceivedShare, ShareRecord, SharingStore};
 pub use types::{ContactId, DisplayName, Fingerprint, X25519PublicKey};

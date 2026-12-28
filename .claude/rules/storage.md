@@ -18,7 +18,8 @@ paths:
 
 ## Pipeline
 - `storage::pipeline::{encrypt_file,decrypt_file}` owns streaming chunk transforms; `storage::vault_ops::{upload_file,download_file}` owns orchestration
-- Plaintext buffers must be `Zeroizing<Vec<u8>>`; decrypt flow: `verify_checksum` before `decrypt_chunk` (`VerifiedBlob` enforces this — skipping is compile error)
+- There is one decryption of files in chunks, `EncryptedFile` in `storage/pipeline/encrypted_file.rs`, also for files from others: `decrypt_to_memory` for a preview, `decrypt_to_file` for a file that the user saves. What the user saves is written with `DestinationFile`, which never touches another file and leaves nothing behind if it fails
+- Plaintext buffers must be `Zeroizing<Vec<u8>>`; decrypt flow: `verify_checksum` before `decrypt_chunk` (`VerifiedBlob` enforces this — skipping is compile error); only files from others have no checksum
 - Decrypted content must never be written to temp files, OS caches, or thumbnails — RAM only; no exceptions for previews or intermediate processing steps
 - Hybrid routing decision: `storage::vault_ops::routing::decide`
 - Storage must never depend on `tauri::`: it reports progress through a callback, and the command in `ui` sends it on with a `Channel<T>`

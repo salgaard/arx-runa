@@ -62,11 +62,11 @@ These are the rules the code must always follow. This page is kept up to date wi
 - The key file, where the user chose to save it, but never in the folder with the vaults.
 - Cloud logins for rclone, only while they are needed: `rclone.conf` while the vault is open (issue 18 in [Known Issues](../known-issues.md)), and temporary files when you sign in, fetch a vault, back up, move the vault or share.
 
-The code breaks this in two places: previews of files from others are written to disk (issue 55), and some of the temporary login files can stay there after a crash (issue 60).
+The code breaks this in one place: some of the temporary login files can stay there after a crash (issue 60).
 
 **Accepted limitation — video buffer handoff**: The video streaming handler (`video_stream.rs`) copies decrypted frame bytes into a plain `Vec<u8>` via `.to_vec()` before passing them to Tauri's URI-scheme `ResponseBuilder::body()`. Once Tauri takes ownership the bytes cannot be zeroized; no `Zeroizing` wrapper or explicit wipe is possible within the current Tauri URI-scheme responder API. This is a known, scoped exception to the in-memory transient-plaintext rule. The inline source comment marks the site for future review if the Tauri API gains a zeroize-after-send callback.
 
-**Code**: `storage/pipeline/decrypt_file.rs`, `ui/video_stream.rs`, `src/state` in the window
+**Code**: `storage/pipeline/encrypted_file.rs`, `sharing/received_file.rs`, `ui/video_stream.rs`, `src/state` in the window
 
 **Tests**: all of `ui/security_audit.rs`
 

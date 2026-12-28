@@ -56,12 +56,18 @@ pub(crate) fn parse_chunk_size_bytes(value: &str) -> Result<u64, StorageError> {
     let chunk_size = value.parse::<u64>().map_err(|_| {
         StorageError::Database("invalid chunk_size_bytes: not an integer".to_owned())
     })?;
+    validate_chunk_size_bytes(chunk_size)?;
+    Ok(chunk_size)
+}
+
+/// Checks that a vault can have this chunk size.
+pub(crate) fn validate_chunk_size_bytes(chunk_size: u64) -> Result<(), StorageError> {
     if !(131_072..=67_108_864).contains(&chunk_size) {
         return Err(StorageError::Database(
             "invalid chunk_size_bytes: out of range".to_owned(),
         ));
     }
-    Ok(chunk_size)
+    Ok(())
 }
 
 /// Validates chunk padding exactly matches vault `chunk_size_bytes`.
