@@ -606,8 +606,12 @@ impl<Action: Future<Output = ()> + Send + 'static> CloudTransport for CloudWithS
         self.cloud.download_blob(remote_path, local_path).await
     }
 
-    async fn delete_blob(&self, remote_path: &str) -> Result<(), CloudTransportError> {
-        self.cloud.delete_blob(remote_path).await
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.delete_for_good(remote_path).await
+    }
+
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.move_to_trash(remote_path).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
@@ -897,8 +901,12 @@ impl CloudTransport for CloudThatNeverAnswers {
         self.cloud.download_blob(remote_path, local_path).await
     }
 
-    async fn delete_blob(&self, remote_path: &str) -> Result<(), CloudTransportError> {
-        self.cloud.delete_blob(remote_path).await
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.delete_for_good(remote_path).await
+    }
+
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.move_to_trash(remote_path).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {

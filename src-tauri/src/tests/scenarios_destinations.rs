@@ -19,7 +19,7 @@ use crate::storage::cloud::destination_session::{
     DestinationSession, TemporaryRcloneConfig, create_session_rclone_dir,
     insert_destination_session,
 };
-use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport};
+use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport, OLD_LISTS};
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
@@ -577,7 +577,7 @@ async fn test_backup_that_misses_a_file_is_repaired() {
         for blob_name in &lost {
             vault
                 .backup
-                .delete_blob(&blob_remote_path(blob_name))
+                .delete_for_good(&blob_remote_path(blob_name))
                 .await
                 .unwrap();
         }
@@ -597,7 +597,7 @@ async fn test_backup_that_was_emptied_is_filled_but_a_missing_drive_is_not() {
     vault.push().await.unwrap();
     vault.back_up().await;
     for path in vault.backup.list_blobs("").await.unwrap() {
-        vault.backup.delete_blob(&path).await.unwrap();
+        vault.backup.delete_for_good(&path).await.unwrap();
     }
     let not_found = CloudTransportErrorKind::NotFound;
 
@@ -638,6 +638,66 @@ async fn test_backup_skips_queued_files_that_are_already_there() {
 
     assert_eq!((counts.uploaded, counts.failed), (0, 0));
     assert!(vault.queued().await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// What the storages keep of deleted and replaced files
+// ---------------------------------------------------------------------------
+
+/// If the app deletes a blob by mistake, the user can still get it back from the provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_deleted_files_go_to_the_trash_in_the_storage_and_the_backup() {
+    let vault = VaultWithBackup::create().await;
+    let pending = vault.staging.path().join("pending");
+    let (node_id, _) = stage_one_file(&vault.store, &vault.key_encryption_key, &pending).await;
+    let blob_name = vault.store.get_chunks(node_id).await.unwrap()[0]
+        .blob_name
+        .clone();
+    vault.push().await.unwrap();
+    vault.back_up().await;
+
+    vault.store.delete_node(node_id).await.unwrap();
+    vault.push().await.unwrap();
+    assert_eq!(vault.back_up().await.deleted, 1);
+
+    for storage in [&vault.primary, &vault.backup] {
+        assert!(storage.list_blobs("vault/").await.unwrap().is_empty());
+        assert_eq!(storage.trash().await, paths_of(&[&blob_name]));
+    }
+}
+
+/// Old lists must not stay in a backup either. But a backup that has everything has worked, also if they
+/// can't be removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_backup_keeps_no_old_lists() {
+    let vault = VaultWithBackup::create().await;
+    vault.add_file().await;
+    vault.push().await.unwrap();
+    vault.back_up().await;
+    vault
+        .backup
+        .inject_failure(OLD_LISTS, CloudTransportErrorKind::AuthenticationFailed)
+        .await;
+
+    assert_eq!(vault.back_up().await.failed, 0);
+    assert_eq!(
+        vault.backup.old_versions().await,
+        [MANIFEST_BACKUP_BLOB_NAME]
+    );
+    assert_eq!(vault.back_up().await.failed, 0);
+    assert!(vault.backup.old_versions().await.is_empty());
+}
+
+/// Reading the whole folder costs time and money, so it isn't done at every sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_trash_is_emptied_once_a_day_in_the_storage_and_the_backup() {
+    let vault = VaultWithBackup::create().await;
+    for _ in 0..2 {
+        vault.push().await.unwrap();
+        vault.back_up().await;
+    }
+    assert_eq!(vault.primary.trash_emptied(), 1);
+    assert_eq!(vault.backup.trash_emptied(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -728,14 +788,14 @@ async fn test_files_missing_from_backup_are_counted_once_and_without_waiting_fil
     for blob_name in &large {
         vault
             .backup
-            .delete_blob(&blob_remote_path(blob_name))
+            .delete_for_good(&blob_remote_path(blob_name))
             .await
             .unwrap();
         assert_eq!(missing().await.unwrap(), 1, "one file isn't complete");
     }
     vault
         .backup
-        .delete_blob(&blob_remote_path(&small[0]))
+        .delete_for_good(&blob_remote_path(&small[0]))
         .await
         .unwrap();
     assert_eq!(missing().await.unwrap(), 2);
@@ -767,7 +827,11 @@ impl CloudTransport for SilentCloud {
         std::future::pending().await
     }
 
-    async fn delete_blob(&self, _: &str) -> Result<(), CloudTransportError> {
+    async fn delete_for_good(&self, _: &str) -> Result<(), CloudTransportError> {
+        unreachable!("the check changes nothing")
+    }
+
+    async fn move_to_trash(&self, _: &str) -> Result<(), CloudTransportError> {
         unreachable!("the check changes nothing")
     }
 

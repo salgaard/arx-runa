@@ -8,6 +8,7 @@ use super::destination_session::list_destination_sessions;
 use super::folder_check::{FolderContents, check_backup_before_writing};
 use super::key_upload::{VaultToSend, remove_next_manifests};
 use super::manifest_backup::MANIFEST_BACKUP_BLOB_NAME;
+use super::old_versions::{empty_trash_once_a_day, remove_old_lists};
 use super::sync::{SyncError, pending_blob_path};
 use super::vault_header::VaultHeader;
 use super::vault_header_io::{VAULT_HEADER_BLOB_NAME, upload_vault_header};
@@ -18,7 +19,7 @@ use crate::storage::sqlcipher::SqlCipherMetadataStore;
 use crate::storage::validation::validate_blob_name_uuid_v4;
 
 /// Folder with the vault's blobs, relative to the vault's own folder in the cloud.
-const BLOB_FOLDER: &str = "vault/";
+pub(super) const BLOB_FOLDER: &str = "vault/";
 const LIST_BLOBS_MAX_ATTEMPTS: u32 = 3;
 const LIST_BLOBS_RETRY_DELAY: Duration = if cfg!(test) {
     Duration::ZERO
@@ -162,11 +163,11 @@ async fn delete_removed_blobs(
             tracing::warn!(destination_id, %remote_path, "skipping a file that isn't a blob");
             continue;
         }
-        let mut result = destination_transport.delete_blob(remote_path).await;
+        let mut result = destination_transport.move_to_trash(remote_path).await;
         if let Err(error) = &result {
             tracing::warn!(destination_id, %remote_path, error = %error, "could not delete a blob; trying again");
             tokio::time::sleep(Duration::from_secs(3)).await;
-            result = destination_transport.delete_blob(remote_path).await;
+            result = destination_transport.move_to_trash(remote_path).await;
         }
         match result {
             Ok(()) => deleted += 1,
@@ -237,8 +238,8 @@ pub(crate) async fn sync_to_destination(
     // A folder that can't be checked only gets new blobs: nothing in it is replaced or deleted.
     // A damaged header is replaced, because that repairs the backup.
     let may_replace = folder_contents.is_ok();
-    let may_delete =
-        mirror_mode && may_replace && !matches!(folder_contents, Ok(FolderContents::DamagedHeader));
+    let is_this_vault =
+        may_replace && !matches!(folder_contents, Ok(FolderContents::DamagedHeader));
 
     // An empty backup and a drive that isn't connected look the same. Only the backup takes the
     // header, and for the drive it would be wrong to download the whole vault.
@@ -347,6 +348,7 @@ pub(crate) async fn sync_to_destination(
             .map_err(|error| error.to_string()),
         _ => Ok(()),
     };
+    let mut has_manifest = false;
     if may_replace {
         let result = match &replaced_keys {
             Ok(()) => vault_to_send
@@ -356,7 +358,7 @@ pub(crate) async fn sync_to_destination(
                 .map_err(|error| error.to_string()),
             Err(error) => Err(error.clone()),
         };
-        let has_manifest = result.is_ok();
+        has_manifest = result.is_ok();
         save_result(
             metadata_store,
             destination_id,
@@ -381,6 +383,9 @@ pub(crate) async fn sync_to_destination(
             .map(|_| ())
             .map_err(|error| error.to_string()),
     };
+    if has_manifest && header_result.is_ok() {
+        remove_old_lists(destination_transport).await;
+    }
     save_result(
         metadata_store,
         destination_id,
@@ -390,7 +395,7 @@ pub(crate) async fn sync_to_destination(
     )
     .await?;
 
-    if may_delete {
+    if mirror_mode && is_this_vault {
         counts.deleted = delete_removed_blobs(
             destination_id,
             destination_transport,
@@ -398,6 +403,9 @@ pub(crate) async fn sync_to_destination(
             all_blob_names,
         )
         .await;
+    }
+    if is_this_vault {
+        empty_trash_once_a_day(destination_transport, metadata_store).await;
     }
     Ok(counts)
 }

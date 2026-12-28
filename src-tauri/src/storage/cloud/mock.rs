@@ -1,8 +1,9 @@
 //! In-memory [`CloudTransport`] mock.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -27,10 +28,24 @@ pub enum CloudTransportErrorKind {
     Other(String),
 }
 
+/// Path for [`MockCloudTransport::inject_failure`] that lets the removal of old lists fail.
+#[cfg(any(test, feature = "test-utils"))]
+pub const OLD_LISTS: &str = "old lists";
+/// Path for [`MockCloudTransport::inject_failure`] that lets emptying the trash fail.
+#[cfg(any(test, feature = "test-utils"))]
+pub const TRASH: &str = "trash";
+
 /// In-memory cloud transport backed by a `HashMap<String, Vec<u8>>`.
 #[derive(Debug, Default, Clone)]
 pub struct MockCloudTransport {
     blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    trash: Arc<Mutex<BTreeSet<String>>>,
+    /// Paths of files that were replaced. Like Backblaze B2, this cloud keeps them.
+    old_versions: Arc<Mutex<BTreeSet<String>>>,
+    trash_emptied: Arc<AtomicUsize>,
+    trash_position: Arc<Mutex<Option<String>>>,
+    last_trash_start: Arc<Mutex<Option<Option<String>>>>,
+    destination_id: Arc<OnceLock<String>>,
     #[cfg(any(test, feature = "test-utils"))]
     failure_paths: Arc<Mutex<HashMap<String, (CloudTransportErrorKind, usize)>>>,
 }
@@ -39,6 +54,31 @@ impl MockCloudTransport {
     /// Creates an empty in-memory transport.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the paths of the files in the trash. Those that were deleted for good aren't there.
+    pub async fn trash(&self) -> Vec<String> {
+        self.trash.lock().await.iter().cloned().collect()
+    }
+
+    /// Returns the paths of the files that still have an old version with other contents.
+    pub async fn old_versions(&self) -> Vec<String> {
+        self.old_versions.lock().await.iter().cloned().collect()
+    }
+
+    /// Returns how often the trash was emptied.
+    pub fn trash_emptied(&self) -> usize {
+        self.trash_emptied.load(Ordering::SeqCst)
+    }
+
+    /// Lets the next time that the trash is emptied stop at `path`.
+    pub async fn leave_trash_at(&self, path: &str) {
+        *self.trash_position.lock().await = Some(path.to_owned());
+    }
+
+    /// Returns where the trash was emptied from the last time. `None` if it never was.
+    pub async fn last_trash_start(&self) -> Option<Option<String>> {
+        self.last_trash_start.lock().await.clone()
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -103,10 +143,17 @@ impl CloudTransport for MockCloudTransport {
         self.check_failure(remote_path).await?;
 
         let bytes = tokio::fs::read(local_path).await?;
-        self.blobs
+        let replaced = self
+            .blobs
             .lock()
             .await
-            .insert(remote_path.to_owned(), bytes);
+            .insert(remote_path.to_owned(), bytes.clone());
+        if replaced.is_some_and(|old_bytes| old_bytes != bytes) {
+            self.old_versions
+                .lock()
+                .await
+                .insert(remote_path.to_owned());
+        }
         Ok(())
     }
 
@@ -129,12 +176,44 @@ impl CloudTransport for MockCloudTransport {
         Ok(())
     }
 
-    async fn delete_blob(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
         #[cfg(any(test, feature = "test-utils"))]
         self.check_failure(remote_path).await?;
 
         self.blobs.lock().await.remove(remote_path);
+        self.old_versions.lock().await.remove(remote_path);
         Ok(())
+    }
+
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        #[cfg(any(test, feature = "test-utils"))]
+        self.check_failure(remote_path).await?;
+
+        if self.blobs.lock().await.remove(remote_path).is_some() {
+            self.trash.lock().await.insert(remote_path.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn remove_old_lists(&self) -> Result<(), CloudTransportError> {
+        #[cfg(any(test, feature = "test-utils"))]
+        self.check_failure(OLD_LISTS).await?;
+
+        let is_blob = |path: &String| path.starts_with("vault/") || path.starts_with("shared/");
+        self.old_versions.lock().await.retain(is_blob);
+        Ok(())
+    }
+
+    async fn empty_trash(
+        &self,
+        start: Option<&str>,
+    ) -> Result<Option<String>, CloudTransportError> {
+        #[cfg(any(test, feature = "test-utils"))]
+        self.check_failure(TRASH).await?;
+
+        self.trash_emptied.fetch_add(1, Ordering::SeqCst);
+        *self.last_trash_start.lock().await = Some(start.map(str::to_owned));
+        Ok(self.trash_position.lock().await.take())
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
@@ -151,6 +230,12 @@ impl CloudTransport for MockCloudTransport {
             .collect();
         matches.sort_unstable();
         Ok(matches)
+    }
+
+    /// Each cloud has its own, and its clones have the same one.
+    fn destination_id(&self) -> Option<&str> {
+        let new_id = || uuid::Uuid::new_v4().to_string();
+        Some(self.destination_id.get_or_init(new_id))
     }
 
     async fn cleanup_session_artifacts(&self) -> Result<(), CloudTransportError> {
@@ -239,7 +324,7 @@ mod tests {
             .upload_blob(&source_path, "vault/a.blob")
             .await
             .unwrap();
-        transport.delete_blob("vault/a.blob").await.unwrap();
+        transport.delete_for_good("vault/a.blob").await.unwrap();
 
         let result = transport
             .download_blob("vault/a.blob", &download_path)
@@ -251,7 +336,7 @@ mod tests {
     async fn test_mock_delete_nonexistent_path_is_idempotent() {
         let transport = MockCloudTransport::new();
 
-        let result = transport.delete_blob("missing").await;
+        let result = transport.delete_for_good("missing").await;
         assert!(result.is_ok());
     }
 
@@ -398,7 +483,7 @@ mod tests {
             )
             .await;
 
-        let result = transport.delete_blob("vault/io").await;
+        let result = transport.delete_for_good("vault/io").await;
         match result {
             Err(CloudTransportError::IoError(error)) => {
                 assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
@@ -448,7 +533,7 @@ mod tests {
             )
             .await;
 
-        let result = transport.delete_blob("vault/other").await;
+        let result = transport.delete_for_good("vault/other").await;
         assert!(matches!(
             result,
             Err(CloudTransportError::Other(message)) if message == "forced-other"

@@ -91,7 +91,7 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
     );
 
     transport
-        .delete_blob("round-trip/test.blob")
+        .delete_for_good("round-trip/test.blob")
         .await
         .expect("delete should succeed");
 

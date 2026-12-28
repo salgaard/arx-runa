@@ -300,7 +300,7 @@ async fn build_new_file_share(
         if let Err(error) = tokio::fs::write(&local_path, &blob).await {
             let _ = tokio::fs::remove_file(&local_path).await;
             for remote in &uploaded_remote_paths {
-                let _ = cloud.delete_blob(remote).await;
+                let _ = cloud.move_to_trash(remote).await;
             }
             return Err(SharingError::CloudOperation(format!(
                 "share blob staging write failed (chunk {index}): {error}"
@@ -309,7 +309,7 @@ async fn build_new_file_share(
         if let Err(error) = cloud.upload_blob(&local_path, &remote_path).await {
             let _ = tokio::fs::remove_file(&local_path).await;
             for remote in &uploaded_remote_paths {
-                let _ = cloud.delete_blob(remote).await;
+                let _ = cloud.move_to_trash(remote).await;
             }
             return Err(SharingError::CloudOperation(format!(
                 "share blob upload failed (chunk {index}): {error}"

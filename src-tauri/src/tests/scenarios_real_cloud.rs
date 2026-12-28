@@ -12,15 +12,19 @@ use std::sync::Once;
 
 use uuid::Uuid;
 
+use crate::auth::Tier;
 use crate::auth::ceremonies::test_support::*;
 use crate::crypto::{
     FileId, KeyEncryptionKey, ManifestKey, SqlcipherKey, WrappedFileKey, unwrap_file_key,
 };
-use crate::storage::cloud::{CloudTransport, MANIFEST_BACKUP_BLOB_NAME};
+use crate::storage::cloud::{
+    CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
+};
 use crate::storage::{
     BackupSyncMode, CloudEndpoint, DestinationSessionPublic, DestinationType, MetadataStore,
     RcloneTransport, SqlCipherMetadataStore, SyncConfig, decrypt_file, push_vault, upload_file,
 };
+use crate::tests::scenarios_key_change::change_test_password;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -146,8 +150,48 @@ fn build_b2_transport(
 async fn cleanup_transport(transport: &RcloneTransport) {
     let blobs = transport.list_blobs("").await.unwrap_or_default();
     for blob in blobs {
-        let _ = transport.delete_blob(&blob).await;
+        let _ = transport.delete_for_good(&blob).await;
     }
+}
+
+/// A blob and a list, as they are when the app deletes them.
+const DELETED_BLOB: &str = "vault/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.blob";
+const DELETED_LIST: &str = "manifest/manifest-backup-0123456789abcdef.blob";
+
+/// Asks rclone itself, because the app's own listing doesn't show what the provider keeps. Returns the
+/// lines of its answer, sorted.
+fn ask_rclone(config_path: &Path, arguments: &[&str]) -> Vec<String> {
+    let output = std::process::Command::new(bundled_rclone())
+        .arg("--config")
+        .arg(config_path)
+        .args(arguments)
+        .output()
+        .expect("rclone must run");
+    assert!(output.status.success(), "rclone {arguments:?} must work");
+    let output = String::from_utf8(output.stdout).expect("rclone writes UTF-8");
+    let mut lines: Vec<String> = output.lines().map(str::to_owned).collect();
+    lines.sort();
+    lines
+}
+
+/// Uploads a small file with these contents.
+async fn upload_text(transport: &RcloneTransport, remote_path: &str, contents: &str) {
+    let directory = temp_dir();
+    let path = directory.path().join("file");
+    std::fs::write(&path, contents).unwrap();
+    transport
+        .upload_blob(&path, remote_path)
+        .await
+        .expect("upload must succeed");
+}
+
+/// Uploads a list twice and a blob once, and deletes them the way the app does.
+async fn delete_a_list_and_a_blob(transport: &RcloneTransport) {
+    upload_text(transport, DELETED_LIST, "with the first password").await;
+    upload_text(transport, DELETED_LIST, "with the second password").await;
+    upload_text(transport, DELETED_BLOB, "blob").await;
+    transport.delete_for_good(DELETED_LIST).await.unwrap();
+    transport.move_to_trash(DELETED_BLOB).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +522,113 @@ async fn test_b2_backup_round_trip_bytes_survive_upload_and_download() {
 }
 
 // ---------------------------------------------------------------------------
+// P6/B2: what is left of deleted and replaced files
+// ---------------------------------------------------------------------------
+
+/// B2 brings the version before the newest one back if only that one is deleted.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
+async fn test_b2_deleted_list_is_gone_and_deleted_blob_can_be_brought_back() {
+    let creds = b2_test_config();
+    let path_prefix = format!("ci-{}", Uuid::new_v4().simple());
+    let config_temp = temp_dir();
+    let config_path = config_temp.path().join("rclone.conf");
+    let transport = build_b2_transport(
+        &config_path,
+        &creds.bucket,
+        &path_prefix,
+        &creds.key_id,
+        &creds.app_key,
+    );
+
+    delete_a_list_and_a_blob(&transport).await;
+
+    let visible = transport.list_blobs("").await.unwrap();
+    let folder = format!("arxb2test:{}/{path_prefix}", creds.bucket);
+    let all_versions = ["lsf", "-R", "--files-only", "--b2-versions", &folder];
+    let kept = ask_rclone(&config_path, &all_versions);
+    let again = transport.delete_for_good(DELETED_LIST).await;
+    let removed_blob = transport.delete_for_good(DELETED_BLOB).await;
+    let left = ask_rclone(&config_path, &all_versions);
+
+    assert!(visible.is_empty(), "{visible:?}");
+    let blob_name = DELETED_BLOB.strip_suffix(".blob").unwrap();
+    assert_eq!(kept.len(), 1, "only the blob may be kept: {kept:?}");
+    assert!(kept[0].starts_with(blob_name), "{kept:?}");
+    for result in [again, removed_blob] {
+        assert!(matches!(result, Err(CloudTransportError::NotFound)));
+    }
+    assert!(
+        left.is_empty(),
+        "the hidden blob must be gone too: {left:?}"
+    );
+}
+
+/// After a real password change, only the new header and list are left. A list that an older version of the
+/// app has only hidden goes too. A blob that was deleted just now stays, and so does a folder with a
+/// similar name.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
+async fn test_b2_nothing_that_the_old_password_opens_is_left_after_a_password_change() {
+    let creds = b2_test_config();
+    let vault = create_vault_on_disk(Tier::One).await;
+    let path_prefix = format!("ci-{}", Uuid::new_v4().simple());
+    let other_prefix = format!("{path_prefix}-other");
+    let config_temp = temp_dir();
+    let [config_path, other_config_path] =
+        ["vault.conf", "other.conf"].map(|name| config_temp.path().join(name));
+    let [transport, other_folder] = [
+        (&config_path, &path_prefix),
+        (&other_config_path, &other_prefix),
+    ]
+    .map(|(config_path, path_prefix)| {
+        build_b2_transport(
+            config_path,
+            &creds.bucket,
+            path_prefix,
+            &creds.key_id,
+            &creds.app_key,
+        )
+    });
+    let versions_in = |prefix: &str| {
+        let folder = format!("arxb2test:{}/{prefix}", creds.bucket);
+        ask_rclone(
+            &config_path,
+            &["lsf", "-R", "--files-only", "--b2-versions", &folder],
+        )
+    };
+    for contents in ["first", "second"] {
+        upload_text(&other_folder, VAULT_HEADER_BLOB_NAME, contents).await;
+    }
+    for path in [DELETED_BLOB, DELETED_LIST] {
+        upload_text(&transport, path, path).await;
+        transport.move_to_trash(path).await.unwrap();
+    }
+    let hidden = versions_in(&path_prefix);
+
+    vault.sync_with(&transport).await.expect("sync must work");
+    let is_in_cloud = change_test_password(&vault, &transport, None).await;
+
+    let mut in_vault = versions_in(&path_prefix);
+    let in_other_folder = versions_in(&other_prefix);
+    cleanup_transport(&transport).await;
+    let _ = transport.delete_for_good(DELETED_BLOB).await;
+    cleanup_transport(&other_folder).await;
+
+    assert!(is_in_cloud.expect("the password must be changed"));
+    assert_eq!(hidden.len(), 2, "both must be there at first: {hidden:?}");
+    let blob_name = DELETED_BLOB.strip_suffix(".blob").unwrap();
+    let deleted_blob = in_vault.pop().expect("something must be there");
+    assert!(deleted_blob.starts_with(blob_name), "{deleted_blob}");
+    assert_eq!(
+        in_vault,
+        [MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME],
+        "nothing older may be left"
+    );
+    assert_eq!(in_other_folder.len(), 2, "{in_other_folder:?}");
+}
+
+// ---------------------------------------------------------------------------
 // P6/Drive: push_vault → manifest blob present in Drive
 // ---------------------------------------------------------------------------
 
@@ -650,6 +801,32 @@ async fn test_gdrive_backup_round_trip_bytes_survive_upload_and_download() {
         result, source_bytes,
         "decrypted bytes must be identical to the original after Drive round trip"
     );
+}
+
+// ---------------------------------------------------------------------------
+// P6/Drive: what is left of deleted files
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
+async fn test_gdrive_deleted_list_is_gone_and_deleted_blob_is_in_the_trash() {
+    let creds = gdrive_test_config();
+    let path_prefix = format!("arx-runa-test/ci-{}", Uuid::new_v4().simple());
+    let config_temp = temp_dir();
+    let config_path = config_temp.path().join("rclone.conf");
+    let transport = build_gdrive_transport(&config_path, &path_prefix, &creds);
+
+    delete_a_list_and_a_blob(&transport).await;
+
+    let visible = transport.list_blobs("").await.unwrap();
+    let folder = format!("arxdrivetest:{path_prefix}");
+    let in_trash = ask_rclone(
+        &config_path,
+        &["lsf", "-R", "--files-only", "--drive-trashed-only", &folder],
+    );
+
+    assert!(visible.is_empty(), "{visible:?}");
+    assert_eq!(in_trash, [DELETED_BLOB]);
 }
 
 // ---------------------------------------------------------------------------
@@ -835,4 +1012,72 @@ async fn test_onedrive_backup_round_trip_bytes_survive_upload_and_download() {
         result, source_bytes,
         "decrypted bytes must be identical to the original after OneDrive round trip"
     );
+}
+
+// ---------------------------------------------------------------------------
+// P6/OneDrive: what is left of deleted files
+// ---------------------------------------------------------------------------
+
+/// Asks OneDrive to bring a deleted file back, and returns whether it could. It can as long as the file
+/// is in the trash. Nothing in rclone shows that.
+async fn onedrive_can_restore(config_path: &Path, drive_id: &str, item_id: &str) -> bool {
+    let config = std::fs::read_to_string(config_path).unwrap();
+    let token = config
+        .lines()
+        .find_map(|line| line.strip_prefix("token = "))
+        .expect("rclone must have saved its new token");
+    let token: serde_json::Value = serde_json::from_str(token).unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{item_id}/restore"
+        ))
+        .bearer_auth(token["access_token"].as_str().unwrap())
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("OneDrive must answer");
+    let status = response.status();
+    assert!(
+        status.is_success() || status == reqwest::StatusCode::NOT_FOUND,
+        "OneDrive must say whether it has the file: {status}"
+    );
+    status.is_success()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
+async fn test_onedrive_deleted_list_is_gone_and_deleted_blob_is_in_the_trash() {
+    let creds = onedrive_test_config();
+    let path_prefix = format!("arx-runa-test/ci-{}", Uuid::new_v4().simple());
+    let config_temp = temp_dir();
+    let config_path = config_temp.path().join("rclone.conf");
+    let transport = build_onedrive_transport(
+        &config_path,
+        &path_prefix,
+        &creds.refresh_token,
+        &creds.drive_id,
+    );
+    for path in [DELETED_LIST, DELETED_BLOB] {
+        upload_text(&transport, path, path).await;
+    }
+    let [list_id, blob_id] = [DELETED_LIST, DELETED_BLOB].map(|path| {
+        let file = format!("arxonedrivetest:{path_prefix}/{path}");
+        let answer = ask_rclone(&config_path, &["lsjson", "--stat", &file]).concat();
+        // rclone lists the braces and the lines in between, so only the ID is taken.
+        let (_, id) = answer.split_once("\"ID\":").expect("the file has an ID");
+        let id = id.split('"').nth(1).unwrap();
+        id.rsplit('#').next().unwrap().to_owned()
+    });
+
+    transport.delete_for_good(DELETED_LIST).await.unwrap();
+    transport.move_to_trash(DELETED_BLOB).await.unwrap();
+
+    let visible = transport.list_blobs("").await.unwrap();
+    let has_list = onedrive_can_restore(&config_path, &creds.drive_id, &list_id).await;
+    let has_blob = onedrive_can_restore(&config_path, &creds.drive_id, &blob_id).await;
+    cleanup_transport(&transport).await;
+
+    assert!(visible.is_empty(), "{visible:?}");
+    assert!(!has_list, "the list must be gone for good");
+    assert!(has_blob, "the blob must be in the trash");
 }

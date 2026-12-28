@@ -1037,7 +1037,11 @@ mod tests {
             Ok(())
         }
 
-        async fn delete_blob(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+        async fn delete_for_good(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+            Ok(())
+        }
+
+        async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
             Ok(())
         }
 

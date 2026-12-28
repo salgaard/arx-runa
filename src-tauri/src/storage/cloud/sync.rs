@@ -26,6 +26,7 @@ use super::key_upload::{
 use super::manifest_backup::{
     MANIFEST_BACKUP_BLOB_NAME, ManifestBackupSyncError, download_manifest_backup,
 };
+use super::old_versions::{empty_trash_once_a_day, remove_old_lists};
 use super::remote_path::validate_remote_path;
 use super::vault_header::VaultHeader;
 use super::vault_header_io::{VAULT_HEADER_BLOB_NAME, VaultHeaderSyncError, upload_vault_header};
@@ -715,7 +716,9 @@ pub async fn push_vault(
         tracing::warn!(?error, "Failed to note that the cloud has the new keys");
     }
     remove_next_manifests(cloud_transport, vault_header, metadata_store).await;
+    remove_old_lists(cloud_transport).await;
     drain_pending_deletions(metadata_store, cloud_transport).await?;
+    empty_trash_once_a_day(cloud_transport, metadata_store).await;
 
     Ok(PushReport {
         blobs_uploaded: successful_uploads.len(),
@@ -805,6 +808,8 @@ pub async fn pull_vault(
 }
 
 /// Deletes cloud-side vault blobs plus manifest backup and vault header.
+///
+/// The blobs go to the trash like all others, but on Backblaze B2 only a later sync would empty that.
 pub async fn delete_vault_from_cloud(
     cloud_transport: &dyn CloudTransport,
 ) -> Result<CloudDeletionReport, SyncError> {
@@ -822,7 +827,7 @@ pub async fn delete_vault_from_cloud(
             report.vault_blobs_failed.push(blob_path);
             continue;
         }
-        match cloud_transport.delete_blob(&blob_path).await {
+        match cloud_transport.move_to_trash(&blob_path).await {
             Ok(()) => report.vault_blobs_deleted += 1,
             Err(_) => report.vault_blobs_failed.push(blob_path),
         }
@@ -830,12 +835,12 @@ pub async fn delete_vault_from_cloud(
 
     let next_manifests_deleted = remove_all_next_manifests(cloud_transport).await;
     report.manifest_backup_deleted = cloud_transport
-        .delete_blob(MANIFEST_BACKUP_BLOB_NAME)
+        .delete_for_good(MANIFEST_BACKUP_BLOB_NAME)
         .await
         .is_ok()
         && next_manifests_deleted;
     report.vault_header_deleted = cloud_transport
-        .delete_blob(VAULT_HEADER_BLOB_NAME)
+        .delete_for_good(VAULT_HEADER_BLOB_NAME)
         .await
         .is_ok();
     Ok(report)
@@ -865,7 +870,7 @@ fn build_blob_remote_path(blob_name: &str) -> Result<String, SyncError> {
     Ok(remote_path)
 }
 
-fn validate_vault_blob_remote_path(path: &str) -> Result<(), SyncError> {
+pub(super) fn validate_vault_blob_remote_path(path: &str) -> Result<(), SyncError> {
     validate_remote_path(path)?;
     if !path.starts_with("vault/") || !path.ends_with(".blob") {
         return Err(SyncError::Transport {
@@ -953,7 +958,7 @@ pub(crate) async fn drain_pending_deletions(
                 }
             };
 
-            match cloud_transport.delete_blob(&remote_path).await {
+            match cloud_transport.move_to_trash(&remote_path).await {
                 Ok(()) => {
                     metadata_store.mark_deletion_complete(&blob_name).await?;
                     completed += 1;

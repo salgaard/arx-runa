@@ -40,7 +40,7 @@ pub(crate) async fn revoke_share(
             .map_err(|error| SharingError::CloudOperation(error.to_string()))?;
 
         for (index, blob_path) in blob_paths.iter().enumerate() {
-            match cloud.delete_blob(blob_path).await {
+            match cloud.move_to_trash(blob_path).await {
                 Ok(()) | Err(CloudTransportError::NotFound) => {}
                 Err(_) => {
                     return Err(SharingError::RevocationPartial {

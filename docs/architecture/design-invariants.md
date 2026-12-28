@@ -184,6 +184,22 @@ A list sent in the seconds between the second check and the upload can still be 
 
 **Tests**: all of `tests/scenarios_fetch_vault.rs`
 
+### 22) Lists are deleted for good, blobs go to the trash
+
+**Invariant**: A replaced password still opens an old header and an old list of files, so those are deleted for good (`delete_for_good`). Blobs go to the provider's trash (`move_to_trash`), as a safety net against mistakes in the app. Every deletion must choose one of the two. If a provider refuses to delete for good, for example because of the rights of the login, the file goes to the trash, and it still counts as an error. The app only deletes what it made itself: never call `rclone cleanup`, because it empties the user's whole trash on Google Drive.
+
+Backblaze B2 keeps every version of every file forever, and a deleted file is only hidden. So there the app does more:
+
+- **Old headers and lists** are removed by whoever has sent new ones, as soon as both are there: a sync, a backup, a key change, a recovery with the phrase, or a move to another storage. What fails, or doesn't fit in 30 seconds, is tried again at the next sync.
+- **Deleted blobs** are removed 30 days after they were hidden, once a day, at the end of a sync or backup. This goes by B2's time, because the computer's clock can be wrong. It takes at most a minute, and the next sync goes on where it stopped.
+- **The newest version of a file is only deleted after all others.** B2 would show the one before it again. rclone's `--b2-hard-delete` only deletes the newest one, so never use it.
+
+**Limits**: Google Drive and OneDrive keep old versions of the header and the list for a while, because those are still replaced (issue 94 in [Known Issues](../known-issues.md)). Local folders and S3-compatible storages have no trash, so there blobs are gone at once. If an S3 bucket keeps versions, everything stays there. That is the default for B2 when it is connected through its S3 address. The app doesn't know the trash of other providers that rclone supports (issue 108).
+
+**Code**: `storage/cloud/mod.rs` (`CloudTransport`), `storage/cloud/rclone.rs`, `storage/cloud/b2_versions.rs`, `storage/cloud/old_versions.rs`
+
+**Tests**: all in `storage/cloud/b2_versions.rs` and `storage/cloud/old_versions.rs`, `test_nothing_that_the_old_password_opens_is_left_after_a_password_change`, `test_nothing_that_the_old_password_opens_is_left_after_a_recovery`, `test_a_backup_keeps_no_old_lists`, `test_deleted_files_go_to_the_trash_in_the_storage_and_the_backup`, `test_a_file_that_cannot_be_deleted_for_good_goes_to_the_trash`, and on the real clouds those with `deleted_list_is_gone` and `test_b2_nothing_that_the_old_password_opens` in their name
+
 ---
 
 ## Limits that are chosen

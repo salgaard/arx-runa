@@ -12,8 +12,11 @@ use crate::auth::{
     RecoverWithPhraseRequest, RotateKeyFileRequest, SessionManager, SetupRecoveryRequest, Tier,
     VaultLocation, change_password, recover_with_phrase, rotate_key_file, setup_recovery,
 };
+use crate::storage::cloud::mock::{CloudTransportErrorKind, OLD_LISTS};
 use crate::storage::cloud::vault_header::VaultHeader;
-use crate::storage::cloud::{CloudTransport, CloudTransportError};
+use crate::storage::cloud::{
+    CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
+};
 
 /// Storage that can be reached and is empty, but where every upload fails.
 #[derive(Debug)]
@@ -37,7 +40,11 @@ impl CloudTransport for FullCloud {
         Err(CloudTransportError::NotFound)
     }
 
-    async fn delete_blob(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+    async fn delete_for_good(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+        Ok(())
+    }
+
+    async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
         Ok(())
     }
 
@@ -497,6 +504,65 @@ async fn test_unlock_with_an_unreadable_leftover_uses_the_header_that_fits() {
         "it can't be told that the password is wrong"
     );
     right.expect("the vault must open with the header that fits");
+}
+
+/// The old password still opens the old header and the old list, wherever they are left.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_nothing_that_the_old_password_opens_is_left_after_a_password_change() {
+    let vault = create_vault_on_disk(Tier::One).await;
+    for _ in 0..2 {
+        vault.sync_with(&vault.cloud).await.unwrap();
+        assert!(vault.cloud.old_versions().await.is_empty());
+    }
+
+    let is_in_cloud = change_test_password(&vault, &vault.cloud, None).await;
+
+    assert!(is_in_cloud.expect("the password must be changed"));
+    assert!(vault.cloud.old_versions().await.is_empty());
+    assert!(vault.cloud.trash().await.is_empty());
+    assert_eq!(
+        vault.cloud.list_blobs("").await.unwrap(),
+        [MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME]
+    );
+}
+
+/// The new password counts from the moment that the cloud has it, so this is not an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_old_lists_that_cannot_be_removed_go_with_the_next_sync() {
+    let vault = create_vault_on_disk(Tier::One).await;
+    vault.sync_with(&vault.cloud).await.unwrap();
+    vault
+        .cloud
+        .inject_failure(OLD_LISTS, CloudTransportErrorKind::Timeout)
+        .await;
+
+    let is_in_cloud = change_test_password(&vault, &vault.cloud, None).await;
+
+    assert!(is_in_cloud.expect("the password must be changed"));
+    assert!(!vault.cloud.old_versions().await.is_empty());
+    vault.sync_with(&vault.cloud).await.unwrap();
+    assert!(vault.cloud.old_versions().await.is_empty());
+}
+
+/// Someone recovers a vault because another person knows the password.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_nothing_that_the_old_password_opens_is_left_after_a_recovery() {
+    let vault = create_vault_on_disk(Tier::Two).await;
+    let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
+    vault.sync_with(&vault.cloud).await.unwrap();
+    vault.session.lock().await;
+
+    recover_test_vault(&vault, &phrase, vault.key_drive.join("new.key"))
+        .await
+        .expect("the phrase must open the vault");
+
+    assert_eq!(
+        vault_header_in(&vault.cloud).await.argon2_salt,
+        vault.saved_header().argon2_salt,
+        "the cloud must have the new keys"
+    );
+    assert!(vault.cloud.old_versions().await.is_empty());
+    assert!(vault.cloud.trash().await.is_empty());
 }
 
 /// The cloud still has the old keys then, so a new header alone would not fit the rest.

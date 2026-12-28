@@ -1497,8 +1497,12 @@ mod tests {
                 Ok(())
             }
 
-            async fn delete_blob(&self, blob_name: &str) -> Result<(), CloudTransportError> {
-                self.0.delete_blob(blob_name).await
+            async fn delete_for_good(&self, blob_name: &str) -> Result<(), CloudTransportError> {
+                self.0.delete_for_good(blob_name).await
+            }
+
+            async fn move_to_trash(&self, blob_name: &str) -> Result<(), CloudTransportError> {
+                self.0.move_to_trash(blob_name).await
             }
 
             async fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, CloudTransportError> {

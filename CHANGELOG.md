@@ -36,6 +36,8 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 
 **Security**
 
+- On Backblaze B2, files that you had deleted or replaced stayed in the cloud forever, also the old list of files. Somebody with an old password and access to the bucket could still open them. Arx Runa now removes old lists with every sync, and deleted files after 30 days. The first syncs can take a minute longer, and a long history can take a few of them. This doesn't work if you have connected B2 through its S3 address. On Google Drive and OneDrive, old lists can still stay for a while, see [issue 94](https://salgaard.github.io/arx-runa/known-issues.html).
+- After a change of the password or key file, the extra list of files that is uploaded for it is deleted for good from Google Drive, OneDrive and Backblaze B2. Before, it stayed in the trash.
 - More copies of the vault's keys are wiped from memory after use.
 - The app's window no longer has permission to start rclone, the program that talks to the cloud. It never needed it.
 

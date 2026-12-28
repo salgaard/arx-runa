@@ -24,6 +24,7 @@ use super::manifest_backup::{
     download_manifest_backup, open_encrypted_manifest, refuse_existing_database,
     upload_manifest_backup, upload_manifest_to,
 };
+use super::old_versions::remove_old_lists;
 use super::sync::{PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, conflict_with};
 use super::vault_header::VaultHeader;
 use super::vault_header_io::upload_vault_header;
@@ -33,7 +34,7 @@ use crate::storage::metadata_store::MetadataStore;
 use crate::storage::sqlcipher::SqlCipherMetadataStore;
 
 /// Folder with the manifest backups, relative to the vault's own folder in the cloud.
-const MANIFEST_FOLDER: &str = "manifest/";
+pub(super) const MANIFEST_FOLDER: &str = "manifest/";
 const NEXT_MANIFEST_PREFIX: &str = "manifest/manifest-backup-";
 const NEXT_MANIFEST_SUFFIX: &str = ".blob";
 /// Length of the part of the name that tells the keys apart.
@@ -51,7 +52,7 @@ fn next_manifest_path(argon2_salt: &str) -> String {
 }
 
 /// Returns whether `remote_path` is one from [`next_manifest_path`], and not a file from the user.
-fn is_next_manifest(remote_path: &str) -> bool {
+pub(super) fn is_next_manifest(remote_path: &str) -> bool {
     remote_path
         .strip_prefix(NEXT_MANIFEST_PREFIX)
         .and_then(|rest| rest.strip_suffix(NEXT_MANIFEST_SUFFIX))
@@ -330,6 +331,7 @@ impl VaultToSend<'_> {
             .map_err(|source| SyncError::PushManifestBackupFailed { source })?;
         self.send_header(cloud_transport).await?;
         remove_next_manifests(cloud_transport, self.vault_header, metadata_store).await;
+        remove_old_lists(cloud_transport).await;
         Ok(())
     }
 }
@@ -380,7 +382,7 @@ async fn remove_manifests(
     };
     let mut none_left = true;
     for path in paths.iter().filter(|path| is_removed(path)) {
-        match cloud_transport.delete_blob(path).await {
+        match cloud_transport.delete_for_good(path).await {
             Ok(()) | Err(CloudTransportError::NotFound) => {}
             Err(error) => {
                 tracing::warn!(error = %error, "could not remove the manifest of a finished key change");
