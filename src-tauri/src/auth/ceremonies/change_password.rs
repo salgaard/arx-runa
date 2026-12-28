@@ -299,6 +299,54 @@ mod tests {
         );
     }
 
+    /// Dropping the old keys, and closing the database, must not unlock the memory of the new ones.
+    /// Nothing asks macOS, because it has no simple way to tell if a page is locked.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_change_password_new_keys_stay_locked_in_memory() {
+        use crate::memory::platform::is_locked;
+
+        let mut vault = create_tier_one_vault().await;
+        let request = ChangePasswordRequest {
+            current_password_bytes: TEST_PASSWORD,
+            new_password_bytes: TEST_NEW_PASSWORD,
+            current_key_source: None,
+            recovery_phrase: None,
+            argon2_params: test_parameters(),
+            argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
+            vault_db_path: vault.vault_db_path.clone(),
+        };
+        change_password(
+            request,
+            &vault.session,
+            &LocalOnlyCloudTransport,
+            &mut vault.header,
+            &vault.vault_id,
+        )
+        .await
+        .unwrap();
+
+        let session = &vault.session;
+        let locked = [
+            session
+                .with_key_encryption_key(|key| is_locked(key.as_ptr()))
+                .await
+                .unwrap(),
+            session
+                .with_sqlcipher_key(|key| is_locked(key.as_ptr()))
+                .await
+                .unwrap(),
+            session
+                .with_manifest_key(|key| is_locked(key.as_ptr()))
+                .await
+                .unwrap(),
+        ];
+        assert_eq!(
+            locked, [true; 3],
+            "key encryption, SQLCipher and manifest key"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_old_kek_cannot_unwrap_file_keys_after_change() {
         let mut vault = create_tier_one_vault().await;

@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 111.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 114.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -76,7 +76,8 @@ The most important issues are first, both the groups and the issues in each grou
 | 59 | Removing the USB drive doesn't lock the vault (waits for its review) | Read | Small |
 | 66 | Sleep doesn't lock the vault, and memory can end up on disk (waits for its review) | Read | Medium |
 | 60 | Cloud logins can stay on disk after a crash (waits for its review) | Read | Medium |
-| 104 | Keys can lose their protection against being written to disk | Tested | Small |
+| 111 | Copies of the keys aren't protected against being written to disk | Read | Medium |
+| 113 | A crash dump can have the keys and decrypted files | Read | Small |
 | 85 | Old lists of files can stay on disk after a crash (95 will solve it) | Read | Small |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
 | 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
@@ -110,6 +111,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 105 | Opening the database hashes a key that is already strong (94 will solve it) | Tested | Small |
 | 10 | Clean-up after a failed photo upload isn't waited for | Read | Small |
 | 67 | A key file that couldn't be written completely is left behind | Read | Small |
+| 112 | A new key file is left behind when a key change fails early | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
 
 Numbers 26-37, 86, 96, 97 and 100 are [ideas for later](#ideas-for-later).
@@ -943,17 +945,31 @@ When you connect Backblaze B2, the window says where to make a key, but not whic
 
 **Fix:** say in the window which key to make: one for a single bucket if you don't share, and what the other one can do if you do. Look for a way to share without `writeKeys` in the review of sharing. **Test:** with a key for one bucket on a real cloud, sharing must say what is missing, and everything else must work.
 
-### 104. Keys can lose their protection against being written to disk
+### 111. Copies of the keys aren't protected against being written to disk
 
-**What happens:** the app locks the keys of the open vault in memory, so the system never writes them to its swap file. Some of the time that protection is gone while the vault is open, for example after a password change. Then a key can end up on the disk.
+**What happens:** the keys of the open vault are locked in memory, so the system never writes them to its swap file. But while the app uploads, downloads, shares or syncs, it works with copies that aren't locked. If the computer runs low on memory during a long upload, such a copy can end up on the disk. The copies are wiped after use.
 
-**Why:** the system locks whole pages of memory (4 KB, or 16 KB on newer Macs), but a key is only 32 bytes, so several keys can be on one page. `SecureBytes` (`src-tauri/src/memory/secure_buffer.rs`) unlocks its page when it is dropped, and the system doesn't count how often a page was locked. So dropping the old keys can also unlock the new ones.
+**Why:** `extract_kek` (`src-tauri/src/ui/commands_common.rs`), and `extract_sqlcipher_key` and `extract_manifest_key` (`src-tauri/src/ui/sync_commands.rs`), copy a key into a `SecretBox`. That is ordinary memory which is wiped, but not locked. The same goes for the keys while they are derived (`src-tauri/src/crypto/hkdf.rs`).
 
-**Tested:** on Windows, with two keys on one page. After one was dropped, Windows said that the page wasn't locked any more. Linux and macOS work the same way, according to their documentation.
+**Suggested fix:** let the key types in `src-tauri/src/crypto` keep their bytes in `SecureBytes` (`src-tauri/src/memory`). All keys share one locked page, so more of them cost nothing. Making a key can then fail, as `SecureBytes::new` can.
 
-**Suggested fix:** give each key a page of its own, so nothing else is on it. The three keys of a vault then need three pages. That fits easily in what Windows allows, which is less than 200 KB.
+**How to test:** make a key of each type, and ask the system if its memory is locked, with `is_locked` from `src-tauri/src/memory/platform`.
 
-**How to test:** make two keys, drop one, and ask the system if the other is still locked (`QueryWorkingSetEx` on Windows, `VmLck` in `/proc/self/status` on Linux).
+### 112. A new key file is left behind when a key change fails early
+
+If a key file change, or a recovery with a new key file, fails after the new key file is written but before the vault's keys change, the file stays on the drive. The vault still has its old keys. But the next try in the same folder stops, because there already is a key file. It is rare: deriving the new keys has to fail, for example because the computer has no memory left.
+
+**Why:** `rotate_key_file` and `recover_with_phrase` (`src-tauri/src/auth/ceremonies`) write the file first, and derive the new keys after that. Only later errors remove the file. **Fix:** write the file as the last step before `change_vault_keys`. It belongs with issue 67. **Test:** `set_force_lock_failure` makes the new keys fail; the file must not be there afterwards.
+
+### 113. A crash dump can have the keys and decrypted files
+
+**What happens:** if the app crashes while a vault is open, the system may save the app's memory to disk, to help developers find the cause. That file (a crash dump, or core dump) can have the keys and the decrypted files that were open. Many Linux systems do this for every program. Windows and macOS only do it if somebody has turned it on, or in a smaller form.
+
+**Why:** nothing in the app tells the system not to. Locking memory only keeps it out of the swap file.
+
+**Suggested fix:** turn it off for the whole app when it starts, because SQLCipher's keys and the decrypted files are in ordinary memory: `RLIMIT_CORE` 0 on Linux and macOS, and also `PR_SET_DUMPABLE` on Linux, because a limit of 0 doesn't stop programs that collect the dumps, such as `systemd-coredump`. Find out what Windows Error Reporting saves, and how to leave the app out.
+
+**How to test:** let a test program with these settings crash on Linux, and check that `coredumpctl` has no memory of it.
 
 ## Ideas for later
 
