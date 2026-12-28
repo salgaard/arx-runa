@@ -59,7 +59,7 @@ These are the rules the code must always follow. This page is kept up to date wi
 **Exceptions on disk**, and there are no others:
 
 - A file that the user saves from the vault, in the folder they chose.
-- The key file, where the user chose to save it.
+- The key file, where the user chose to save it, but never in the folder with the vaults.
 - Cloud logins for rclone, only while they are needed: `rclone.conf` while the vault is open (issue 18 in [Known Issues](../known-issues.md)), and temporary files when you sign in, fetch a vault, back up, move the vault or share.
 
 The code breaks this in two places: previews of files from others are written to disk (issue 55), and some of the temporary login files can stay there after a crash (issue 60).
@@ -175,6 +175,14 @@ A list sent in the seconds between the second check and the upload can still be 
 **Code**: `storage/list_history.rs`, `storage/cloud/folder_check.rs` (`read_manifest_contents`), `storage/cloud/sync.rs` (`push_vault`), `storage/cloud/pull.rs`
 
 **Tests**: all of `tests/scenarios_simultaneous_sync.rs`, and those in the files above
+
+### 21) Fetching a vault never removes files from the computer
+
+**Invariant**: A vault's folder can have a database although the app doesn't show the vault, because its header is missing or damaged. That database can have files that are nowhere else. So when the vault is fetched, its database is tried first, with the header from the storage and with one that an interrupted key change left. A database or header that is in use or can't be read stops the fetch, because that says nothing about its keys. If neither fits, or the database is damaged or gone, the vault is made in another folder, with the files from the old one that still wait for upload if they are on the fetched list and undamaged. Nothing in the old folder changes until the new one is complete. Then the old one goes to `replaced-vaults`, in the folder with the vaults, and the new one takes its place. Only deleting the vault removes the old one. Nothing is moved back after an error, because the app can also be stopped between any two steps, and the next fetch goes on from there. A key file may not be in a folder that moves: a new one is never saved in the folder with the vaults, and the fetch stops if the user's key file is in the old folder. A recovery with the phrase first takes over a newer list from the storage, because its new keys can't read that one.
+
+**Code**: `auth/ceremonies/fetched_vault.rs`, `auth/replaced_vaults.rs`, `check_place_for_new_key_file` in `auth/ceremonies/helpers.rs`, `storage/cloud/pull.rs` (`take_over_newer_list`)
+
+**Tests**: all of `tests/scenarios_fetch_vault.rs`
 
 ---
 

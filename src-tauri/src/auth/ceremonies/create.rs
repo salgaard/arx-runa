@@ -46,7 +46,7 @@ impl Drop for VaultCleanupGuard {
 
 /// Returns where the new key file goes: `target`, or `arx-runa.key` in it if it is a folder.
 ///
-/// Fails if there already is a key file.
+/// Fails if it can't be saved there.
 async fn resolve_new_key_file_path(target: &Path) -> Result<PathBuf, AuthenticationError> {
     let is_directory = tokio::fs::metadata(target)
         .await
@@ -56,7 +56,7 @@ async fn resolve_new_key_file_path(target: &Path) -> Result<PathBuf, Authenticat
     } else {
         target.to_path_buf()
     };
-    refuse_existing_key_file(&key_file_path).await?;
+    check_place_for_new_key_file(&key_file_path).await?;
     Ok(key_file_path)
 }
 
@@ -70,7 +70,8 @@ async fn resolve_new_key_file_path(target: &Path) -> Result<PathBuf, Authenticat
 ///   parent directory is missing (Tier 2), the DB file already exists, or
 ///   the cloud upload fails.
 /// - [`AuthenticationError::KeyFileAlreadyExists`] if there already is a key
-///   file at the chosen place. Nothing has been created then.
+///   file at the chosen place, and [`AuthenticationError::NewKeyFileInVaultsFolder`]
+///   if that is among the vaults. Nothing has been created then.
 /// - [`AuthenticationError::InvalidCredentials`] if key derivation or DB
 ///   creation fails.
 /// - [`AuthenticationError::SessionAlreadyActive`] if a session is already
@@ -492,6 +493,43 @@ mod tests {
                 "got: {result:?}"
             );
             assert_eq!(std::fs::read(&existing_key_file).unwrap(), existing_content);
+        }
+    }
+
+    /// Fetching or deleting a vault moves or deletes folders there, with the key file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_create_vault_with_the_key_file_among_the_vaults_creates_nothing() {
+        let _lock = ceremony_lock().await;
+        let vaults = crate::platform::application_directories::vaults_directory().unwrap();
+        let vault_directory = vaults.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&vaults).unwrap();
+
+        // The vault's folder isn't there yet, but it is made before the key file.
+        for target in [vaults.clone(), vault_directory.join("new.key")] {
+            let request = CreateVaultRequest {
+                tier: Tier::Two,
+                password_bytes: TEST_PASSWORD,
+                target_key_file_path: Some(target),
+                vault_db_path: vault_directory.join("vault.db"),
+                argon2_params: Argon2Params::DEFAULT,
+                chunk_size_bytes: CreateVaultRequest::DEFAULT_CHUNK_SIZE_BYTES,
+                epoch_buffer_enabled: CreateVaultRequest::DEFAULT_EPOCH_BUFFER_ENABLED,
+                vault_name: None,
+                suggested_vault_id: None,
+                primary_destination: None,
+            };
+
+            let result =
+                create_vault(request, &test_session_manager(), &MockCloudTransport::new()).await;
+
+            let was_created = vault_directory.exists();
+            let _ = std::fs::remove_dir_all(&vault_directory);
+            let _ = std::fs::remove_file(vaults.join("arx-runa.key"));
+            assert!(
+                matches!(result, Err(AuthenticationError::NewKeyFileInVaultsFolder)),
+                "got: {result:?}"
+            );
+            assert!(!was_created);
         }
     }
 

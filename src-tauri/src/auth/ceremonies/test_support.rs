@@ -408,9 +408,11 @@ pub(crate) async fn cloud_needs_new_keys(session: &SessionManager) -> Option<boo
 
 /// A vault in the app's own (test) folder, where unlocking looks for it.
 ///
-/// The folder is removed when the value is dropped.
+/// The folder and the drive are removed when the value is dropped.
 pub(crate) struct VaultOnDisk {
     pub(crate) directory: PathBuf,
+    /// A folder that stands for the user's USB drive.
+    pub(crate) key_drive: PathBuf,
     pub(crate) vault_db_path: PathBuf,
     pub(crate) header_path: PathBuf,
     /// `None` for a vault with only a password.
@@ -423,6 +425,7 @@ pub(crate) struct VaultOnDisk {
 impl Drop for VaultOnDisk {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.directory);
+        let _ = std::fs::remove_dir_all(&self.key_drive);
     }
 }
 
@@ -492,18 +495,16 @@ impl VaultOnDisk {
     /// Fetches the vault from the cloud on a second device, and opens it there with
     /// [`TEST_PASSWORD`] and the same key file. The vault must have been synced.
     pub(crate) async fn fetch_on_second_device(&self) -> VaultOnDisk {
-        let directory = temp_dir().keep();
+        let second_computer = temp_dir().keep();
+        let directory = second_computer.join("vault");
         let vault_db_path = directory.join("vault.db");
         let header_path = directory.join("vault-header.json");
+        let key_drive = temp_dir().keep();
         let key_file_path = self.key_file_path.as_ref().map(|path| {
-            let copy = directory.join("first.key");
+            let copy = key_drive.join("first.key");
             std::fs::copy(path, &copy).expect("the key file must be copied");
             copy
         });
-        self.cloud
-            .download_blob(VAULT_HEADER_BLOB_NAME, &header_path)
-            .await
-            .expect("the cloud must have a header");
         let session = test_session_manager();
         let key_source = key_file_path.clone().map(crate::auth::FileKeySource::new);
         recover_vault(
@@ -511,6 +512,7 @@ impl VaultOnDisk {
                 password_bytes: TEST_PASSWORD,
                 key_source: key_source.as_ref().map(|source| source as _),
                 vault_db_path: vault_db_path.clone(),
+                vault_header: None,
             },
             &session,
             &self.cloud,
@@ -519,6 +521,7 @@ impl VaultOnDisk {
         .expect("the vault must be fetched");
         VaultOnDisk {
             directory,
+            key_drive,
             vault_db_path,
             header_path,
             key_file_path,
@@ -537,7 +540,8 @@ pub(crate) async fn create_vault_on_disk(tier: Tier) -> VaultOnDisk {
         .parent()
         .expect("the database is in a folder")
         .to_path_buf();
-    let key_file_path = (tier == Tier::Two).then(|| directory.join("first.key"));
+    let key_drive = temp_dir().keep();
+    let key_file_path = (tier == Tier::Two).then(|| key_drive.join("first.key"));
     let cloud = MockCloudTransport::new();
     let session = test_session_manager();
     let request = CreateVaultRequest {
@@ -558,10 +562,34 @@ pub(crate) async fn create_vault_on_disk(tier: Tier) -> VaultOnDisk {
     VaultOnDisk {
         header_path: directory.join("vault-header.json"),
         directory,
+        key_drive,
         vault_db_path,
         key_file_path,
         cloud,
         session,
         vault_id,
+    }
+}
+
+/// Opens a file as a virus scanner or backup program does. Only Windows then refuses others.
+#[cfg(windows)]
+pub(crate) fn hold_open(path: &std::path::Path, others_may: u32) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(others_may)
+        .open(path)
+        .unwrap()
+}
+
+/// Links a folder to another place, as a user does who moves it to a bigger drive.
+pub(crate) fn link_folder(link: &std::path::Path, target: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let mut make_link = std::process::Command::new("cmd");
+        make_link.args(["/C", "mklink", "/J"]).arg(link).arg(target);
+        assert!(make_link.output().unwrap().status.success());
     }
 }

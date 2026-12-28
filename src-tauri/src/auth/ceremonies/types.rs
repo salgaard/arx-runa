@@ -2,8 +2,11 @@
 
 use std::path::PathBuf;
 
+use serde::Serialize;
+
 use crate::auth::kdf::Argon2Params;
 use crate::auth::key_source::KeySource;
+use crate::crypto::VaultId;
 use crate::storage::cloud::destination_session::DestinationSession;
 use crate::storage::cloud::vault_header::VaultHeader;
 
@@ -143,6 +146,42 @@ pub struct RecoverVaultRequest<'a> {
     pub key_source: Option<&'a (dyn KeySource + Send + Sync)>,
     /// Destination path for the recovered SQLCipher DB.
     pub vault_db_path: PathBuf,
+    /// The header in the storage, with the name that the vault gets on this computer. It is
+    /// downloaded if it is `None`.
+    pub vault_header: Option<VaultHeader>,
+}
+
+/// Where the vault is that a recovery phrase opens.
+pub enum VaultLocation {
+    /// On this computer, with the header that is saved there.
+    ThisComputer(VaultHeader),
+    /// In the storage, with the header there and the name that the vault gets on this computer. The
+    /// header is downloaded if it is `None`.
+    Storage(Option<VaultHeader>),
+}
+
+/// What a recovery did with a copy of the vault that was already on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CopyOnThisComputer {
+    /// There was none.
+    None,
+    /// The vault was opened with it, so files that weren't synced are still there.
+    Used,
+    /// It has other keys, or its database is damaged or gone, so it is in the folder for replaced vaults now.
+    /// An earlier recovery that was stopped can have moved it there.
+    Kept,
+}
+
+/// A vault that a recovery has opened.
+#[derive(Debug)]
+pub struct RecoveredVault {
+    /// The vault's ID.
+    pub vault_id: VaultId,
+    /// The header that is saved on this computer now.
+    pub header: VaultHeader,
+    /// What happened to a copy that was already there.
+    pub copy_on_this_computer: CopyOnThisComputer,
 }
 
 /// Request payload for [`setup_recovery`].
@@ -174,8 +213,6 @@ pub struct RecoverWithPhraseRequest<'a> {
     pub argon2_params: Argon2Params,
     /// Argon2 parameter migration intent.
     pub argon2_migration_intent: Argon2MigrationIntent,
-    /// Pre-loaded local vault header. When `Some`, the ceremony skips the cloud
-    /// header download and uses this directly. Required when cloud transport is
-    /// unavailable (e.g. pre-auth recovery from `LoginPage`).
-    pub vault_header: Option<VaultHeader>,
+    /// Where the vault is.
+    pub vault_location: VaultLocation,
 }

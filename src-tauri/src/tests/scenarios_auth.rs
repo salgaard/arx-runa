@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::auth::ceremonies::test_support::*;
 use crate::auth::{
     Argon2MigrationIntent, AuthenticationError, ChangePasswordRequest, MockKeySource,
-    RecoverWithPhraseRequest, RotateKeyFileRequest, change_password, recover_with_phrase,
-    rotate_key_file,
+    RecoverWithPhraseRequest, RotateKeyFileRequest, VaultLocation, change_password,
+    recover_with_phrase, rotate_key_file,
 };
 use crate::crypto::KeyEncryptionKey;
 use crate::storage::{SqlCipherMetadataStore, download_file_to_memory, upload_file};
@@ -30,7 +30,7 @@ async fn test_tier1_full_recovery_via_phrase_restores_active_session() {
     let new_session = test_session_manager();
     let new_temp = temp_dir();
 
-    let (recovered_id, _header) = recover_with_phrase(
+    let recovered = recover_with_phrase(
         RecoverWithPhraseRequest {
             phrase: phrase.as_bytes(),
             vault_db_path: new_temp.path().join("recovered.db"),
@@ -38,7 +38,7 @@ async fn test_tier1_full_recovery_via_phrase_restores_active_session() {
             new_key_file_path: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(vault.header.clone()),
+            vault_location: VaultLocation::Storage(Some(vault.header.clone())),
         },
         &new_session,
         &vault.cloud,
@@ -46,7 +46,7 @@ async fn test_tier1_full_recovery_via_phrase_restores_active_session() {
     .await
     .expect("recover_with_phrase must succeed");
 
-    assert_eq!(recovered_id, vault.vault_id);
+    assert_eq!(recovered.vault_id, vault.vault_id);
     assert_eq!(
         new_session.state().await,
         crate::auth::LifecycleState::Active
@@ -214,7 +214,7 @@ async fn test_recovery_phrase_non_bip39_word_rejected_as_invalid_recovery_phrase
             new_key_file_path: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(vault.header.clone()),
+            vault_location: VaultLocation::Storage(Some(vault.header.clone())),
         },
         &new_session,
         &vault.cloud,
@@ -244,9 +244,10 @@ async fn test_tier2_full_recovery_via_phrase_creates_new_key_file_and_restores_s
     let new_session = test_session_manager();
     let new_temp = temp_dir();
     let new_vault_db_path = new_temp.path().join("recovered.db");
-    let new_key_file_path = new_temp.path().join("recovered-key.bin");
+    let key_drive = temp_dir();
+    let new_key_file_path = key_drive.path().join("recovered-key.bin");
 
-    let (recovered_id, _header) = recover_with_phrase(
+    let recovered = recover_with_phrase(
         RecoverWithPhraseRequest {
             phrase: phrase.as_bytes(),
             vault_db_path: new_vault_db_path,
@@ -254,7 +255,7 @@ async fn test_tier2_full_recovery_via_phrase_creates_new_key_file_and_restores_s
             new_key_file_path: Some(new_key_file_path.clone()),
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(vault.header.clone()),
+            vault_location: VaultLocation::Storage(Some(vault.header.clone())),
         },
         &new_session,
         &vault.cloud,
@@ -263,7 +264,7 @@ async fn test_tier2_full_recovery_via_phrase_creates_new_key_file_and_restores_s
     .expect("tier 2 recover_with_phrase must succeed");
 
     assert_eq!(
-        recovered_id, vault.vault_id,
+        recovered.vault_id, vault.vault_id,
         "recovered vault ID must match original"
     );
     assert!(
@@ -510,7 +511,7 @@ async fn test_tier1_recovery_with_phrase_existing_file_still_downloadable() {
     let new_temp = temp_dir();
     let recovered_db_path = new_temp.path().join("recovered.db");
 
-    let (_recovered_id, recovered_header) = recover_with_phrase(
+    let recovered = recover_with_phrase(
         RecoverWithPhraseRequest {
             phrase: phrase.as_bytes(),
             vault_db_path: recovered_db_path.clone(),
@@ -518,7 +519,7 @@ async fn test_tier1_recovery_with_phrase_existing_file_still_downloadable() {
             new_key_file_path: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(vault.header.clone()),
+            vault_location: VaultLocation::Storage(Some(vault.header.clone())),
         },
         &new_session,
         &vault.cloud,
@@ -527,7 +528,7 @@ async fn test_tier1_recovery_with_phrase_existing_file_still_downloadable() {
     .expect("recover_with_phrase must succeed");
 
     // Derive new keys from the recovered header and new password.
-    let new_keys = derive_vault_keys_from_header(&recovered_header, TEST_NEW_PASSWORD);
+    let new_keys = derive_vault_keys_from_header(&recovered.header, TEST_NEW_PASSWORD);
     let post_store = SqlCipherMetadataStore::open(&recovered_db_path, &new_keys.sqlcipher_key)
         .await
         .expect("recovered vault DB must open with new key");

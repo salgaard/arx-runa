@@ -18,6 +18,7 @@ use crate::crypto::SqlcipherKey;
 use crate::crypto::VaultId;
 use crate::crypto::error::CryptoError;
 use crate::crypto::nonce::generate_nonce;
+use crate::storage::error::StorageError;
 use crate::storage::schema::{validate_manifest_meta, validate_schema_integrity};
 use crate::storage::sqlcipher::open_sqlcipher;
 use crate::storage::staging::{ensure_staging_directory, write_owner_only};
@@ -355,9 +356,9 @@ pub(super) async fn open_encrypted_manifest(
             return Err(ManifestBackupSyncError::IntegrityCheckFailed);
         }
     };
-    if integrity_result.is_err() {
+    if let Err(error) = integrity_result {
         let _ = remove_file_if_present(&destination_db_path).await;
-        return Err(ManifestBackupSyncError::IntegrityCheckFailed);
+        return Err(error);
     }
 
     Ok(())
@@ -424,11 +425,16 @@ fn verify_manifest_database_integrity(
     destination_db_path: &Path,
     sqlcipher_key: &SqlcipherKey,
 ) -> Result<(), ManifestBackupSyncError> {
-    let conn = open_sqlcipher(destination_db_path, sqlcipher_key)
-        .map_err(|_| ManifestBackupSyncError::IntegrityCheckFailed)?;
-    validate_schema_integrity(&conn).map_err(|_| ManifestBackupSyncError::IntegrityCheckFailed)?;
-    validate_manifest_meta(&conn).map_err(|_| ManifestBackupSyncError::IntegrityCheckFailed)?;
-    Ok(())
+    let check = || {
+        let conn = open_sqlcipher(destination_db_path, sqlcipher_key)?;
+        validate_schema_integrity(&conn)?;
+        validate_manifest_meta(&conn)
+    };
+    check().map_err(|error| match error {
+        // For example a virus scanner that looks at the new file. The list itself can be fine.
+        StorageError::Io(error) => ManifestBackupSyncError::DbPersistIo(error),
+        _ => ManifestBackupSyncError::IntegrityCheckFailed,
+    })
 }
 
 /// Removes a file if present, tolerating missing-file races.
@@ -1121,5 +1127,26 @@ mod tests {
             std::fs::read(&copy).unwrap() == *sent,
             "the copy must be what was sent"
         );
+    }
+
+    /// Virus scanners open new files. The list is fine then, so the app may not go on without it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_verify_manifest_database_integrity_of_a_file_in_use_is_not_damage() {
+        const NOTHING: u32 = 0;
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("manifest.db");
+        create_manifest_database(&path, &[7; 32]).await;
+        let key = sqlcipher_key_from_bytes([7; 32]);
+        let scanner = crate::auth::ceremonies::test_support::hold_open(&path, NOTHING);
+
+        let result = verify_manifest_database_integrity(&path, &key);
+
+        assert!(
+            matches!(result, Err(ManifestBackupSyncError::DbPersistIo(_))),
+            "{result:?}"
+        );
+        drop(scanner);
+        verify_manifest_database_integrity(&path, &key).unwrap();
     }
 }

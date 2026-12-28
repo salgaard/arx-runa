@@ -62,7 +62,8 @@ pub async fn unlock_vault(
         Err(error) => return Err(error),
     }
 
-    for other in local_header::find_other_headers(header_path, &header).await {
+    let others = local_header::find_other_headers(header_path, &header).await;
+    for other in others.found {
         match authenticate_with_header(
             password_utf8_bytes,
             key_source,
@@ -86,7 +87,9 @@ pub async fn unlock_vault(
             Err(error) => return Err(error),
         }
     }
-    Err(AuthenticationError::InvalidCredentials)
+    Err(others
+        .unreadable
+        .unwrap_or(AuthenticationError::InvalidCredentials))
 }
 
 /// Derives the keys with the header's salt and installs the session.

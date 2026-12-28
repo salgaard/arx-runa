@@ -12,6 +12,7 @@ mod oauth_setup_response;
 mod progress_update;
 mod received_share_entry;
 mod reconcile_result;
+mod recover_from_cloud_response;
 mod requests;
 mod session_status;
 mod set_primary_result;
@@ -38,6 +39,7 @@ pub use oauth_setup_response::{BeginOauthSetupResponse, DriveChoice, OauthPollRe
 pub use progress_update::ProgressUpdate;
 pub use received_share_entry::ReceivedShareEntry;
 pub use reconcile_result::ReconcileResult;
+pub use recover_from_cloud_response::{CopyOnThisComputer, RecoverFromCloudResponse};
 pub use requests::{
     AddContactRequest, AddDestinationRequest, AuthenticateRequest, BeginGoogleDriveSetupRequest,
     CancelOauthSetupRequest, ChangePasswordRequest, ComposeEmailWithAttachmentRequest,

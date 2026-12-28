@@ -198,6 +198,7 @@ async fn fetch(
             password_bytes: password,
             key_source: key_source.as_ref().map(|source| source as _),
             vault_db_path: directory.path().join("vault.db"),
+            vault_header: None,
         },
         &session,
         cloud,
@@ -519,7 +520,7 @@ async fn test_recovery_phrase_with_an_unfinished_backup_reaches_the_storage() {
     vault.cloud = backup;
     // The computer is lost, so the recovery fetches the vault from the backup.
     std::fs::remove_file(&vault.vault_db_path).expect("the database must be removed");
-    let new_key_file = vault.directory.join("recovered.key");
+    let new_key_file = vault.key_drive.join("recovered.key");
 
     recover_test_vault_with(
         &vault,

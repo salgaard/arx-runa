@@ -21,6 +21,12 @@ pub(crate) struct SessionKeys {
     pub(crate) metadata_store: Option<Arc<SqlCipherMetadataStore>>,
 }
 
+impl AsRef<SessionKeys> for SessionKeys {
+    fn as_ref(&self) -> &SessionKeys {
+        self
+    }
+}
+
 impl SessionKeys {
     /// Derives `master_key` via Argon2id and expands it into three locked
     /// vault-level keys.

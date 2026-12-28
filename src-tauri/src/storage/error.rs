@@ -24,7 +24,8 @@ pub enum StorageError {
     /// actionable "data out of sync" message instead of a generic engine error.
     #[error("vault data could not be decrypted")]
     DecryptionFailed,
-    /// A filesystem or database-open I/O operation failed.
+    /// A file can't be read or written now, for example because another program uses the database or the
+    /// disk is full. That says nothing about its contents.
     #[error("I/O operation failed: {0}")]
     Io(String),
     /// The SQLCipher key does not match the database.
@@ -51,6 +52,17 @@ impl StorageError {
                     )
                 } else if sqlite_error.code == ErrorCode::CannotOpen {
                     Self::Io(message.unwrap_or_else(|| "unable to open database".to_owned()))
+                } else if matches!(
+                    sqlite_error.code,
+                    ErrorCode::DatabaseBusy
+                        | ErrorCode::DatabaseLocked
+                        | ErrorCode::SystemIoFailure
+                        | ErrorCode::PermissionDenied
+                        | ErrorCode::ReadOnly
+                        | ErrorCode::DiskFull
+                        | ErrorCode::OutOfMemory
+                ) {
+                    Self::Io(message.unwrap_or_else(|| sqlite_error.to_string()))
                 } else {
                     Self::Database(message.unwrap_or_else(|| sqlite_error.to_string()))
                 }
@@ -165,6 +177,51 @@ mod tests {
             StorageError::from_rusqlite(error),
             StorageError::Io(message) if message == "unable to open database"
         ));
+    }
+
+    /// A database that is in use must not look like a damaged one.
+    #[test]
+    fn test_from_rusqlite_database_in_use_maps_to_io() {
+        for (code, extended_code) in [
+            (
+                rusqlite::ErrorCode::DatabaseBusy,
+                rusqlite::ffi::SQLITE_BUSY,
+            ),
+            (
+                rusqlite::ErrorCode::DatabaseLocked,
+                rusqlite::ffi::SQLITE_LOCKED,
+            ),
+            (
+                rusqlite::ErrorCode::SystemIoFailure,
+                rusqlite::ffi::SQLITE_IOERR,
+            ),
+            (
+                rusqlite::ErrorCode::PermissionDenied,
+                rusqlite::ffi::SQLITE_PERM,
+            ),
+            (
+                rusqlite::ErrorCode::ReadOnly,
+                rusqlite::ffi::SQLITE_READONLY,
+            ),
+            (rusqlite::ErrorCode::DiskFull, rusqlite::ffi::SQLITE_FULL),
+            (
+                rusqlite::ErrorCode::OutOfMemory,
+                rusqlite::ffi::SQLITE_NOMEM,
+            ),
+        ] {
+            let error = rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code,
+                    extended_code,
+                },
+                None,
+            );
+
+            assert!(matches!(
+                StorageError::from_rusqlite(error),
+                StorageError::Io(_)
+            ));
+        }
     }
 
     /// Verifies unrelated SQLite failures map to `Database`.

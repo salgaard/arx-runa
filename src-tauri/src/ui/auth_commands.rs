@@ -14,12 +14,14 @@ use std::sync::Arc;
 use crate::auth::LifecycleState;
 use crate::auth::ceremonies::{
     Argon2MigrationIntent, ChangePasswordRequest, CreateVaultRequest, RecoverVaultRequest,
-    RecoverWithPhraseRequest, RotateKeyFileRequest, SetupRecoveryRequest, Tier,
-    change_password as ceremony_change_password, create_vault as ceremony_create_vault,
-    recover_vault as ceremony_recover_vault, recover_with_phrase as ceremony_recover_with_phrase,
+    RecoverWithPhraseRequest, RecoveredVault, RotateKeyFileRequest, SetupRecoveryRequest, Tier,
+    VaultLocation, change_password as ceremony_change_password,
+    create_vault as ceremony_create_vault, recover_vault as ceremony_recover_vault,
+    recover_with_phrase as ceremony_recover_with_phrase,
     rotate_key_file as ceremony_rotate_key_file, setup_recovery as ceremony_setup_recovery,
     unlock_vault as ceremony_unlock_vault,
 };
+use crate::auth::delete_vault::delete_other_copies;
 use crate::auth::kdf::Argon2Params;
 use crate::auth::key_source::FileKeySource;
 use crate::auth::local_header::read_current_header;
@@ -34,7 +36,7 @@ use crate::storage::cloud::{
         destroy_session_rclone_conf, get_primary_destination, insert_destination_session,
     },
     validate_single_remote_stanza,
-    vault_header::VaultHeader,
+    vault_header::{VaultHeader, VaultHeaderTrustPolicy},
 };
 use secrecy::SecretBox;
 use tauri::State;
@@ -54,12 +56,13 @@ use crate::ui::error::IpcError;
 use crate::ui::state::{AppState, SessionVaultInfo};
 use crate::ui::sync_commands::push_active_vault;
 use crate::ui::types::{
-    AuthResponse, DestinationSessionConfig, ProgressUpdate, SessionStatus, VaultSummary,
+    AuthResponse, DestinationSessionConfig, ProgressUpdate, RecoverFromCloudResponse,
+    SessionStatus, VaultSummary,
 };
 use crate::ui::validation::validate_password;
 use crate::ui::vault_paths::{
     default_vault_root, list_local_vaults, resolve_singleton_vault, resolve_vault_by_id,
-    vault_staging_dir,
+    vault_db_path, vault_staging_dir,
 };
 
 // ─── Private helpers ────────────────────────────────────────────────────────
@@ -763,7 +766,7 @@ pub async fn recover_vault_with_phrase(
         }),
         argon2_params: Argon2Params::DEFAULT,
         argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-        vault_header: Some(header_local),
+        vault_location: VaultLocation::ThisComputer(header_local),
     };
 
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
@@ -773,7 +776,7 @@ pub async fn recover_vault_with_phrase(
         status: "Reconstructing keys…".into(),
     });
 
-    let (recovered_vault_id, updated_header) = ceremony_recover_with_phrase(
+    let recovered = ceremony_recover_with_phrase(
         request,
         &state.session_manager,
         cloud_transport_arc.as_ref(),
@@ -781,7 +784,7 @@ pub async fn recover_vault_with_phrase(
     .await
     .map_err(IpcError::from)?;
 
-    let vault_id_str = recovered_vault_id.to_uuid().to_string();
+    let vault_id_str = recovered.vault_id.to_uuid().to_string();
 
     if let Some(db) = state.session_manager.get_metadata_store().await {
         try_build_and_swap_rclone_transport(&state, &db).await;
@@ -809,7 +812,7 @@ pub async fn recover_vault_with_phrase(
                 &state,
                 &vault_id_str,
                 &db_path,
-                &updated_header,
+                &recovered.header,
                 &repair_progress,
             )
             .await
@@ -840,7 +843,7 @@ pub async fn recover_vault_with_phrase(
     })
 }
 
-/// Delete the vault permanently.
+/// Delete the vault permanently, also the copies that were kept when it was fetched again.
 ///
 /// `confirmation` must be non-empty to guard against accidental invocation.
 #[tauri::command]
@@ -863,11 +866,23 @@ pub async fn delete_vault(
         .await
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
 
+    let vault_dir = default_vault_root().join(&vault_id);
+    delete_other_copies(&vault_dir, &vault_id)
+        .await
+        .map_err(|error| {
+            tracing::error!(?error, "Failed to delete the other copies of the vault");
+            IpcError::InternalError(
+                "The vault wasn't deleted, because an older copy in the folder replaced-vaults \
+                 couldn't be deleted. Close other programs that may have its files open, and try \
+                 again."
+                    .into(),
+            )
+        })?;
+
     state.session_manager.lock().await;
 
     state.reset_cloud_transport().await;
 
-    let vault_dir = default_vault_root().join(&vault_id);
     if let Err(error) = tokio::fs::remove_dir_all(&vault_dir).await {
         tracing::warn!(?error, "Failed to remove vault directory during delete");
     }
@@ -1042,9 +1057,7 @@ pub async fn configure_cloud(
         .map_err(|e| IpcError::InvalidInput(e.to_string()))
 }
 
-/// Recover an existing vault from cloud storage onto this device.
-///
-/// Downloads `vault-header.json` from `transport`, parses it, and returns it.
+/// Downloads `vault-header.json` from `transport`, checks it, and returns it.
 async fn probe_and_read_vault_header(
     transport: &dyn CloudTransport,
 ) -> Result<VaultHeader, IpcError> {
@@ -1069,10 +1082,12 @@ async fn probe_and_read_vault_header(
         || IpcError::CloudError("Vault header at the cloud destination is malformed".into());
     let vault_header: VaultHeader =
         serde_json::from_slice(&header_bytes).map_err(|_| malformed())?;
-    vault_header.validate_structure().map_err(|error| {
-        tracing::warn!(%error, "refused the vault header at the cloud destination");
-        malformed()
-    })?;
+    vault_header
+        .validate_trust_policy(VaultHeaderTrustPolicy::Bootstrap)
+        .map_err(|error| {
+            tracing::warn!(%error, "refused the vault header at the cloud destination");
+            malformed()
+        })?;
     Ok(vault_header)
 }
 
@@ -1103,10 +1118,40 @@ async fn post_recovery_setup(
     }
 }
 
+/// Connects a vault that was just fetched to its storage, and tells the window about it.
+async fn open_recovered_vault(
+    state: &AppState,
+    recovered: RecoveredVault,
+    dest_session: &DestinationSession,
+    progress: &ProgressChannel<ProgressUpdate>,
+) -> RecoverFromCloudResponse {
+    let vault_id = recovered.vault_id.to_uuid().to_string();
+    post_recovery_setup(state, dest_session, &vault_id).await;
+
+    *state.active_vault_id.write().await = Some(vault_id.clone());
+    if let Ok((_, _, header_path)) = resolve_vault_by_id(&vault_id) {
+        cache_session_vault_info(state, &header_path).await;
+    }
+
+    let _ = progress.try_send_if_open(ProgressUpdate {
+        percent: 100,
+        bytes_processed: 0,
+        bytes_total: 0,
+        status: "Recovery complete".into(),
+    });
+
+    RecoverFromCloudResponse {
+        vault_name: recovered.header.name.unwrap_or_else(|| vault_id.clone()),
+        vault_id,
+        copy_on_this_computer: recovered.copy_on_this_computer,
+    }
+}
+
+/// Recovers an existing vault from cloud storage onto this device.
+///
 /// Does not require an active session. Downloads the vault header from the
 /// provided cloud destination to determine the vault's canonical ID, then
-/// runs the full recovery ceremony to import the manifest backup into a
-/// fresh local database. The session is opened immediately on success.
+/// runs the full recovery ceremony. The session is opened immediately on success.
 ///
 /// # Errors
 /// Returns `IpcError::CloudError` if the destination is unreachable or the
@@ -1120,7 +1165,7 @@ pub async fn recover_vault_from_cloud(
     primary_destination: DestinationSessionConfig,
     progress: Channel<ProgressUpdate>,
     state: State<'_, AppState>,
-) -> Result<AuthResponse, IpcError> {
+) -> Result<RecoverFromCloudResponse, IpcError> {
     state.session_manager.reset_timer().await;
 
     let progress_ch = ProgressChannel::new(progress);
@@ -1180,99 +1225,30 @@ pub async fn recover_vault_from_cloud(
         bytes_total: 0,
         status: "Downloading vault data…".into(),
     });
-    let cloud_vault_id = vault_header.vault_id.clone();
+    vault_header.name = vault_name;
+    let vault_db_path = vault_db_path(&vault_header.vault_id);
+    let key_source = key_file_path.map(FileKeySource::new);
 
-    let vault_dir = default_vault_root().join(&cloud_vault_id);
-    let vault_db_exists = vault_dir.join("vault.db").exists();
-    let vault_header_exists = vault_dir.join("vault-header.json").exists();
-    if vault_db_exists && vault_header_exists {
-        return Err(IpcError::AlreadyExists(format!(
-            "Vault '{cloud_vault_id}' already exists on this device"
-        )));
-    }
-    // Incomplete vault dir (db without header, or stale empty dir): wipe and re-recover.
-    if vault_dir.exists() {
-        tokio::fs::remove_dir_all(&vault_dir).await.map_err(|_| {
-            IpcError::InternalError("Failed to clean up incomplete vault directory".into())
-        })?;
-    }
-    tokio::fs::create_dir_all(&vault_dir)
-        .await
-        .map_err(IpcError::from)?;
+    let recovered = {
+        // A sync that is still running would use the same files.
+        let _sync_guard = lock_out_sync(&state)?;
+        ceremony_recover_vault(
+            RecoverVaultRequest {
+                password_bytes: &password_bytes,
+                key_source: key_source.as_ref().map(|source| source as _),
+                vault_db_path,
+                vault_header: Some(vault_header),
+            },
+            &state.session_manager,
+            &transport,
+        )
+        .await?
+    };
 
-    let key_source_opt: Option<FileKeySource> = key_file_path.map(FileKeySource::new);
-    let key_source_ref: Option<&(dyn crate::auth::KeySource + Send + Sync)> = key_source_opt
-        .as_ref()
-        .map(|ks| ks as &(dyn crate::auth::KeySource + Send + Sync));
-
-    let _ = progress_ch.try_send_if_open(ProgressUpdate {
-        percent: 60,
-        bytes_processed: 0,
-        bytes_total: 0,
-        status: "Restoring vault…".into(),
-    });
-
-    // Embed the user-supplied vault name into the local header before writing.
-    // This field is intentionally absent from the cloud header (ZK boundary).
-    vault_header.name = vault_name.clone();
-
-    let local_header_bytes = serde_json::to_vec_pretty(&vault_header).map_err(|_| {
-        let _ = std::fs::remove_dir_all(&vault_dir);
-        IpcError::InternalError("Failed to serialise local vault header".into())
-    })?;
-
-    // Write vault-header.json before the ceremony so the vault directory is
-    // complete even if install_session succeeds but a subsequent step fails.
-    // On Windows, remove_dir_all on a directory containing an open vault.db
-    // can fail; writing the header first ensures the vault is always listable.
-    tokio::fs::write(vault_dir.join("vault-header.json"), &local_header_bytes)
-        .await
-        .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&vault_dir);
-            IpcError::from(e)
-        })?;
-
-    let vault_db_path = vault_dir.join("vault.db");
-    let vault_id = ceremony_recover_vault(
-        RecoverVaultRequest {
-            password_bytes: &password_bytes,
-            key_source: key_source_ref,
-            vault_db_path: vault_db_path.clone(),
-        },
-        &state.session_manager,
-        &transport,
-    )
-    .await
-    .map_err(|err| {
-        let _ = std::fs::remove_dir_all(&vault_dir);
-        IpcError::from(err)
-    })?;
-
-    let vault_id_str = vault_id.to_uuid().to_string();
-
-    // Ceremony done: drop the transport and clean up the ceremony-scoped temp dir
-    // before post_recovery_setup rebuilds the session transport in a fresh dir.
+    // Before the session gets its own connection, with its own file.
     drop(transport);
     drop(rclone_config);
-
-    post_recovery_setup(&state, &dest_session, &vault_id_str).await;
-
-    *state.active_vault_id.write().await = Some(vault_id_str.clone());
-    if let Ok((_, _, header_path)) = resolve_vault_by_id(&vault_id_str) {
-        cache_session_vault_info(&state, &header_path).await;
-    }
-
-    let _ = progress_ch.try_send_if_open(ProgressUpdate {
-        percent: 100,
-        bytes_processed: 0,
-        bytes_total: 0,
-        status: "Recovery complete".into(),
-    });
-
-    Ok(AuthResponse {
-        vault_name: vault_name.unwrap_or_else(|| vault_id_str.clone()),
-        vault_id: vault_id_str,
-    })
+    Ok(open_recovered_vault(&state, recovered, &dest_session, &progress_ch).await)
 }
 
 /// Recovers a vault from cloud onto a new device using a BIP-39 recovery phrase,
@@ -1288,7 +1264,7 @@ pub async fn recover_vault_from_cloud_with_phrase(
     primary_destination: DestinationSessionConfig,
     progress: Channel<ProgressUpdate>,
     state: State<'_, AppState>,
-) -> Result<AuthResponse, IpcError> {
+) -> Result<RecoverFromCloudResponse, IpcError> {
     state.session_manager.reset_timer().await;
 
     let progress_ch = ProgressChannel::new(progress);
@@ -1350,7 +1326,7 @@ pub async fn recover_vault_from_cloud_with_phrase(
         IpcError::CloudError("Cloud connection failed".into())
     })?;
 
-    let vault_header = probe_and_read_vault_header(&transport).await?;
+    let mut vault_header = probe_and_read_vault_header(&transport).await?;
 
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 30,
@@ -1358,97 +1334,38 @@ pub async fn recover_vault_from_cloud_with_phrase(
         bytes_total: 0,
         status: "Downloading vault data…".into(),
     });
-    let cloud_vault_id = vault_header.vault_id.clone();
+    vault_header.name = vault_name;
+    let vault_db_path = vault_db_path(&vault_header.vault_id);
 
-    let vault_dir = default_vault_root().join(&cloud_vault_id);
-    let vault_db_exists = vault_dir.join("vault.db").exists();
-    let vault_header_exists = vault_dir.join("vault-header.json").exists();
-    if vault_db_exists && vault_header_exists {
-        return Err(IpcError::AlreadyExists(format!(
-            "Vault '{cloud_vault_id}' already exists on this device"
-        )));
-    }
-    // Incomplete vault dir (db without header, or stale empty dir): wipe and re-recover.
-    if vault_dir.exists() {
-        tokio::fs::remove_dir_all(&vault_dir).await.map_err(|_| {
-            IpcError::InternalError("Failed to clean up incomplete vault directory".into())
-        })?;
-    }
-    tokio::fs::create_dir_all(&vault_dir)
-        .await
-        .map_err(IpcError::from)?;
+    let recovered = {
+        // A sync that is still running would use the same files.
+        let _sync_guard = lock_out_sync(&state)?;
+        ceremony_recover_with_phrase(
+            RecoverWithPhraseRequest {
+                phrase: &phrase_bytes,
+                vault_db_path,
+                new_password_bytes: &new_password_bytes,
+                new_key_file_path: new_key_file_path.map(|p| {
+                    if p.is_dir() {
+                        p.join("arx-runa.key")
+                    } else {
+                        p
+                    }
+                }),
+                argon2_params: Argon2Params::DEFAULT,
+                argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
+                vault_location: VaultLocation::Storage(Some(vault_header)),
+            },
+            &state.session_manager,
+            &transport,
+        )
+        .await?
+    };
 
-    let vault_db_path = vault_dir.join("vault.db");
-
-    let _ = progress_ch.try_send_if_open(ProgressUpdate {
-        percent: 60,
-        bytes_processed: 0,
-        bytes_total: 0,
-        status: "Restoring vault…".into(),
-    });
-
-    let (recovered_vault_id, updated_header) = ceremony_recover_with_phrase(
-        RecoverWithPhraseRequest {
-            phrase: &phrase_bytes,
-            vault_db_path: vault_db_path.clone(),
-            new_password_bytes: &new_password_bytes,
-            new_key_file_path: new_key_file_path.map(|p| {
-                if p.is_dir() {
-                    p.join("arx-runa.key")
-                } else {
-                    p
-                }
-            }),
-            argon2_params: Argon2Params::DEFAULT,
-            argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_header: Some(vault_header),
-        },
-        &state.session_manager,
-        &transport,
-    )
-    .await
-    .map_err(|err| {
-        let _ = std::fs::remove_dir_all(&vault_dir);
-        IpcError::from(err)
-    })?;
-
-    let vault_id_str = recovered_vault_id.to_uuid().to_string();
-
-    // Embed the user-supplied vault name into the local header (ZK: name absent from cloud).
-    let mut local_header = updated_header;
-    local_header.name = vault_name.clone();
-    let header_json = serde_json::to_string_pretty(&local_header)
-        .map_err(|_| IpcError::InternalError("failed to serialise vault header".into()))?;
-    tokio::fs::write(vault_dir.join("vault-header.json"), &header_json)
-        .await
-        .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&vault_dir);
-            IpcError::from(e)
-        })?;
-
-    // Ceremony done: drop the transport and clean up the ceremony-scoped temp dir
-    // before post_recovery_setup rebuilds the session transport in a fresh dir.
+    // Before the session gets its own connection, with its own file.
     drop(transport);
     drop(rclone_config);
-
-    post_recovery_setup(&state, &dest_session, &vault_id_str).await;
-
-    *state.active_vault_id.write().await = Some(vault_id_str.clone());
-    if let Ok((_, _, header_path)) = resolve_vault_by_id(&vault_id_str) {
-        cache_session_vault_info(&state, &header_path).await;
-    }
-
-    let _ = progress_ch.try_send_if_open(ProgressUpdate {
-        percent: 100,
-        bytes_processed: 0,
-        bytes_total: 0,
-        status: "Recovery complete".into(),
-    });
-
-    Ok(AuthResponse {
-        vault_name: vault_name.unwrap_or_else(|| vault_id_str.clone()),
-        vault_id: vault_id_str,
-    })
+    Ok(open_recovered_vault(&state, recovered, &dest_session, &progress_ch).await)
 }
 
 /// Scans a mounted drive
@@ -1533,6 +1450,33 @@ mod tests {
             let result = probe_and_read_vault_header(&cloud).await;
 
             assert_eq!(result.is_ok(), accepted, "{found_id:?}: {result:?}");
+        }
+    }
+
+    /// Someone who can change the header in the storage could ask for keys that are easy to guess.
+    #[tokio::test]
+    async fn test_vault_header_from_the_storage_can_not_weaken_the_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("vault-header.json");
+        for (memory_cost, accepted) in [(65_536, true), (8, false)] {
+            let header = serde_json::json!({
+                "vault_id": "11111111-2222-3333-4444-555555555555",
+                "schema_version": VaultHeader::SCHEMA_VERSION,
+                "tier": 1,
+                "argon2_salt": "ERERERERERERERERERERERERERERERERERERERERERE=",
+                "argon2_params": { "memory_cost": memory_cost, "time_cost": 3, "parallelism": 4 },
+                "recovery_slots": [],
+            });
+            std::fs::write(&file, header.to_string()).unwrap();
+            let cloud = crate::storage::cloud::mock::MockCloudTransport::new();
+            cloud
+                .upload_blob(&file, VAULT_HEADER_BLOB_NAME)
+                .await
+                .unwrap();
+
+            let result = probe_and_read_vault_header(&cloud).await;
+
+            assert_eq!(result.is_ok(), accepted, "{memory_cost}: {result:?}");
         }
     }
 

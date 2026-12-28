@@ -13,7 +13,7 @@ use crate::auth::KeySource;
 use crate::auth::config;
 use crate::auth::error::{AuthenticationError, KeySourceError};
 use crate::auth::kdf::Argon2Params;
-use crate::storage::SqlCipherMetadataStore;
+use crate::storage::{SqlCipherMetadataStore, StorageError};
 use crate::ui::vault_paths::vault_db_path;
 
 const PRE_WARNING_SECONDS: u64 = 60;
@@ -567,7 +567,10 @@ impl SessionManager {
                 }
                 Err(error) => {
                     tracing::error!(?error, "failed to open SQLCipher database: {}", error);
-                    return Err(AuthenticationError::InvalidCredentials);
+                    return Err(match error {
+                        StorageError::Io(_) => AuthenticationError::VaultFilesInUse,
+                        _ => AuthenticationError::InvalidCredentials,
+                    });
                 }
             }
         } else {

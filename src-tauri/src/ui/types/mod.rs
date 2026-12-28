@@ -17,6 +17,7 @@ mod oauth_setup_response;
 mod progress_update;
 mod received_share_entry;
 mod reconcile_result;
+mod recover_from_cloud_response;
 mod remote_file_entry;
 mod session_status;
 mod set_primary_result;
@@ -44,6 +45,7 @@ pub use oauth_setup_response::{BeginOauthSetupResponse, DriveChoice, OauthPollRe
 pub use progress_update::ProgressUpdate;
 pub use received_share_entry::ReceivedShareEntry;
 pub use reconcile_result::ReconcileResult;
+pub use recover_from_cloud_response::RecoverFromCloudResponse;
 pub use remote_file_entry::RemoteFileEntry;
 pub use session_status::SessionStatus;
 pub use set_primary_result::SetPrimaryResult;

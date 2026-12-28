@@ -14,9 +14,8 @@ use crate::ui::error::IpcError;
 /// On macOS: `~/Library/Application Support/arx-runa/vaults`
 /// On Linux: `~/.local/share/arx-runa/vaults`
 pub(crate) fn default_vault_root() -> PathBuf {
-    crate::platform::application_directories::data_directory()
+    crate::platform::application_directories::vaults_directory()
         .expect("data directory must be available")
-        .join("vaults")
 }
 
 /// Returns the SQLCipher database path for a given vault identifier.

@@ -34,7 +34,7 @@ pub async fn rotate_key_file(
     if session_manager.state().await != crate::auth::LifecycleState::Active {
         return Err(AuthenticationError::SessionNotActive);
     }
-    refuse_existing_key_file(&request.target_new_key_file_path).await?;
+    check_place_for_new_key_file(&request.target_new_key_file_path).await?;
     check_storage_before_key_change(cloud_transport, session_manager, vault_header).await?;
 
     let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
@@ -585,6 +585,44 @@ mod tests {
         ));
         let preserved = std::fs::read(&existing_target).expect("target file must remain readable");
         assert_eq!(preserved, existing_content);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rotate_key_file_to_a_place_among_the_vaults_changes_nothing() {
+        let _lock = ceremony_lock().await;
+        let vault = create_vault_on_disk(crate::auth::Tier::Two).await;
+        let mut header = vault.saved_header();
+        let source = crate::auth::FileKeySource::new(vault.key_file_path.clone().unwrap());
+        let target = vault.directory.join("new.key");
+        let request = RotateKeyFileRequest {
+            password_bytes: TEST_PASSWORD,
+            current_key_source: &source,
+            target_new_key_file_path: target.clone(),
+            recovery_phrase: None,
+            argon2_params: test_parameters(),
+            argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
+            vault_db_path: vault.vault_db_path.clone(),
+        };
+
+        let result = rotate_key_file(
+            request,
+            &vault.session,
+            &vault.cloud,
+            &mut header,
+            &vault.vault_id,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(AuthenticationError::NewKeyFileInVaultsFolder)),
+            "got: {result:?}"
+        );
+        assert!(!target.exists());
+        vault.session.lock().await;
+        vault
+            .unlock(TEST_PASSWORD, vault.key_file_path.clone())
+            .await
+            .expect("the old key file must still fit");
     }
 
     #[tokio::test(flavor = "multi_thread")]

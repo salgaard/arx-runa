@@ -90,6 +90,12 @@ const OLD_KEYS_SYNCED_ELSEWHERE: &str = "The cloud has another copy of this vaul
      delete vault-header.json in the storage folder, and sync again. To keep the old one: save the \
      files you have added here lately, delete the vault from this computer, and fetch it again.";
 
+/// Shown when a recovery has replaced the files or the keys of the vault, but can't open it. Trying the
+/// recovery again is refused then, and an older copy can have been put aside.
+const RECOVERED_VAULT_IN_USE: &str = "Your vault was recovered, but another program has its files open. Close that program, and unlock \
+     the vault with the password you just typed, and its key file if it has one. If there was an \
+     older copy on this computer, it may be in the folder replaced-vaults.";
+
 impl From<crate::auth::AuthenticationError> for IpcError {
     /// Maps authentication errors to sanitised IPC error variants without leaking internal details.
     fn from(error: crate::auth::AuthenticationError) -> Self {
@@ -139,6 +145,29 @@ impl From<crate::auth::AuthenticationError> for IpcError {
             ),
             A::KeyFileAlreadyExists => IpcError::InvalidInput(
                 "A key file already exists at that location. Choose a different directory.".into(),
+            ),
+            A::NewKeyFileInVaultsFolder => IpcError::InvalidInput(
+                "Choose another place for the key file, such as a USB drive.".into(),
+            ),
+            A::KeyFileMustMove => IpcError::InvalidInput(
+                "Your key file is in the folder of this vault. Move it to another place, such as a \
+                 USB drive, and try again."
+                    .into(),
+            ),
+            A::VaultAlreadyOnThisComputer => {
+                IpcError::AlreadyExists("This vault is already on this computer".into())
+            }
+            A::VaultFilesInUse => IpcError::InternalError(
+                "The vault's files on this computer can't be used right now, so nothing was \
+                 changed. Close other programs that may have them open, and try again."
+                    .into(),
+            ),
+            A::RecoveredVaultInUse => IpcError::InternalError(RECOVERED_VAULT_IN_USE.into()),
+            A::OldCopyPutAside => IpcError::InternalError(
+                "The vault couldn't be recovered, because its files can't be used right now. The copy \
+                 that was on this computer wasn't changed, but it is now in the folder replaced-vaults. \
+                 Close other programs that may have its files open, and try again."
+                    .into(),
             ),
         }
     }
@@ -507,6 +536,26 @@ mod tests {
         let err = IpcError::from(crate::auth::AuthenticationError::InvalidRecoveryPhrase);
         let value = serde_json::to_value(&err).expect("serialisation must succeed");
         assert_eq!(value["kind"], "invalidInput");
+    }
+
+    #[test]
+    fn test_from_auth_error_key_file_among_the_vaults_tells_the_user_what_to_do() {
+        use crate::auth::AuthenticationError;
+        for (error, message) in [
+            (
+                AuthenticationError::NewKeyFileInVaultsFolder,
+                "Choose another place for the key file, such as a USB drive.",
+            ),
+            (
+                AuthenticationError::KeyFileMustMove,
+                "Your key file is in the folder of this vault. Move it to another place, such as \
+                 a USB drive, and try again.",
+            ),
+        ] {
+            let value = serde_json::to_value(IpcError::from(error)).unwrap();
+            assert_eq!(value["kind"], "invalidInput");
+            assert_eq!(value["message"], message);
+        }
     }
 
     #[test]

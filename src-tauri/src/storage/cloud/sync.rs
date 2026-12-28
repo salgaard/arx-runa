@@ -907,7 +907,8 @@ pub(super) async fn remove_file_if_present(path: &Path) -> Result<(), std::io::E
     }
 }
 
-async fn verify_blob_checksum(
+/// Returns whether the blob at `path` is the one with this checksum on the list of files.
+pub(crate) async fn verify_blob_checksum(
     path: &Path,
     expected_checksum: &[u8; 32],
 ) -> Result<bool, std::io::Error> {

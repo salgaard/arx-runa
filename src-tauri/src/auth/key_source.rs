@@ -12,6 +12,11 @@ use crate::auth::error::KeySourceError;
 pub trait KeySource: Send + Sync {
     /// Reads the underlying key file and returns its 32-byte content.
     fn read_key(&self) -> Result<Zeroizing<[u8; 32]>, KeySourceError>;
+
+    /// Returns where the key file is, if it is a file.
+    fn file_path(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Reads a key file from a filesystem path.
@@ -33,6 +38,10 @@ impl FileKeySource {
 }
 
 impl KeySource for FileKeySource {
+    fn file_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
     fn read_key(&self) -> Result<Zeroizing<[u8; 32]>, KeySourceError> {
         let mut file = match File::open(&self.path) {
             Ok(file) => file,

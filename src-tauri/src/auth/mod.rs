@@ -6,6 +6,7 @@
 pub mod autodetect;
 pub mod ceremonies;
 pub mod config;
+pub(crate) mod delete_vault;
 pub mod device_monitor;
 pub mod error;
 pub mod kdf;
@@ -13,6 +14,7 @@ pub mod key_source;
 pub(crate) mod local_header;
 pub mod path_hint;
 pub(crate) mod removable_drive;
+pub(crate) mod replaced_vaults;
 pub mod session;
 pub mod staging;
 pub mod transport_provider;
@@ -20,9 +22,10 @@ pub mod types;
 
 pub use autodetect::find_key_file;
 pub use ceremonies::{
-    Argon2MigrationIntent, ChangePasswordRequest, CreateVaultRequest, RecoverVaultRequest,
-    RecoverWithPhraseRequest, RotateKeyFileRequest, SetupRecoveryRequest, Tier, change_password,
-    create_vault, recover_vault, recover_with_phrase, rotate_key_file, setup_recovery,
+    Argon2MigrationIntent, ChangePasswordRequest, CopyOnThisComputer, CreateVaultRequest,
+    RecoverVaultRequest, RecoverWithPhraseRequest, RecoveredVault, RotateKeyFileRequest,
+    SetupRecoveryRequest, Tier, VaultLocation, change_password, create_vault, recover_vault,
+    recover_with_phrase, rotate_key_file, setup_recovery,
 };
 pub use device_monitor::{DeviceEvent, DeviceMonitor};
 pub use error::{AuthenticationError, KeySourceError};
