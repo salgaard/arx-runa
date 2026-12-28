@@ -81,6 +81,28 @@ A backup is often an older copy, so there Arx Runa only looks at the salt. A bac
 
 Every device needs a version of Arx Runa with this check: 0.1.10 and older versions overwrite the cloud.
 
+## What is left after you delete something
+
+Most providers don't delete a file right away. Arx Runa uses that where it helps you, and avoids it where it would help someone else:
+
+- **The contents of deleted files go to the provider's trash.** That is only a safety net against a mistake in the app. You can't use it to get a deleted file back, because its key is gone from the list of files.
+- **A list of files that is no longer needed is deleted for good.** It could otherwise still be opened with the password that you had then.
+
+| Storage | Contents of deleted files | Replaced headers and lists of files |
+|---|---|---|
+| Backblaze B2 | removed by Arx Runa after 30 days | removed by Arx Runa as soon as the new ones are there |
+| Google Drive | 30 days in the trash | kept by Google for 30 days or 100 versions |
+| OneDrive | 30 days in the trash (93 for work or school) | the last 25 versions are kept by Microsoft (private accounts) |
+| S3-compatible storage, folders and drives | gone at once | gone at once |
+| Other providers, with "Custom (Rclone)" | up to the provider | up to the provider, and lists can go to its trash |
+
+B2 never removes anything by itself, so Arx Runa does it at the end of a sync. If that is interrupted, the next sync goes on. After an update from a version that didn't do this yet, there can be thousands of old lists. A sync spends at most 30 seconds on them, so a long history can take a few syncs. If you change your password because somebody knows it, sync a few times afterwards. It needs an application key that may delete files, which a key with "Read and Write" access may. It only touches files that it has made itself, in the vault's own folder.
+
+Two things to know:
+
+- **An S3 bucket that keeps versions** keeps everything, also old lists of files. Arx Runa can't change that. Turn versions off, or set a rule in the bucket that removes old ones. This also goes for Backblaze B2 if you have connected it through its S3 address, because it keeps versions there by default. Choose "Backblaze B2" instead.
+- **On Google Drive and OneDrive, an old password can still open old versions** for as long as the table says. If somebody knows your password and can read your cloud folder, follow issue 94 in [Known Issues](../known-issues.md).
+
 ## Two devices at the same time
 
 There is one list of files in the cloud, and no lock that works with every provider. So Arx Runa checks that a sync doesn't replace the list of another device. Every sync gets a random ID, and the list has the IDs of all syncs that it includes. If the list in the cloud has an ID that this device doesn't know, another device has synced. Arx Runa then asks you to pull the changes first.

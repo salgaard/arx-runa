@@ -134,6 +134,10 @@ A common point of confusion is which vault resources require cloud authenticatio
 | Shared blobs (`shared/<file_share_id>/<uuid>.blob`) | None (publicly readable) | Recipients hold no cloud credentials; AEAD with per-file `file_key` protects content |
 | Shared blob content | `file_key` from share package | Delivered inside an HPKE-encrypted share package; without `file_key` the ciphertext is permanently inaccessible |
 
+### After a password change
+
+The old password still opens every old copy of the header and the manifest backup, together with the blobs from before the change. How long such copies stay depends on the storage, see [What is left after you delete something](../how-it-works/cloud-sync.md#what-is-left-after-you-delete-something). On Backblaze B2, Arx Runa removes them itself. On Google Drive and OneDrive the provider keeps some for a while. An S3 bucket with versioning turned on keeps all of them until you remove them.
+
 ### Rationale for the public shared/ path
 
 Recipients of a shared file are not expected to hold the owner's cloud credentials. Requiring recipients to authenticate would introduce credential management complexity and tightly couple sharing to a specific provider's permission model. The `shared/` path is designed to be publicly readable because the blobs are opaque AEAD ciphertext — blob names are UUID v4 (122 bits of entropy, not guessable), and without the `file_key` the contents cannot be decrypted.

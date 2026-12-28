@@ -105,8 +105,14 @@ impl CloudTransport for CloudWithHistory {
         self.cloud.download_blob(remote_path, local_path).await
     }
 
-    async fn delete_blob(&self, remote_path: &str) -> Result<(), CloudTransportError> {
-        self.cloud.delete_blob(remote_path).await?;
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.delete_for_good(remote_path).await?;
+        self.remember(format!("delete {remote_path}")).await;
+        Ok(())
+    }
+
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.move_to_trash(remote_path).await?;
         self.remember(format!("delete {remote_path}")).await;
         Ok(())
     }
@@ -171,9 +177,14 @@ impl CloudTransport for CloudThatDisconnects {
         self.cloud.download_blob(remote_path, local_path).await
     }
 
-    async fn delete_blob(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
         self.count_change()?;
-        self.cloud.delete_blob(remote_path).await
+        self.cloud.delete_for_good(remote_path).await
+    }
+
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.count_change()?;
+        self.cloud.move_to_trash(remote_path).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
@@ -542,7 +553,7 @@ async fn test_pull_reads_the_next_manifest_if_it_is_newer() {
         .expect("the password must change");
     first
         .cloud
-        .delete_blob(VAULT_HEADER_BLOB_NAME)
+        .delete_for_good(VAULT_HEADER_BLOB_NAME)
         .await
         .unwrap();
     add_waiting_file(&first).await;
@@ -756,7 +767,7 @@ async fn test_sync_of_a_device_with_the_same_keys_while_the_next_manifest_is_sen
         .expect("the password must change");
     first
         .cloud
-        .delete_blob(VAULT_HEADER_BLOB_NAME)
+        .delete_for_good(VAULT_HEADER_BLOB_NAME)
         .await
         .unwrap();
     let before = contents_of(&first.cloud).await;
@@ -871,7 +882,7 @@ async fn test_unfinished_key_change_without_a_next_manifest_is_repaired_by_a_syn
     vault.sync_with(&vault.cloud).await.expect("sync");
     change_password_until_the_usual_manifest(&vault).await;
     let next_manifest = next_manifests_in(&vault.cloud).await.remove(0);
-    vault.cloud.delete_blob(&next_manifest).await.unwrap();
+    vault.cloud.delete_for_good(&next_manifest).await.unwrap();
 
     let recovery = set_up_test_recovery(&vault, TEST_NEW_PASSWORD).await;
     assert!(

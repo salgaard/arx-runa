@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 107.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 109.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -25,7 +25,6 @@ The most important issues are first, both the groups and the issues in each grou
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
 | 91 | Trial: sync without overwriting files, on real clouds | Not tried | Medium |
-| 93 | Deleted and replaced files stay readable in the cloud | Tested | Medium |
 | 94 | A vault key of its own, in keyrings that are never overwritten | Read | Large |
 | 95 | Lists of files that are never overwritten, and one way to merge them | Read | Large |
 | 49 | Backup copies keep the old password until the next sync (94 will solve it) | Read | Medium |
@@ -80,6 +79,8 @@ The most important issues are first, both the groups and the issues in each grou
 | 104 | Keys can lose their protection against being written to disk | Tested | Small |
 | 85 | Old lists of files can stay on disk after a crash (95 will solve it) | Read | Small |
 | 38 | Weak password settings from the cloud give no warning | Read | Small |
+| 107 | Nothing says that a login can't delete old lists | Read | Small |
+| 108 | Old lists go to the trash of other providers, such as Mega | Read | Small |
 | 23 | An old copy in the cloud isn't noticed (95 will solve it) | Read | Medium |
 | 65 | You can't see who a shared file is from | Read | Medium |
 | 19 | Contact fingerprints are short and can't be marked as verified | Read | Medium |
@@ -291,6 +292,8 @@ Google Drive uses a client ID that each user makes, so nobody else can cut off t
 
 Before writing to a storage folder, the app checks which vault is in it (`read_folder_contents` in `src-tauri/src/storage/cloud/folder_check.rs`). If the header there can't be read, the app takes it for a damaged one and replaces it, because that repairs the vault. But it could also belong to another vault, made by a newer version of the app.
 
+On Backblaze B2, the old versions of the header and the list used to be a way back. Now they are removed right after the new ones are sent, as on S3 and in folders.
+
 There is no newer header format today, so this can't happen yet. **Fix it before the format changes:** stop if the header has an unknown `schema_version`, and only replace it if it isn't valid JSON. **Test:** a header with a higher version must still be there afterwards.
 
 ### 46. Three cloud steps haven't been tried on a real cloud
@@ -391,7 +394,7 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 **Suggested fix:**
 
 - Call `begin_operation` in all long commands, so the automatic lock waits for them. Restart the 15 minutes when they end, and when a video asks for more data.
-- The lock button must still work within seconds. With `begin_operation` alone, it would wait for the whole sync. So let `lock` send a stop signal: key changes are finished first, but sync, backup, upload and download stop between two blobs. `run_until_locked` in the session manager already does this for the check in "Set as Primary", but it stops at once and not between two blobs. rclone stops when its caller does. "Pull & Sync" needs it too: until its download is done, the database and two keys stay in memory, also after a lock.
+- The lock button must still work within seconds. With `begin_operation` alone, it would wait for the whole sync. So let `lock` send a stop signal: key changes are finished first, but sync, backup, upload and download stop between two blobs. `run_until_locked` in the session manager already does this for the check in "Set as Primary", but it stops at once and not between two blobs. rclone stops when its caller does. "Pull & Sync" needs it too: until its download is done, the database and two keys stay in memory, also after a lock. A backup must not go on with the next storage either: after a lock, `sync_backup` still writes the login for that one to disk, and copies to it.
 
 **How to test:** use a session with a short time limit and a slow simulated cloud. The sync must finish, and the vault must lock afterwards. Then lock during a sync: the vault must lock within a few seconds, and the next sync must upload the rest.
 
@@ -460,10 +463,11 @@ Smaller points about the structure:
 
 ### 64. Revoked and expired shares can stay open
 
-**What happens:** there are three ways a share can stay open longer than you think:
+**What happens:** there are four ways a share can stay open longer than you think:
 
 - **Expired shares** are only cleaned up at the end of "Pull & Sync" or "Pull latest", not by a normal sync as `docs/how-it-works/file-sharing.md` says. If you only use one device, that may never happen. On Backblaze B2 the login in the share expires by itself, but on Google Drive it doesn't. The other person's app refuses to open the share, but the login still works outside the app.
 - **When someone else still has the same file shared**, the files must stay in the cloud, so only the login keeps the first person out. When a share expires, the login isn't removed. When you revoke it and removing the login fails, the app still says that it worked, and the share can't be revoked again.
+- **On Backblaze B2, revoking never removes the login.** `cleanup_b2_share_key` looks for the bucket in the rclone login (`parse_b2_credentials_from_conf`), but the app doesn't write it there, so it stops without a message. The login works until it expires, at most a week later. The files are only hidden, and B2 keeps them for 30 days. So whoever noted their IDs while downloading can still get them with that login. Deleting the copies under `shared/` for good (`delete_for_good`) solves that part, because the vault still has the file. `parse_b2_api_keys_for_remote` doesn't need the bucket.
 - **If revoking fails completely**, the window doesn't show an error.
 
 **Why:** `sweep_expired_shares` (`src-tauri/src/ui/sharing_commands.rs:149`) is only called by `pull_and_reconcile`, and only calls `sharing::revoke_share`, which doesn't know about logins. The command `revoke_share` (`:623`) removes the login after the share has been marked as revoked, and `cleanup_gdrive_share_permission` and `cleanup_b2_share_key` don't return errors. `src/shares.rs:285` ignores the error.
@@ -655,7 +659,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **Why:** `drain_pending_deletions` (`src-tauri/src/storage/cloud/sync.rs`) starts rclone once for every blob.
 
-**Suggested fix:** delete each batch with one call. rclone can take a list of files (`rclone delete` with `--files-from`). Check first what it reports if only some of them can't be deleted, because those must stay in the queue.
+**Suggested fix:** delete each batch with one call. rclone can take a list of files (`rclone delete` with `--files-from`). Give it the options of `move_to_trash`, so that the blobs still go to the trash. Check first what it reports if only some of them can't be deleted, because those must stay in the queue.
 
 **How to test:** delete a few thousand blobs on a real cloud and measure the time. Also let one of them fail: it must be tried again.
 
@@ -678,7 +682,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 1. Two devices sync at the same moment for several minutes, are stopped at random, and change the password. The checks are the same as in the simulation.
 2. How long it takes until a new file is listed, measured a few hundred times. Rule K8 needs that number. Until it is known, the waiting time is one hour.
 3. A vault with 100,000 files of three blobs: the time, memory and size of one sync after one change, with real encryption and SQLCipher.
-4. Deleting for good. On OneDrive, first delete a file the normal way and check that the trash gets bigger. The earlier check left that out.
+4. Deleting for good, with the two devices of point 1. For a single file, the tests on the real clouds already show it (`deleted_list_is_gone` in `scenarios_real_cloud.rs`), also with the rclone of the releases. Don't look at the size of OneDrive's trash, as the earlier check did: it stays 0 after a normal delete too.
 
 **The design doesn't work** if one of these happens. Then the user chooses again:
 
@@ -691,45 +695,20 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **Afterwards:** the code of the trial is thrown away. Its result goes in the decision record, under "Result of the trial".
 
-### 93. Deleted and replaced files stay readable in the cloud
-
-**What happens:** the app deletes and replaces files in the cloud, but the provider keeps the old ones:
-
-| Cloud | Replaced files | Deleted files |
-|---|---|---|
-| Backblaze B2 | forever | forever, only hidden |
-| Google Drive | 30 days or 100 versions | 30 days in the trash |
-| OneDrive | the last 25 versions (private accounts) | 30 days in the trash (93 for work or school) |
-
-After a password change, the old header and the old list of files are still there. Somebody who knows the old password and can read the cloud folder can open them, see all file names, and open every file from before the change that is still in the cloud. On B2, old lists and deleted blobs also take up space that the user pays for.
-
-**Why:** `delete_blob` (`src-tauri/src/storage/cloud/rclone.rs`) calls `rclone deletefile` without the options that delete for good, and nothing removes old versions.
-
-**Tested:** on B2, a file that was deleted the way the app does it could still be read.
-
-**Until it's fixed:** if somebody knows your password, make a new vault, move your files to it, and delete the folder of the old one, also from the trash and the old versions at the provider. On B2, you can set the bucket to keep only the last version.
-
-**Suggested fix:** [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), rules D1 to D4. This part works without the others:
-
-- Two functions instead of one: delete for good (B2 and OneDrive `hard_delete`, Google Drive `use_trash=false`), and move to the trash. Blobs go to the trash.
-- On B2, remove blobs for good that were hidden more than 30 days ago. The app already talks to B2 directly (`src-tauri/src/sharing/b2_api.rs`). `b2_list_file_versions` shows when a file was hidden, and works with a key for one bucket. Only in the vault's own folder, with the time of B2, and at most once a day. Old versions of files that were replaced go too, until 94 and 95 no longer replace any.
-- Never call `rclone cleanup`: on Google Drive it empties the user's whole trash.
-
-**What this doesn't solve:** Google Drive and OneDrive keep old versions of the header and the list, because the app still replaces them. So an old password still opens them there until issue 94 is done: a keyring is never replaced, and an old one is deleted for good. When you fix this issue, move "Until it's fixed" to issue 94.
-
-Issues 94 and 95 then use the first function for keyrings and lists. A folder on the computer and S3-compatible storages have no trash. If an S3 bucket keeps versions, the app can't change that, so say it in `docs/guides`.
-
-**How to test:** one test for each rule. With a mock B2: a blob that was hidden 31 days ago goes, one of 29 days stays, one that was uploaded again stays, and so does everything outside the vault's folder. On the real clouds: a file that was deleted for good can't be read or listed any more, and a deleted blob is in the trash.
-
 ### 94. A vault key of its own, in keyrings that are never overwritten
 
 **What happens today:** the password makes the keys that encrypt everything. So a new password encrypts all file keys and the list again. Other devices are locked out (issue 2), shares stop working (issue 4), backups keep the old password (issue 49), and a recovery can be refused without a message (issue 80).
 
-**What to build:** the part "Keys" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules K1 to K13, and F1 to F3 for the keyrings in backups. The trial (issue 91) and issue 93 must be done first. It works without issue 95: the one list that there is now is then encrypted with the newest vault key.
+**An old password also still works on old versions.** The header and the list are replaced after a password change, and some clouds keep what was there before: Google Drive for 30 days or 100 versions, and OneDrive the last 25 versions (private accounts). Somebody who knows the old password and can read the cloud folder can open those, see all file names, and open every file from before the change that is still in the cloud. A keyring is never replaced, and an old one is deleted for good, so then nothing is left. On Backblaze B2, the app already removes the old versions itself.
+
+**Until it's fixed:** if somebody knows your password and your vault is on Google Drive or OneDrive, make a new vault, move your files to it, and delete the folder of the old one, also from the trash. The same goes for an S3 bucket that keeps versions, but there it will always be needed.
+
+**What to build:** the part "Keys" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules K1 to K13, and F1 to F3 for the keyrings in backups. The trial (issue 91) must be done first. It works without issue 95: the one list that there is now is then encrypted with the newest vault key.
 
 - A random vault key, and a new one for each password change. File keys are no longer encrypted with something that a password change touches.
 - A keyring with all keys so far, locked with the password (and the key file on the USB drive), and a second time with the recovery phrase. It replaces `vault-header.json`. The decision has a table of what goes in and where the rest goes.
 - A password change asks for the 24 words, as it does now. Without them the old phrase stops working. The window says so clearly, and offers a new phrase right away. After two password changes at the same moment, it always does (K13).
+- Remove old keyrings with `CloudTransport::delete_for_good`, and add their names to `old_versions_of` (`src-tauri/src/storage/cloud/b2_versions.rs`). Otherwise the app takes hidden ones on B2 for files of the user. Issue 95 needs the same for lists. When nothing is replaced any more, `remove_old_lists` can go.
 - The rule for keyrings: read all, write one that has everything, remove the others. Issue 95 needs the same one for lists. So build it once, in `storage`, and let `auth` only say what a keyring has. The waiting (K1 and K8) belongs to keyrings alone.
 - A window that asks for the new password when it was changed on another device, and for both if two were changed at the same moment.
 - When a device waits before it syncs, the window says why: the password was changed on another device and must be typed here (K1), or the keyring isn't in the cloud, and another device may have changed it (K8).
@@ -833,6 +812,26 @@ On a developer's computer, the first one runs with the rclone in `src-tauri/bin`
 **Suggested fix:** let the CI download the rclone of the releases, and keep it in the cache as `release.yml` does. Keep the version in one place, for both. Then both tests can always run, with the rclone in `src-tauri/bin`, and fail if it isn't there.
 
 **How to test:** both tests must run on GitHub on all three systems, and fail with an empty file in the place of rclone.
+
+### 107. Nothing says that a login can't delete old lists
+
+**What happens:** after a password change, the old header and the old list of files must be deleted for good, because the old password still opens them. Some logins may not do that: an application key for Backblaze B2 without the right `deleteFiles`, a bucket with Object Lock, or a content manager on a shared drive of Google. The app then moves what it can to the trash and tries the rest again later. But only the log says so. The user believes that the old password no longer opens anything.
+
+**Why:** `remove_old_lists` (`src-tauri/src/storage/cloud/old_versions.rs`) and `remove_manifests` (`src-tauri/src/storage/cloud/key_upload.rs`) only log an error.
+
+**Suggested fix:** say it in the window, next to the storage, until it works: which storage it is, and which right the login needs. Issue 94 needs the same for keyrings.
+
+**How to test:** let the removal fail in the mock cloud and sync: the storage must show it. After a sync where it works, it must be gone.
+
+### 108. Old lists go to the trash of other providers, such as Mega
+
+**What happens:** with "Custom (Rclone)" you can use every provider that rclone knows. Some of them have a trash. An old list of files that must be deleted for good goes there, and the app believes that it is gone. The old password still opens it until the trash is emptied.
+
+**Why:** `DELETE_FOR_GOOD` (`src-tauri/src/storage/cloud/rclone.rs`) only has rclone's options for Google Drive and OneDrive.
+
+**Suggested fix:** add the options for the others: `--mega-hard-delete`, `--jottacloud-hard-delete`, `--yandex-hard-delete` and `--pikpak-use-trash=false`, and the opposite ones to `MOVE_TO_TRASH`. Check first that the rclone of the releases knows them, because it refuses every deletion if one is unknown. Name the providers without such an option in `docs/how-it-works/cloud-sync.md`.
+
+**How to test:** `rclone deletefile` with all options must work with the rclone of the releases. The rest needs an account at the provider.
 
 ## Security and privacy improvements
 

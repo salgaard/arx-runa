@@ -84,7 +84,10 @@ pub(super) async fn restore(cloud: &MockCloudTransport, contents: &BTreeMap<Stri
     let directory = temp_dir();
     let path = directory.path().join("file");
     for name in cloud.list_blobs("").await.expect("the cloud must answer") {
-        cloud.delete_blob(&name).await.expect("it must be deleted");
+        cloud
+            .delete_for_good(&name)
+            .await
+            .expect("it must be deleted");
     }
     for (name, bytes) in contents {
         std::fs::write(&path, bytes).expect("the file must be writable");
@@ -139,8 +142,12 @@ impl CloudTransport for CloudWithEvent {
         self.cloud.download_blob(remote_path, local_path).await
     }
 
-    async fn delete_blob(&self, remote_path: &str) -> Result<(), CloudTransportError> {
-        self.cloud.delete_blob(remote_path).await
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.delete_for_good(remote_path).await
+    }
+
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.move_to_trash(remote_path).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
@@ -434,7 +441,7 @@ async fn keep_the_copy_with_the_old_password(first: &VaultOnDisk, second: &Vault
     change_test_password(first, &first.cloud, None)
         .await
         .expect("the password must change");
-    let header_was_deleted = first.cloud.delete_blob(VAULT_HEADER_BLOB_NAME).await;
+    let header_was_deleted = first.cloud.delete_for_good(VAULT_HEADER_BLOB_NAME).await;
     header_was_deleted.expect("the header must be deleted");
     add_waiting_file(second).await;
     second
@@ -464,7 +471,7 @@ async fn test_copy_that_the_user_kept_is_not_replaced_by_the_device_with_the_new
     assert_unchanged(&first.cloud, &in_cloud).await;
 
     // The user can still choose the other copy.
-    let header_was_deleted = first.cloud.delete_blob(VAULT_HEADER_BLOB_NAME).await;
+    let header_was_deleted = first.cloud.delete_for_good(VAULT_HEADER_BLOB_NAME).await;
     header_was_deleted.expect("the header must be deleted");
     first
         .sync_with(&first.cloud)
@@ -555,7 +562,7 @@ async fn test_no_recovery_phrase_is_given_out_for_a_copy_with_other_keys() {
     change_test_password(&second, &second.cloud, None)
         .await
         .expect("the password must change");
-    let header_was_deleted = first.cloud.delete_blob(VAULT_HEADER_BLOB_NAME).await;
+    let header_was_deleted = first.cloud.delete_for_good(VAULT_HEADER_BLOB_NAME).await;
     header_was_deleted.expect("the header must be deleted");
     let in_cloud = contents_of(&first.cloud).await;
 
@@ -601,7 +608,7 @@ async fn test_unfinished_change_of_an_older_version_can_be_repaired_by_the_user(
             .to_string()
             .contains("Only if that doesn't work: delete vault-header.json"),
     );
-    let header_was_deleted = vault.cloud.delete_blob(VAULT_HEADER_BLOB_NAME).await;
+    let header_was_deleted = vault.cloud.delete_for_good(VAULT_HEADER_BLOB_NAME).await;
     header_was_deleted.expect("the header must be deleted");
     vault.sync_with(&vault.cloud).await.expect("sync");
     assert_eq!(
@@ -704,7 +711,7 @@ async fn test_sync_after_a_key_change_in_an_older_version_lets_the_user_choose()
     assert_sync_is_stopped(&vault).await;
     vault
         .cloud
-        .delete_blob(VAULT_HEADER_BLOB_NAME)
+        .delete_for_good(VAULT_HEADER_BLOB_NAME)
         .await
         .expect("the header must be deleted");
     vault
@@ -806,7 +813,10 @@ async fn test_backup_gets_new_keys_but_not_old_ones() {
     );
 
     // The user can choose to replace it, without copying every file again.
-    backup.delete_blob(VAULT_HEADER_BLOB_NAME).await.unwrap();
+    backup
+        .delete_for_good(VAULT_HEADER_BLOB_NAME)
+        .await
+        .unwrap();
     assert_eq!(back_up(&second, &backup).await.expect("backup"), 0);
     assert_eq!(
         vault_header_in(&backup).await.argon2_salt,
@@ -947,7 +957,7 @@ async fn test_deleted_header_is_replaced_before_the_files_are_uploaded() {
         .expect("the password must change while the upload fails");
     forget_replaced_salts(&vault).await;
     add_waiting_file(&vault).await;
-    let header_was_deleted = vault.cloud.delete_blob(VAULT_HEADER_BLOB_NAME).await;
+    let header_was_deleted = vault.cloud.delete_for_good(VAULT_HEADER_BLOB_NAME).await;
     header_was_deleted.expect("the header must be deleted");
 
     let failing = CloudWithEvent {
@@ -995,8 +1005,12 @@ impl CloudTransport for CloudThatChecksTheNote<'_> {
         self.cloud.download_blob(remote_path, local_path).await
     }
 
-    async fn delete_blob(&self, remote_path: &str) -> Result<(), CloudTransportError> {
-        self.cloud.delete_blob(remote_path).await
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.delete_for_good(remote_path).await
+    }
+
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.cloud.move_to_trash(remote_path).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {

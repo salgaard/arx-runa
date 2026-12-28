@@ -169,7 +169,14 @@ impl CloudTransport for NoOpCloudTransport {
     }
 
     /// Not wired in Phase 6.1.
-    async fn delete_blob(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+    async fn delete_for_good(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+        Err(CloudTransportError::Other(
+            "cloud transport not configured".into(),
+        ))
+    }
+
+    /// Not wired in Phase 6.1.
+    async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
         Err(CloudTransportError::Other(
             "cloud transport not configured".into(),
         ))

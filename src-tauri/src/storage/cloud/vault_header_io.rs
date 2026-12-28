@@ -318,7 +318,11 @@ mod tests {
             Err(CloudTransportError::Timeout)
         }
 
-        async fn delete_blob(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+        async fn delete_for_good(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+            Ok(())
+        }
+
+        async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
             Ok(())
         }
 
@@ -700,7 +704,11 @@ mod tests {
             Ok(())
         }
 
-        async fn delete_blob(&self, _: &str) -> Result<(), CloudTransportError> {
+        async fn delete_for_good(&self, _: &str) -> Result<(), CloudTransportError> {
+            Ok(())
+        }
+
+        async fn move_to_trash(&self, _: &str) -> Result<(), CloudTransportError> {
             Ok(())
         }
 

@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use std::path::Path;
 
+mod b2_versions;
 pub(crate) mod backup;
 pub(crate) mod cloud_config;
 pub(crate) mod destination_session;
@@ -13,6 +14,7 @@ pub(crate) mod folder_check;
 pub(crate) mod key_upload;
 pub mod manifest_backup;
 pub(crate) mod missing_files;
+pub(crate) mod old_versions;
 pub(crate) mod pull;
 mod rclone;
 pub(crate) mod rclone_subprocess;
@@ -107,8 +109,39 @@ pub trait CloudTransport: Send + Sync {
         local_path: &Path,
     ) -> Result<(), CloudTransportError>;
 
-    /// Deletes a cloud-relative remote path.
-    async fn delete_blob(&self, remote_path: &str) -> Result<(), CloudTransportError>;
+    /// Deletes a file so that nobody can read it again, also not from the provider's trash or from an
+    /// older version.
+    ///
+    /// For lists of files and headers: a replaced password still opens those that are left somewhere.
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError>;
+
+    /// Deletes a file in the way that the provider can still bring back for a while, if it can do that.
+    ///
+    /// For blobs, as a safety net against mistakes in the app.
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError>;
+
+    /// Removes the replaced and deleted headers and lists that the provider would keep forever. Call it
+    /// through [`old_versions`].
+    ///
+    /// The default does nothing. Only Backblaze B2 keeps them forever.
+    async fn remove_old_lists(&self) -> Result<(), CloudTransportError> {
+        Ok(())
+    }
+
+    /// Removes the blobs that were deleted 30 days ago, if the provider would keep them forever. Call it
+    /// through [`old_versions`], because it reads the whole folder.
+    ///
+    /// `start` is what the last call has returned. Returns where the next one must go on, or `None` if the
+    /// whole folder was read.
+    ///
+    /// The default does nothing. Other providers than Backblaze B2 empty their trash themselves.
+    async fn empty_trash(
+        &self,
+        start: Option<&str>,
+    ) -> Result<Option<String>, CloudTransportError> {
+        let _ = start;
+        Ok(None)
+    }
 
     /// Lists cloud-relative remote paths under a prefix.
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError>;
@@ -121,6 +154,14 @@ pub trait CloudTransport: Send + Sync {
     /// will always fail.
     fn is_configured(&self) -> bool {
         true
+    }
+
+    /// Returns the ID of the destination that this connection was made for, if it has one.
+    ///
+    /// For notes about a storage. The database can't tell it: it can already name another storage as the
+    /// primary one while this connection is still in use.
+    fn destination_id(&self) -> Option<&str> {
+        None
     }
 
     /// Cleans up session-scoped artifacts (e.g., rclone.conf temp files).

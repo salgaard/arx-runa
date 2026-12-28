@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::b2_versions::{self, B2Folder, delete_all_versions};
 use super::destination_session::DestinationSessionPublic;
 use super::rclone_subprocess::run_rclone;
 use super::remote_path::{compose_remote_root, validate_remote_path, validate_remote_prefix};
@@ -12,6 +13,45 @@ use super::{CloudEndpoint, CloudTransport, CloudTransportError, DestinationType,
 use async_trait::async_trait;
 use serde::Deserialize;
 use zeroize::Zeroizing;
+
+/// Options for `rclone deletefile`. Each provider only looks at its own, so they can always be given.
+///
+/// B2 isn't here, because rclone can't do it there.
+const DELETE_FOR_GOOD: [&str; 2] = ["--drive-use-trash=false", "--onedrive-hard-delete=true"];
+/// Also given where they are the default, because a config that the user wrote can say something else.
+const MOVE_TO_TRASH: [&str; 3] = [
+    "--drive-use-trash=true",
+    "--onedrive-hard-delete=false",
+    "--b2-hard-delete=false",
+];
+
+/// How long a sync or a password change waits for B2 to log in, and to remove old lists. The next sync does
+/// the rest.
+const B2_LISTS_LIMIT: Duration = Duration::from_secs(30);
+/// How long a sync waits for B2 to remove deleted blobs. The next sync does the rest.
+const B2_TRASH_LIMIT: Duration = Duration::from_secs(60);
+
+/// Whether the provider says that this login has no right to delete for good. It may still use the trash, as
+/// a content manager on a shared drive of Google.
+fn is_refusal(error: &CloudTransportError) -> bool {
+    match error {
+        CloudTransportError::AuthenticationFailed => true,
+        CloudTransportError::RcloneProcessFailed {
+            stderr_sanitised, ..
+        } => stderr_sanitised.contains("insufficientFilePermissions"),
+        _ => false,
+    }
+}
+
+/// Stops `work` with [`CloudTransportError::Timeout`] after `limit`.
+async fn within<T>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, CloudTransportError>>,
+) -> Result<T, CloudTransportError> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or(Err(CloudTransportError::Timeout))
+}
 
 #[async_trait]
 trait RcloneRunner: Send + Sync {
@@ -39,6 +79,8 @@ impl RcloneRunner for RealRclone {
 
 /// Cloud transport implementation backed by the bundled `rclone` sidecar.
 pub struct RcloneTransport {
+    /// `None` for a download of a share, which isn't one of the vault's destinations.
+    destination_id: Option<String>,
     session_config_path: PathBuf,
     remote_root: String,
     /// The `remote_name:bucket` path used for container-level operations (e.g., mkdir).
@@ -62,6 +104,7 @@ impl RcloneTransport {
     ) -> Result<Self, CloudTransportError> {
         let remote_root = build_remote_root(destination)?;
         Ok(Self {
+            destination_id: Some(destination.destination_id.clone()),
             session_config_path,
             remote_root,
             bucket_root: format!("{}:{}", destination.rclone_remote_name, destination.bucket),
@@ -80,6 +123,7 @@ impl RcloneTransport {
         remote_root: String,
     ) -> Self {
         Self {
+            destination_id: None,
             session_config_path,
             remote_root,
             bucket_root: String::new(),
@@ -106,6 +150,7 @@ impl RcloneTransport {
         runner: Arc<dyn RcloneRunner>,
     ) -> Result<Self, CloudTransportError> {
         Ok(Self {
+            destination_id: Some(destination.destination_id.clone()),
             session_config_path,
             remote_root: build_remote_root(destination)?,
             bucket_root: format!("{}:{}", destination.rclone_remote_name, destination.bucket),
@@ -119,6 +164,9 @@ impl RcloneTransport {
         vec![
             OsString::from("--config"),
             self.session_config_path.as_os_str().to_os_string(),
+            // Not only for bad connections. On B2, rclone looks up the newest version of a file and then
+            // downloads that one. Another device can replace and remove it in between. Without another
+            // try, a header would look as if the user had deleted it, and a sync could replace the vault.
             OsString::from("--retries"),
             OsString::from("3"),
         ]
@@ -130,6 +178,64 @@ impl RcloneTransport {
             self.remote_root,
             remote_path.trim_start_matches('/')
         )
+    }
+
+    /// Name of the remote in the rclone config.
+    fn remote_name(&self) -> &str {
+        self.remote_root
+            .split_once(':')
+            .map_or("", |(name, _)| name)
+    }
+
+    /// Splits the vault's folder into the bucket and the path in it, which can be empty. `None` if there
+    /// is no bucket.
+    fn bucket_and_folder(&self) -> Option<(&str, &str)> {
+        let (_, path) = self.remote_root.split_once(':')?;
+        let (bucket, folder) = path.split_once('/').unwrap_or((path, ""));
+        (!bucket.is_empty()).then_some((bucket, folder))
+    }
+
+    /// Connects to the vault's folder with B2's own API, or returns `None` if the storage isn't
+    /// Backblaze B2.
+    async fn b2_folder(&self) -> Result<Option<B2Folder>, CloudTransportError> {
+        let conf = Zeroizing::new(tokio::fs::read_to_string(&self.session_config_path).await?);
+        let Some((key_id, app_key)) =
+            crate::sharing::b2_api::parse_b2_api_keys_for_remote(&conf, self.remote_name())
+        else {
+            return Ok(None);
+        };
+        let app_key = Zeroizing::new(app_key);
+        let (bucket, folder) = self.bucket_and_folder().ok_or_else(|| {
+            CloudTransportError::Other("cannot extract bucket name from remote root".to_owned())
+        })?;
+        within(
+            B2_LISTS_LIMIT,
+            B2Folder::connect(&key_id, &app_key, bucket, folder),
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Deletes a file with rclone. `options` say whether it goes to the trash.
+    async fn delete_with_rclone(
+        &self,
+        remote_path: &str,
+        options: &[&str],
+    ) -> Result<(), CloudTransportError> {
+        let mut args = self.base_args();
+        args.push(OsString::from("deletefile"));
+        args.push(OsString::from(self.remote_target(remote_path)));
+        args.push(OsString::from("--quiet"));
+        args.extend(options.iter().map(OsString::from));
+
+        tracing::debug!(remote_path = %remote_path, ?options, "rclone delete");
+        self.runner
+            .run(
+                args,
+                Duration::from_secs(self.sync_config.operation_timeout_seconds),
+            )
+            .await
+            .map(|_| ())
     }
 }
 
@@ -187,21 +293,56 @@ impl CloudTransport for RcloneTransport {
             .map(|_| ())
     }
 
-    async fn delete_blob(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
         let remote_path = validate_remote_path(remote_path)?;
-        let mut args = self.base_args();
-        args.push(OsString::from("deletefile"));
-        args.push(OsString::from(self.remote_target(remote_path)));
-        args.push(OsString::from("--quiet"));
+        let (result, belongs_in_trash) = match self.b2_folder().await {
+            // rclone only deletes the newest version on B2, also with `--b2-hard-delete`. The one before it
+            // could be read again then.
+            Ok(Some(folder)) => {
+                let deletion = delete_all_versions(&folder, remote_path);
+                let result = within(B2_LISTS_LIMIT, deletion).await;
+                // The next sync also finds hidden lists, so it is always right to hide the file.
+                let is_left = matches!(&result, Err(error) if !matches!(error, CloudTransportError::NotFound));
+                (result, is_left)
+            }
+            Ok(None) => {
+                let result = self.delete_with_rclone(remote_path, &DELETE_FOR_GOOD).await;
+                // After any other error the file stays, so that the next sync finds it and can still
+                // delete it for good. Nothing looks for it in the trash.
+                let is_refused = result.as_ref().is_err_and(is_refusal);
+                (result, is_refused)
+            }
+            Err(error) => {
+                let is_refused = is_refusal(&error);
+                (Err(error), is_refused)
+            }
+        };
+        if belongs_in_trash && let Err(error) = self.move_to_trash(remote_path).await {
+            tracing::debug!(%error, "the file can't be moved to the trash either");
+        }
+        result
+    }
 
-        tracing::debug!(remote_path = %remote_path, "rclone delete");
-        self.runner
-            .run(
-                args,
-                Duration::from_secs(self.sync_config.operation_timeout_seconds),
-            )
-            .await
-            .map(|_| ())
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        let remote_path = validate_remote_path(remote_path)?;
+        self.delete_with_rclone(remote_path, &MOVE_TO_TRASH).await
+    }
+
+    async fn remove_old_lists(&self) -> Result<(), CloudTransportError> {
+        match self.b2_folder().await? {
+            Some(folder) => within(B2_LISTS_LIMIT, b2_versions::remove_old_lists(&folder)).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn empty_trash(
+        &self,
+        start: Option<&str>,
+    ) -> Result<Option<String>, CloudTransportError> {
+        match self.b2_folder().await? {
+            Some(folder) => b2_versions::empty_trash(&folder, start, B2_TRASH_LIMIT).await,
+            None => Ok(None),
+        }
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
@@ -243,6 +384,10 @@ impl CloudTransport for RcloneTransport {
             .collect();
         parsed.sort_unstable();
         Ok(parsed)
+    }
+
+    fn destination_id(&self) -> Option<&str> {
+        self.destination_id.as_deref()
     }
 
     async fn cleanup_session_artifacts(&self) -> Result<(), CloudTransportError> {
@@ -597,12 +742,15 @@ mod tests {
     #[derive(Default)]
     struct StubRclone {
         scripted: Mutex<VecDeque<Result<String, CloudTransportError>>>,
+        /// The arguments of every call.
+        calls: Mutex<Vec<Vec<String>>>,
     }
 
     impl StubRclone {
         fn from(scripted: Vec<Result<String, CloudTransportError>>) -> Arc<Self> {
             Arc::new(Self {
                 scripted: Mutex::new(VecDeque::from(scripted)),
+                calls: Mutex::default(),
             })
         }
     }
@@ -611,9 +759,11 @@ mod tests {
     impl RcloneRunner for StubRclone {
         async fn run(
             &self,
-            _args: Vec<OsString>,
+            args: Vec<OsString>,
             _timeout: Duration,
         ) -> Result<String, CloudTransportError> {
+            let args = args.into_iter().map(|arg| arg.into_string().unwrap());
+            self.calls.lock().await.push(args.collect());
             self.scripted
                 .lock()
                 .await
@@ -664,10 +814,140 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_delete_blob_timeout_propagates() {
+    async fn test_move_to_trash_timeout_propagates() {
         let transport = transport_with(vec![Err(CloudTransportError::Timeout)]);
-        let result = transport.delete_blob("vault-header.json").await;
+        let result = transport.move_to_trash("vault/a.blob").await;
         assert!(matches!(result, Err(CloudTransportError::Timeout)));
+    }
+
+    /// The defaults of rclone are the other way round for some providers, and a config that the user
+    /// wrote can change them.
+    #[tokio::test]
+    async fn test_both_ways_to_delete_tell_rclone_about_the_trash() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("session.conf");
+        std::fs::write(&config, "[remote]\ntype = drive\n").unwrap();
+        let rclone = StubRclone::from(Vec::new());
+        let transport = RcloneTransport::with_runner(
+            config,
+            &destination(),
+            SyncConfig::default(),
+            rclone.clone(),
+        )
+        .unwrap();
+
+        transport
+            .delete_for_good("vault-header.json")
+            .await
+            .unwrap();
+        transport.move_to_trash("vault/a.blob").await.unwrap();
+
+        let calls = rclone.calls.lock().await;
+        let [for_good, to_trash] = calls.as_slice() else {
+            panic!("two calls expected: {calls:?}");
+        };
+        for option in ["--drive-use-trash=false", "--onedrive-hard-delete=true"] {
+            assert!(for_good.iter().any(|arg| arg == option), "{for_good:?}");
+        }
+        for option in [
+            "--drive-use-trash=true",
+            "--onedrive-hard-delete=false",
+            "--b2-hard-delete=false",
+        ] {
+            assert!(to_trash.iter().any(|arg| arg == option), "{to_trash:?}");
+        }
+    }
+
+    /// B2 can stop answering just after a password change, and the lock waits for that change.
+    #[tokio::test(start_paused = true)]
+    async fn test_work_on_b2_stops_at_its_limit() {
+        let never = std::future::pending::<Result<(), CloudTransportError>>();
+        let result = within(B2_LISTS_LIMIT, never).await;
+        assert!(matches!(result, Err(CloudTransportError::Timeout)));
+        assert!(within(B2_LISTS_LIMIT, async { Ok(()) }).await.is_ok());
+    }
+
+    /// A login that may not delete for good must not leave an old list in the folder. But after a short
+    /// problem the list must stay there, because nothing looks for it in the trash.
+    #[tokio::test]
+    async fn test_a_file_that_cannot_be_deleted_for_good_goes_to_the_trash() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("session.conf");
+        std::fs::write(&config, "[remote]\ntype = drive\n").unwrap();
+        let google_says = |reason: &str| CloudTransportError::RcloneProcessFailed {
+            exit_code: 1,
+            stderr_sanitised: format!("googleapi: Error 403: some text, {reason}"),
+        };
+        for (error, expected_calls) in [
+            (google_says("insufficientFilePermissions"), 2),
+            (CloudTransportError::AuthenticationFailed, 2),
+            // The next sync can still delete it for good.
+            (google_says("userRateLimitExceeded"), 1),
+            (CloudTransportError::Timeout, 1),
+            (CloudTransportError::NotFound, 1),
+        ] {
+            let expected_error = error.to_string();
+            let rclone = StubRclone::from(vec![Err(error)]);
+            let transport = RcloneTransport::with_runner(
+                config.clone(),
+                &destination(),
+                SyncConfig::default(),
+                rclone.clone(),
+            )
+            .unwrap();
+
+            let result = transport.delete_for_good("manifest/list.blob").await;
+
+            assert_eq!(result.unwrap_err().to_string(), expected_error);
+            let calls = rclone.calls.lock().await;
+            assert_eq!(calls.len(), expected_calls, "{expected_error}");
+            if let Some(second) = calls.get(1) {
+                assert!(second.iter().any(|arg| arg == "--drive-use-trash=true"));
+            }
+        }
+    }
+
+    /// See `base_args`: with one try, a file that another device replaces can look as if it were deleted.
+    #[tokio::test]
+    async fn test_downloads_are_tried_more_than_once() {
+        let rclone = StubRclone::from(Vec::new());
+        let transport = RcloneTransport::with_runner(
+            PathBuf::from("session.conf"),
+            &destination(),
+            SyncConfig::default(),
+            rclone.clone(),
+        )
+        .unwrap();
+
+        transport
+            .download_blob("vault-header.json", Path::new("local.bin"))
+            .await
+            .unwrap();
+
+        let calls = rclone.calls.lock().await;
+        assert!(calls[0].windows(2).any(|pair| pair == ["--retries", "3"]));
+    }
+
+    #[test]
+    fn test_bucket_and_folder_are_split_wherever_the_user_wrote_them() {
+        for (bucket, path_prefix, expected) in [
+            ("bucket", "folder/vault", Some(("bucket", "folder/vault"))),
+            ("bucket", "", Some(("bucket", ""))),
+            ("", "bucket/folder", Some(("bucket", "folder"))),
+            ("", "", None),
+        ] {
+            let mut destination = destination();
+            destination.bucket = bucket.to_owned();
+            destination.path_prefix = path_prefix.to_owned();
+            let transport = RcloneTransport::with_runner(
+                PathBuf::from("session.conf"),
+                &destination,
+                SyncConfig::default(),
+                StubRclone::from(Vec::new()),
+            )
+            .unwrap();
+            assert_eq!(transport.bucket_and_folder(), expected);
+        }
     }
 
     #[tokio::test]
@@ -685,7 +965,7 @@ mod tests {
             exit_code: 7,
             stderr_sanitised: "failed".to_owned(),
         })]);
-        let result = transport.delete_blob("vault/a.blob").await;
+        let result = transport.move_to_trash("vault/a.blob").await;
         assert!(matches!(
             result,
             Err(CloudTransportError::RcloneProcessFailed { exit_code: 7, .. })
@@ -723,7 +1003,7 @@ mod tests {
             .download_blob("vault/header.json", Path::new("downloaded.bin"))
             .await
             .unwrap();
-        transport.delete_blob("vault/header.json").await.unwrap();
+        transport.move_to_trash("vault/header.json").await.unwrap();
     }
 
     #[test]

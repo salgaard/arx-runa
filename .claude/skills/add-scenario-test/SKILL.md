@@ -71,7 +71,11 @@ All tests run at the same time, also those of other test runs. Each `#[tokio::te
 MockCloudTransport::new()   // empty in-memory transport
 cloud.inject_failure("vault-header.json", CloudTransportErrorKind::Timeout)  // one-shot
 // Error kinds: NotFound | AuthenticationFailed | Timeout | IoError{..} | RcloneProcessFailed{..} | Other(String)
-// Implements CloudTransport: upload_blob, download_blob, delete_blob, list_blobs
+cloud.trash()                  // paths that move_to_trash has deleted; delete_for_good leaves nothing
+cloud.old_versions()           // paths of files that were replaced; it keeps them like Backblaze B2, until remove_old_lists
+cloud.trash_emptied()          // how often empty_trash was called
+cloud.leave_trash_at("vault/x")  // lets the next empty_trash stop there, as in a huge vault
+// Implements CloudTransport: upload_blob, download_blob, delete_for_good, move_to_trash, list_blobs, remove_old_lists, empty_trash
 // Clone shares the same backing HashMap
 ```
 

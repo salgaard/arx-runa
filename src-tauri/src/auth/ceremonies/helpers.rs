@@ -27,6 +27,7 @@ use crate::storage::cloud::folder_check::{
     remember_seen_manifest,
 };
 use crate::storage::cloud::key_upload::{VaultToSend, remove_next_manifests};
+use crate::storage::cloud::old_versions::remove_old_lists;
 use crate::storage::cloud::vault_header::{Argon2ParametersJson, VaultHeader};
 use crate::storage::cloud::{PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, VaultHeaderSyncError};
 use crate::storage::error::StorageError;
@@ -629,6 +630,7 @@ pub(super) async fn upload_changed_keys(
         note_cloud_keys(session_manager, true).await;
         if let Some(store) = session_manager.get_metadata_store().await {
             remove_next_manifests(cloud_transport, vault_header, &store).await;
+            remove_old_lists(cloud_transport).await;
         }
     }
     cloud_has_new_keys
