@@ -105,7 +105,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 12 | The database allows more than one primary destination | Read | Small |
 | 20 | The commitment in share packages differs from the paper | Read | Small |
 | 25 | One error type sends its text straight to the window | Read | Small |
-| 105 | Opening the database hashes a key that is already strong | Tested | Small |
+| 105 | Opening the database hashes a key that is already strong (94 will solve it) | Tested | Small |
 | 10 | Clean-up after a failed photo upload isn't waited for | Read | Small |
 | 67 | A key file that couldn't be written completely is left behind | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
@@ -727,6 +727,8 @@ After a password change, the old header and the old list of files are still ther
 - On B2, remove blobs for good that were hidden more than 30 days ago. The app already talks to B2 directly (`src-tauri/src/sharing/b2_api.rs`). `b2_list_file_versions` shows when a file was hidden, and works with a key for one bucket. Only in the vault's own folder, with the time of B2, and at most once a day. Old versions of files that were replaced go too, until 94 and 95 no longer replace any.
 - Never call `rclone cleanup`: on Google Drive it empties the user's whole trash.
 
+**What this doesn't solve:** Google Drive and OneDrive keep old versions of the header and the list, because the app still replaces them. So an old password still opens them there until issue 94 is done: a keyring is never replaced, and an old one is deleted for good. When you fix this issue, move "Until it's fixed" to issue 94.
+
 Issues 94 and 95 then use the first function for keyrings and lists. A folder on the computer and S3-compatible storages have no trash. If an S3 bucket keeps versions, the app can't change that, so say it in `docs/guides`.
 
 **How to test:** one test for each rule. With a mock B2: a blob that was hidden 31 days ago goes, one of 29 days stays, one that was uploaded again stays, and so does everything outside the vault's folder. On the real clouds: a file that was deleted for good can't be read or listed any more, and a deleted blob is in the trash.
@@ -751,7 +753,7 @@ Issues 94 and 95 then use the first function for keyrings and lists. A folder on
 
 - **The exact format of the keyring:** how the password and the phrase lock it, and how each vault key proves it (K12). Try to use only what the app already uses today. Issues 22 and 38 are about what can be read without the password.
 - **What the window offers if a keyring stops the sync and nobody knows its password.** It can be a fake by someone with an old password, or the user has forgotten it. If it is a fake and somebody types the old password, the attacker can read everything new. Refusing every password that was replaced isn't enough as a rule: adding a phrase also makes a new vault key, but keeps the password (K13).
-- How the local database is locked.
+- How the local database is locked. Solve issue 105 with it, so the format of the database only changes once.
 
 Then check it as the decision describes under "How the keyring is checked": the list of attacks before it is built, a test for each of them, and at the end a new session that tries to break it.
 
@@ -816,6 +818,8 @@ The same happens if the user has moved the vault's folder to another drive and p
 **How to test:** on Windows, open `vault.db` without sharing it (`hold_open` in `src-tauri/src/auth/ceremonies/test_support.rs`) and delete the vault. There must be an error, and the vault must still open afterwards.
 
 ### 105. Opening the database hashes a key that is already strong
+
+**Fix it with issue 94**, which decides how the local database is locked. Both change the format of the database, and this way it only changes once.
 
 **What happens:** each time the app opens the vault's database, it spends far more time on the key than needed. Nothing is wrong or unsafe, but it is wasted work.
 
