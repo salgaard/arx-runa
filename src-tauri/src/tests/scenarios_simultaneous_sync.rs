@@ -226,7 +226,6 @@ pub(super) async fn assert_synced_files(device: &VaultOnDisk, expected: BTreeMap
 /// replaced, and the files that are uploaded already no longer wait on the computer.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_of_another_device_during_an_upload_is_a_conflict_and_no_file_is_lost() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let before = contents_of(&first.cloud).await;
     add_file(&second, root_of(&second).await, "second.txt").await;
@@ -259,7 +258,6 @@ async fn test_sync_of_another_device_during_an_upload_is_a_conflict_and_no_file_
 /// device can fetch the vault, and add a file while the first one still uploads.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_of_a_device_that_just_got_the_new_keys_during_the_upload_is_a_conflict() {
-    let _lock = ceremony_lock().await;
     let mut first = create_vault_on_disk(Tier::Two).await;
     first.sync_with(&first.cloud).await.expect("sync");
     let without_connection = |path_prefix| CloudWithEvent {
@@ -298,7 +296,6 @@ async fn test_sync_of_a_device_that_just_got_the_new_keys_during_the_upload_is_a
 /// the sync shows that the list isn't the one that this device sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_device_whose_list_was_replaced_notices_it_at_the_next_sync() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     add_file(&second, root_of(&second).await, "second.txt").await;
     add_file(&first, root_of(&first).await, "first.txt").await;
@@ -318,7 +315,6 @@ async fn test_device_whose_list_was_replaced_notices_it_at_the_next_sync() {
 /// It must still get the file of the first one.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_device_whose_list_was_kept_gets_the_files_of_the_other_one() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let before = contents_of(&first.cloud).await;
     add_file(&first, root_of(&first).await, "first.txt").await;
@@ -350,7 +346,6 @@ async fn test_device_whose_list_was_kept_gets_the_files_of_the_other_one() {
 /// storage can keep deleted files.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_file_that_was_deleted_on_another_device_stays_deleted_after_a_pull() {
-    let _lock = ceremony_lock().await;
     let mut first = create_vault_on_disk(Tier::One).await;
     let root = root_of(&first).await;
     let deleted = add_file(&first, root, "deleted.txt").await;
@@ -386,7 +381,6 @@ async fn execute_sql(device: &VaultOnDisk, sql: &str) {
 /// another device has synced since.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_list_without_a_history_is_only_a_conflict_if_it_is_newer() {
-    let _lock = ceremony_lock().await;
     for is_newer in [false, true] {
         let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
         add_file(&first, root_of(&first).await, "first.txt").await;
@@ -430,7 +424,6 @@ async fn test_list_without_a_history_is_only_a_conflict_if_it_is_newer() {
 /// must stay until then.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_leaves_the_blob_of_a_deleted_file_in_the_cloud_until_the_sync() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let deleted = add_file(&first, root_of(&first).await, "deleted.txt").await;
     let path = blob_remote_path(&blob_of(&first, deleted).await);
@@ -464,7 +457,6 @@ async fn delete_and_sync(device: &VaultOnDisk, node_id: Uuid) {
 /// sync uploads must survive the pull that follows.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_small_file_that_is_not_packed_yet_is_kept_by_a_pull() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     add_file(&second, root_of(&second).await, "second.txt").await;
     second.sync_with(&second.cloud).await.expect("sync");
@@ -486,7 +478,6 @@ async fn test_small_file_that_is_not_packed_yet_is_kept_by_a_pull() {
 /// files on it were merged into the new one since. So it is old, and a pull would undo other changes.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_old_list_in_a_backup_that_becomes_the_storage_is_not_a_conflict() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     add_file(&second, root_of(&second).await, "second.txt").await;
     add_file(&first, root_of(&first).await, "first.txt").await;
@@ -508,7 +499,6 @@ async fn test_old_list_in_a_backup_that_becomes_the_storage_is_not_a_conflict() 
 /// if its counter is lower.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_of_another_device_to_the_same_new_storage_is_a_conflict() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     for _ in 0..2 {
         first.sync_with(&first.cloud).await.expect("sync");
@@ -537,7 +527,6 @@ async fn test_sync_of_another_device_to_the_same_new_storage_is_a_conflict() {
 /// the file again.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_file_without_contents_stays_on_the_list_until_it_is_deleted_again() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let before = contents_of(&first.cloud).await;
     let file = add_file(&first, root_of(&first).await, "first.txt").await;
@@ -559,7 +548,6 @@ async fn test_file_without_contents_stays_on_the_list_until_it_is_deleted_again(
 /// Without a pull, the list is from one that was stopped, and must go.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_opening_a_vault_only_removes_the_list_of_a_stopped_pull() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let vault_id = vault.vault_id.to_uuid().to_string();
     let store = vault.open_store().await;
@@ -631,7 +619,6 @@ impl<Action: Future<Output = ()> + Send + 'static> CloudTransport for CloudWithS
 /// must be looked up in the right vault, and the other vault must stay as it is.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_is_stopped_when_another_vault_is_opened_meanwhile() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let other = create_vault_on_disk(Tier::One).await;
     other.session.lock().await;
@@ -665,7 +652,6 @@ async fn test_pull_is_stopped_when_another_vault_is_opened_meanwhile() {
 /// vault's database, nothing could open it any more.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_is_stopped_when_the_vault_is_recovered_meanwhile() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let phrase = set_up_test_recovery(&first, TEST_PASSWORD)
         .await
@@ -705,7 +691,6 @@ async fn test_pull_is_stopped_when_the_vault_is_recovered_meanwhile() {
 /// back into the next list at the same place.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_works_after_one_that_was_killed_halfway() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let staging = first.directory.join("staging");
     std::fs::create_dir_all(&staging).unwrap();
@@ -740,7 +725,6 @@ async fn test_pull_works_after_one_that_was_killed_halfway() {
 /// An upload that stops halfway has sent some files, and the others still wait. A pull must keep both.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_files_of_an_interrupted_upload_are_kept_by_a_pull() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let folder = add_folder(&first, "photos").await;
     add_file(&first, folder, "sent.jpg").await;
@@ -773,7 +757,6 @@ async fn test_files_of_an_interrupted_upload_are_kept_by_a_pull() {
 /// Files with the same name are all kept, also when it happens again.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_files_with_the_same_name_are_all_kept() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     for (name, contents) in [("a.txt", "second"), ("a (conflicted copy).txt", "older")] {
         add_file_with(&second, root_of(&second).await, name, contents).await;
@@ -797,7 +780,6 @@ async fn test_files_with_the_same_name_are_all_kept() {
 /// every time, and then the vault could never be synced again.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_folder_with_the_name_of_a_file_in_the_cloud_is_kept() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     add_file(&second, root_of(&second).await, "notes").await;
     second.sync_with(&second.cloud).await.expect("sync");
@@ -820,7 +802,6 @@ async fn test_folder_with_the_name_of_a_file_in_the_cloud_is_kept() {
 /// at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_that_fails_halfway_leaves_the_vault_as_it_was() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let root = root_of(&first).await;
     add_file(&first, root, "sent.txt").await;
@@ -852,7 +833,6 @@ async fn test_pull_that_fails_halfway_leaves_the_vault_as_it_was() {
 /// has them already, and send it back.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_of_a_list_that_has_the_waiting_file_already_works() {
-    let _lock = ceremony_lock().await;
     let mut first = create_vault_on_disk(Tier::Two).await;
     first.sync_with(&first.cloud).await.expect("sync");
     add_file(&first, root_of(&first).await, "waiting.txt").await;
@@ -875,7 +855,6 @@ async fn test_pull_of_a_list_that_has_the_waiting_file_already_works() {
 /// device has synced then, so the user must not be told so.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_after_fetching_the_vault_from_a_backup_is_not_a_conflict() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::One).await;
     add_file(&vault, root_of(&vault).await, "file.txt").await;
     vault.sync_with(&vault.cloud).await.expect("sync");
@@ -943,7 +922,6 @@ async fn stop_while_the_list_is_sent(device: &VaultOnDisk) {
 /// so that is not a conflict.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_app_that_stopped_while_the_list_was_sent_recognises_its_own_list() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     add_file(&vault, root_of(&vault).await, "file.txt").await;
@@ -957,7 +935,6 @@ async fn test_app_that_stopped_while_the_list_was_sent_recognises_its_own_list()
 /// The connection can break after the list has arrived. The sync fails then, but the list is still its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_device_recognises_its_own_list_if_only_the_answer_was_lost() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     let cloud = CloudWithEvent {
@@ -977,7 +954,6 @@ async fn test_device_recognises_its_own_list_if_only_the_answer_was_lost() {
 /// another device sends then looks old, but it isn't.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_of_another_device_after_the_app_stopped_is_a_conflict() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     let before = contents_of(&first.cloud).await;
     add_file(&first, root_of(&first).await, "first.txt").await;

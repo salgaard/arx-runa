@@ -123,7 +123,6 @@ fn init_tracing() {
         .init();
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Starts the Arx Runa Tauri runtime with 63 commands via `generate_handler!` plus `video_stream` registered separately (64 total).
 pub fn run() {
     init_tracing();

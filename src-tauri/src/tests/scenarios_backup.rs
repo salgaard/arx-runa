@@ -105,7 +105,6 @@ impl FileSystemMonitor {
 /// Full round trip: upload a small file, decrypt from the staged blobs, bytes match exactly.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_backup_encrypt_decrypt_round_trip_bytes_identical() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
@@ -189,7 +188,6 @@ async fn test_backup_encrypt_decrypt_round_trip_bytes_identical() {
 /// `.blob` files in the staging directory — no plaintext files of any kind.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_no_plaintext_file_in_staging_after_upload_and_download_to_memory() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
@@ -244,7 +242,6 @@ async fn test_no_plaintext_file_in_staging_after_upload_and_download_to_memory()
 /// `.arx-runa-decrypt-*.tmp` files behind in the destination directory.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_atomic_temp_file_not_left_on_decrypt_error() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
@@ -330,7 +327,6 @@ async fn test_atomic_temp_file_not_left_on_decrypt_error() {
 /// that was removed from `get_file_content`.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_download_to_memory_leaves_no_os_temp_files() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
@@ -380,7 +376,6 @@ async fn test_download_to_memory_leaves_no_os_temp_files() {
 
 /// Uploads a photo to a new vault and returns what a download gives back.
 async fn upload_and_download_photo(name: &str, photo: &[u8]) -> Vec<u8> {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
@@ -555,7 +550,6 @@ mod sync_to_destination_tests {
     /// pending record cleared, blob reachable on dest transport.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_sync_to_destination_pending_blob_upload_succeeds_records_cleared() {
-        let _lock = ceremony_lock().await;
         let ctx = setup().await;
 
         let blob_name = Uuid::new_v4().to_string();
@@ -620,7 +614,6 @@ mod sync_to_destination_tests {
     /// vault must be left exactly as it is.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_sync_to_destination_leaves_another_vaults_folder_alone() {
-        let _lock = ceremony_lock().await;
         let ctx = setup().await;
 
         let dest = MockCloudTransport::new();
@@ -673,7 +666,6 @@ mod sync_to_destination_tests {
     /// must be refused before anything is written.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_moving_a_vault_leaves_another_vaults_folder_alone() {
-        let _lock = ceremony_lock().await;
         let ctx = setup().await;
 
         let new_primary = MockCloudTransport::new();
@@ -739,7 +731,6 @@ mod sync_to_destination_tests {
     /// replaced or deleted.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_sync_to_destination_replaces_nothing_in_a_folder_it_cannot_check() {
-        let _lock = ceremony_lock().await;
         let ctx = setup().await;
 
         let dest = MockCloudTransport::new();
@@ -778,7 +769,6 @@ mod sync_to_destination_tests {
     /// no upload attempted, counts all zero.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_sync_to_destination_orphan_blob_records_cleared_no_upload() {
-        let _lock = ceremony_lock().await;
         let ctx = setup().await;
 
         let orphan = Uuid::new_v4().to_string();
@@ -835,7 +825,6 @@ mod sync_to_destination_tests {
     /// pending record NOT cleared.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_sync_to_destination_upload_failure_records_failure_and_increments_failed() {
-        let _lock = ceremony_lock().await;
         let ctx = setup().await;
 
         let blob_name = Uuid::new_v4().to_string();
@@ -904,7 +893,6 @@ mod sync_to_destination_tests {
     /// non-UUID-v4 blob name is skipped (not deleted).
     #[tokio::test(flavor = "multi_thread")]
     async fn test_sync_to_destination_mirror_mode_deletes_orphan_skips_non_uuid_v4() {
-        let _lock = ceremony_lock().await;
         let ctx = setup().await;
 
         let legitimate = Uuid::new_v4().to_string();
@@ -976,7 +964,6 @@ mod sync_to_destination_tests {
     /// Empty pending list with mirror_mode = false → returns all-zero counts, no panic.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_sync_to_destination_empty_pending_returns_zero_counts() {
-        let _lock = ceremony_lock().await;
         let ctx = setup().await;
 
         let dest = MockCloudTransport::new();

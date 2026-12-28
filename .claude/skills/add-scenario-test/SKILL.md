@@ -53,11 +53,17 @@ add_recovery_slot_and_return_phrase(vault: &mut TierOneVault) -> Zeroizing<Strin
 upload_manifest_backup_for(vault: &TierOneVault)              // required before phrase recovery
 upload_manifest_backup_payload_for(vault, payload: &[u8])    // arbitrary payload
 upload_corrupted_manifest_backup_for(vault: &TierOneVault)   // for corruption tests
-ceremony_lock() -> MutexGuard<'static, ()>                   // serialise all ceremony tests
 test_params() -> Argon2Params                                 // fast: 1 MiB, t=1, p=1
 test_session_manager() -> SessionManager                     // 1-hour timeout
-temp_dir() -> TempDir
+temp_dir() -> TempDir                                        // in the folder of this test
 ```
+
+All tests run at the same time, also those of other test runs. Each `#[tokio::test]` has its own folder for the app's files and for `temp_dir()`, which is removed when the test is done. So:
+
+- Never save a file with a fixed name anywhere else, such as directly in `std::env::temp_dir()`.
+- A test that calls a command through `tauri::test::mock_app()` must lock the vault at the end, because Tauri never drops the state of a test app.
+- The computer is busy. A test that needs a short timeout uses `#[tokio::test(start_paused = true)]`: the clock then only moves on when there is nothing else to do. It doesn't wait for a real program, so give a test that starts one a generous limit instead.
+- The test vaults have the smallest chunk size (`TEST_CHUNK_SIZE_BYTES`, 128 KiB). For a file with several chunks, use a size that is based on it.
 
 ### Cloud transport (`crate::storage::cloud::mock::MockCloudTransport`)
 
@@ -106,8 +112,6 @@ Examples already in the codebase:
 ```rust
 #[tokio::test(flavor = "multi_thread")]
 async fn test_<unit>_<scenario>_<expected_outcome>() {
-    let _lock = ceremony_lock().await;
-
     // Arrange
     let mut vault = create_tier_one_vault().await;
     // ... setup

@@ -259,7 +259,6 @@ async fn test_b2_push_vault_manifest_blob_present_after_sync() {
     let Some(creds) = b2_test_config() else {
         return;
     };
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -319,7 +318,6 @@ async fn test_b2_backup_round_trip_bytes_survive_upload_and_download() {
     let Some(creds) = b2_test_config() else {
         return;
     };
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -451,7 +449,6 @@ async fn test_gdrive_push_vault_manifest_blob_present_after_sync() {
     let Some(creds) = gdrive_test_config() else {
         return;
     };
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -505,7 +502,6 @@ async fn test_gdrive_backup_round_trip_bytes_survive_upload_and_download() {
     let Some(creds) = gdrive_test_config() else {
         return;
     };
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -630,7 +626,6 @@ async fn test_onedrive_push_vault_manifest_blob_present_after_sync() {
     let Some(creds) = onedrive_test_config() else {
         return;
     };
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -689,7 +684,6 @@ async fn test_onedrive_backup_round_trip_bytes_survive_upload_and_download() {
     let Some(creds) = onedrive_test_config() else {
         return;
     };
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);

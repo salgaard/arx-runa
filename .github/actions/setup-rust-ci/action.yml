@@ -1,7 +1,7 @@
 name: Setup Rust CI
 description: >-
-  Install the pinned Rust toolchain, restore the cargo cache, and create the
-  CI rclone sidecar stub. Shared by the build-and-test and e2e jobs.
+  Install the pinned Rust toolchain and what Tauri and OpenSSL need to build, restore the
+  cargo cache, and create the CI rclone sidecar stub. Shared by all jobs of the CI workflow.
 
 inputs:
   components:
@@ -10,6 +10,10 @@ inputs:
     default: ""
   targets:
     description: Comma-separated rustup targets to install (e.g. "wasm32-unknown-unknown").
+    required: false
+    default: ""
+  linux-packages:
+    description: Space-separated apt packages to install on Linux besides those that Tauri needs.
     required: false
     default: ""
 
@@ -44,3 +48,24 @@ runs:
           touch src-tauri/bin/rclone-aarch64-apple-darwin
           chmod +x src-tauri/bin/rclone-aarch64-apple-darwin
         fi
+
+    - name: Install Tauri system dependencies (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        EXTRA_PACKAGES: ${{ inputs.linux-packages }}
+      run: |
+        sudo apt-get update -qq
+        # Without quotes, so each extra package is an argument of its own.
+        sudo apt-get install -y --no-install-recommends \
+          libwebkit2gtk-4.1-dev \
+          libappindicator3-dev \
+          librsvg2-dev \
+          patchelf \
+          libudev-dev \
+          $EXTRA_PACKAGES
+
+    - name: Use Strawberry Perl for the OpenSSL build (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append

@@ -172,7 +172,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_vault_reconstructs_session_from_cloud_header_and_manifest_backup() {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         upload_manifest_backup_for(&vault).await;
         vault.session.lock().await;
@@ -199,7 +198,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_create_vault_and_re_authenticate_round_trip_without_recovery_slot() {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         upload_manifest_backup_for(&vault).await;
         vault.session.lock().await;
@@ -222,7 +220,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_vault_when_session_active_returns_session_already_active_before_cloud_download()
      {
-        let _lock = ceremony_lock().await;
         let active_session = test_session_manager();
         let seed_temp = temp_dir();
         let seed_cloud = MockCloudTransport::new();
@@ -261,7 +258,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_vault_downloaded_header_argon2_params_below_floor_returns_vault_header_invalid()
      {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         vault
             .cloud
@@ -308,7 +304,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_vault_failed_import_cleans_temp_and_keeps_destination_absent() {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         upload_manifest_backup_payload_for(&vault, b"not valid sql").await;
         vault.session.lock().await;
@@ -338,7 +333,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_vault_manifest_backup_missing_returns_vault_header_invalid() {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         vault.session.lock().await;
 
@@ -361,7 +355,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_vault_destination_exists_returns_vault_header_invalid() {
-        let _lock = ceremony_lock().await;
         let destination_root = temp_dir();
         let destination = destination_root.path().join("recover.db");
         std::fs::write(&destination, b"existing destination").expect("seed file must be written");
@@ -387,7 +380,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_vault_wrong_password_returns_invalid_credentials() {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         upload_manifest_backup_for(&vault).await;
         vault.session.lock().await;
@@ -413,7 +405,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_vault_corrupted_manifest_backup_returns_invalid_credentials() {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         upload_corrupted_manifest_backup_for(&vault).await;
         vault.session.lock().await;

@@ -242,7 +242,6 @@ mod tests {
     /// header upload aborts after the rekey, stranding the on-disk header.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_local_only_vault_succeeds_without_cloud_upload() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let local_only = LocalOnlyCloudTransport;
 
@@ -294,7 +293,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_old_kek_cannot_unwrap_file_keys_after_change() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
 
         let current_salt = decode_base64_32(&vault.header.argon2_salt).unwrap();
@@ -388,7 +386,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_new_kek_can_unwrap_file_keys_after_change() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
 
         let current_salt = decode_base64_32(&vault.header.argon2_salt).unwrap();
@@ -484,7 +481,6 @@ mod tests {
     /// after a rekey. The key is AEAD-bound to `epoch_blob_id`.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_new_kek_can_unwrap_epoch_blob_keys_after_change() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
 
         let current_salt = decode_base64_32(&vault.header.argon2_salt).unwrap();
@@ -580,7 +576,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_sqlcipher_opens_with_new_key_and_rejects_old_key() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let current_salt = decode_base64_32(&vault.header.argon2_salt).unwrap();
         let current_params = argon2_parameters_from_json(&vault.header.argon2_params);
@@ -657,7 +652,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_with_recovery_slot_re_wraps_slot_and_phrase_still_unlocks() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let phrase = add_recovery_slot_and_return_phrase(&mut vault).await;
         let phrase_string: String = phrase.as_str().to_string();
@@ -715,7 +709,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_without_recovery_phrase_clears_recovery_slots() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let _phrase = add_recovery_slot_and_return_phrase(&mut vault).await;
         assert_eq!(vault.header.recovery_slots.len(), 1);
@@ -743,7 +736,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_failure_inside_rewrap_transaction_rolls_back_to_old_state() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let current_salt = decode_base64_32(&vault.header.argon2_salt).unwrap();
         let current_params = argon2_parameters_from_json(&vault.header.argon2_params);
@@ -816,7 +808,6 @@ mod tests {
     /// must be found before that.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_changes_nothing_if_the_folder_is_taken_or_unreachable() {
-        let _lock = ceremony_lock().await;
         for folder_is_taken in [true, false] {
             let mut vault = create_tier_one_vault().await;
             let old_salt = vault.header.argon2_salt.clone();
@@ -866,7 +857,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_upload_failure_succeeds_and_notes_that_the_cloud_is_behind() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let failing_cloud = UploadFailCloudTransport;
         let old_salt = vault.header.argon2_salt.clone();
@@ -920,7 +910,6 @@ mod tests {
     /// then be the old ones too, because they are useless without the key that encrypts them.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_with_a_blocked_commit_fails_and_keeps_all_old_keys() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let header_before = vault.header.clone();
         let old_keys = derive_vault_keys_tier_one(&vault);
@@ -971,7 +960,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_ignores_nodes_row_with_null_node_id_during_rewrap() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
 
         let current_salt = decode_base64_32(&vault.header.argon2_salt).unwrap();
@@ -1027,7 +1015,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_change_password_requires_explicit_migration_to_change_argon2_params() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
 
         let migrate_to_non_default = ChangePasswordRequest {

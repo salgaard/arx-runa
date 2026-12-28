@@ -58,7 +58,6 @@ fn test_conflict_copy_name_no_extension_suffix_appended_at_end() {
 /// then A's second push detects the stale counter and returns SyncError::Conflict.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_push_detects_stale_manifest_snapshot_counter_returns_conflict() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -134,7 +133,6 @@ async fn test_push_detects_stale_manifest_snapshot_counter_returns_conflict() {
 /// writes at the same time would be lost without a word.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_and_change_of_primary_wait_for_a_running_sync() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let mut state = AppState::construct_default();
     state.session_manager = Arc::new(vault.session);
@@ -156,13 +154,14 @@ async fn test_pull_and_change_of_primary_wait_for_a_running_sync() {
         matches!(&change, Err(IpcError::InvalidInput(message)) if message == expected),
         "{change:?}"
     );
+    // Tauri never drops the state of a test app, so the database would stay open.
+    state.session_manager.lock().await;
 }
 
 /// The vault can already have its new storage when the connection to it fails. The next sync must not go to
 /// the old one: the vault has forgotten which copy it saw last there.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_failed_connection_to_a_new_storage_ends_the_one_to_the_old_storage() {
-    let _lock = ceremony_lock().await;
     let vault = create_tier_one_vault().await;
     let store = vault.session.get_metadata_store().await.unwrap();
     for (name, is_primary) in [("storage", true), ("backup", false)] {
@@ -186,4 +185,7 @@ async fn test_failed_connection_to_a_new_storage_ends_the_one_to_the_old_storage
     let connected = state.cloud_transport.read().await.clone();
     let files = connected.list_blobs("").await.unwrap();
     assert!(files.is_empty(), "still the old storage: {files:?}");
+    drop(store);
+    // Tauri never drops the state of a test app, so the database would stay open.
+    state.session_manager.lock().await;
 }

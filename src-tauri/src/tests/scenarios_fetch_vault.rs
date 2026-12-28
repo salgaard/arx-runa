@@ -173,7 +173,6 @@ async fn change_password_elsewhere(first: &VaultOnDisk) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_after_the_header_got_lost_keeps_the_waiting_file() {
-    let _lock = ceremony_lock().await;
     for tier in [Tier::One, Tier::Two] {
         let mut vault = create_vault_with_waiting_file(tier).await;
         std::fs::remove_file(&vault.header_path).unwrap();
@@ -189,7 +188,6 @@ async fn test_fetch_after_the_header_got_lost_keeps_the_waiting_file() {
 /// Without this, the vault could neither be opened nor fetched.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_a_damaged_header_keeps_the_waiting_file() {
-    let _lock = ceremony_lock().await;
     for damaged in ["", "{\"vault_id\": \"half a he"] {
         let mut vault = create_vault_with_waiting_file(Tier::One).await;
         std::fs::write(&vault.header_path, damaged).unwrap();
@@ -206,7 +204,6 @@ async fn test_fetch_with_a_damaged_header_keeps_the_waiting_file() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_a_wrong_password_or_phrase_changes_nothing() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::One).await;
     set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
     vault.sync_with(&vault.cloud).await.expect("sync");
@@ -235,7 +232,6 @@ async fn test_fetch_with_a_wrong_password_or_phrase_changes_nothing() {
 /// The connection breaks after the header has arrived.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_that_loses_the_connection_changes_nothing() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_with_waiting_file(Tier::One).await;
     change_password_elsewhere(&vault).await;
     std::fs::remove_file(&vault.header_path).unwrap();
@@ -259,7 +255,6 @@ async fn test_fetch_that_loses_the_connection_changes_nothing() {
 /// opened with an old header, for example from a backup, so it must stay complete.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_keeps_a_copy_that_has_other_keys() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_with_waiting_file(Tier::One).await;
     let old_header = vault.saved_header();
     change_password_elsewhere(&vault).await;
@@ -289,7 +284,6 @@ async fn test_fetch_keeps_a_copy_that_has_other_keys() {
 /// be neither opened nor fetched.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_puts_a_damaged_database_aside() {
-    let _lock = ceremony_lock().await;
     let empty = |_: Vec<u8>| Vec::new();
     let damaged = |mut database: Vec<u8>| {
         database[5 * 4096 + 100] ^= 0xff;
@@ -327,7 +321,6 @@ async fn test_fetch_puts_a_damaged_database_aside() {
 /// those files are on the list that is fetched, and next to the database that is put aside.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_that_puts_a_copy_aside_brings_the_waiting_files_on_the_list() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_damaged_vault_with_a_waiting_file_on_the_list().await;
     let before = contents_of_folder(&vault.directory);
 
@@ -347,7 +340,6 @@ async fn test_fetch_that_puts_a_copy_aside_brings_the_waiting_files_on_the_list(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_while_another_program_uses_a_waiting_file_changes_nothing() {
     const NOTHING: u32 = 0;
-    let _lock = ceremony_lock().await;
     let mut vault = create_damaged_vault_with_a_waiting_file_on_the_list().await;
     let before = contents_of_folder(&vault.directory);
     let other_program = hold_open(&waiting_blob(&vault), NOTHING);
@@ -369,7 +361,6 @@ async fn test_fetch_while_another_program_uses_a_waiting_file_changes_nothing() 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_phrase_that_can_not_put_the_copy_aside_removes_the_new_key_file() {
     const READ: u32 = 1;
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::Two).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
     vault.sync_with(&vault.cloud).await.expect("sync");
@@ -402,9 +393,8 @@ async fn test_fetch_with_the_phrase_that_can_not_put_the_copy_aside_removes_the_
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_copies_a_waiting_file_that_can_not_get_another_name() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_damaged_vault_with_a_waiting_file_on_the_list().await;
-    let names = tempfile::tempdir().unwrap();
+    let names = temp_dir();
     let blob = waiting_blob(&vault);
     let mut count = 0;
     while std::fs::hard_link(&blob, names.path().join(count.to_string())).is_ok() {
@@ -423,7 +413,6 @@ async fn test_fetch_copies_a_waiting_file_that_can_not_get_another_name() {
 /// that first.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_key_file_in_a_folder_that_has_to_move_changes_nothing() {
-    let _lock = ceremony_lock().await;
     // Windows and macOS find a file whatever its case, so the same folder can have several spellings.
     for has_other_spelling in [false, cfg!(windows)] {
         let mut vault = create_vault_with_waiting_file(Tier::Two).await;
@@ -458,7 +447,6 @@ async fn test_fetch_with_the_key_file_in_a_folder_that_has_to_move_changes_nothi
 /// Nothing has to move when only the header was missing.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_key_file_in_the_folder_puts_a_lost_header_back() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_with_waiting_file(Tier::Two).await;
     let in_the_folder = vault.directory.join("arx-runa.key");
     std::fs::rename(vault.key_file_path.as_ref().unwrap(), &in_the_folder).unwrap();
@@ -474,7 +462,6 @@ async fn test_fetch_with_the_key_file_in_the_folder_puts_a_lost_header_back() {
 /// A new key file can't be saved where folders move, not even in one that doesn't have to.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_phrase_and_a_new_key_file_in_the_folder_changes_nothing() {
-    let _lock = ceremony_lock().await;
     for is_damaged in [true, false] {
         let mut vault = create_vault_on_disk(Tier::Two).await;
         let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
@@ -508,7 +495,6 @@ async fn test_fetch_with_the_phrase_and_a_new_key_file_in_the_folder_changes_not
 /// every fetch.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_that_puts_a_copy_aside_does_not_bring_a_damaged_blob() {
-    let _lock = ceremony_lock().await;
     for can_be_read in [true, false] {
         let mut vault = create_vault_on_disk(Tier::One).await;
         let root = root_of(&vault).await;
@@ -549,7 +535,6 @@ async fn test_fetch_that_puts_a_copy_aside_does_not_bring_a_damaged_blob() {
 /// fetch may not go on without it at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_that_puts_a_copy_aside_tries_a_blob_again_that_can_not_be_read() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_damaged_vault_with_a_waiting_file_on_the_list().await;
     let blob = waiting_blob(&vault);
     let contents = std::fs::read(&blob).unwrap();
@@ -585,12 +570,11 @@ async fn test_fetch_keeps_a_linked_folder() {
         Gone,
         Empty,
     }
-    let _lock = ceremony_lock().await;
     for drive in [Drive::PluggedIn, Drive::Gone, Drive::Empty] {
         let mut vault = create_vault_with_waiting_file(Tier::One).await;
         std::fs::remove_file(&vault.header_path).unwrap();
         std::fs::write(&vault.vault_db_path, b"a damaged database").unwrap();
-        let bigger_drive = tempfile::tempdir().unwrap();
+        let bigger_drive = temp_dir();
         let target = bigger_drive.path().join("vault");
         std::fs::rename(&vault.directory, &target).unwrap();
         link_folder(&vault.directory, &target);
@@ -623,7 +607,6 @@ async fn test_fetch_keeps_a_linked_folder() {
 /// user must still hear about it, and get the waiting files that are on the list.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_after_a_stop_halfway_still_uses_the_kept_copy() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_damaged_vault_with_a_waiting_file_on_the_list().await;
     let vault_id = vault.vault_id.to_uuid();
     std::fs::create_dir_all(replaced_vaults_folder(&vault)).unwrap();
@@ -643,7 +626,6 @@ async fn test_fetch_after_a_stop_halfway_still_uses_the_kept_copy() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_while_another_program_uses_the_database_changes_nothing() {
     const NOTHING: u32 = 0;
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_with_waiting_file(Tier::One).await;
     std::fs::remove_file(&vault.header_path).unwrap();
     let before = contents_of_folder(&vault.directory);
@@ -668,7 +650,6 @@ async fn test_fetch_while_another_program_uses_the_database_changes_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_while_another_program_uses_a_header_changes_nothing() {
     const NOTHING: u32 = 0;
-    let _lock = ceremony_lock().await;
     for is_waiting_header in [false, true] {
         let mut vault = create_vault_with_waiting_file(Tier::One).await;
         let mut header_path = vault.header_path.clone();
@@ -698,7 +679,6 @@ async fn test_fetch_while_another_program_uses_a_header_changes_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_phrase_never_writes_into_the_database_that_it_replaces() {
     const READ_AND_WRITE: u32 = 3;
-    let _lock = ceremony_lock().await;
     let mut first = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&first, TEST_PASSWORD).await.unwrap();
     first.sync_with(&first.cloud).await.expect("sync");
@@ -725,7 +705,6 @@ async fn test_fetch_with_the_phrase_never_writes_into_the_database_that_it_repla
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_phrase_keeps_the_waiting_file() {
-    let _lock = ceremony_lock().await;
     for tier in [Tier::One, Tier::Two] {
         let mut vault = create_vault_on_disk(tier).await;
         let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
@@ -753,7 +732,6 @@ async fn test_fetch_with_the_phrase_keeps_the_waiting_file() {
 /// The recovery makes new keys, and with those this device can't read the list of the other one any more.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_phrase_takes_over_the_files_of_another_device() {
-    let _lock = ceremony_lock().await;
     let mut first = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&first, TEST_PASSWORD).await.unwrap();
     first.sync_with(&first.cloud).await.expect("sync");
@@ -775,7 +753,6 @@ async fn test_fetch_with_the_phrase_takes_over_the_files_of_another_device() {
 /// Without knowing whether the cloud has newer files, new keys could lock them out.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_phrase_that_loses_the_connection_changes_nothing() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
     vault.sync_with(&vault.cloud).await.expect("sync");
@@ -802,7 +779,6 @@ async fn test_fetch_with_the_phrase_that_loses_the_connection_changes_nothing() 
 /// The USB drive for the new key file is gone. The old copy may only move when everything has worked.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_phrase_without_a_place_for_the_key_file_changes_nothing() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::Two).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
     vault.sync_with(&vault.cloud).await.expect("sync");
@@ -822,7 +798,6 @@ async fn test_fetch_with_the_phrase_without_a_place_for_the_key_file_changes_not
 /// The same, while the database that is there fits. The user plugs the drive in and tries again.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_phrase_works_after_a_try_without_a_place_for_the_key_file() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::Two).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
     vault.sync_with(&vault.cloud).await.expect("sync");
@@ -846,7 +821,6 @@ async fn test_fetch_with_the_phrase_works_after_a_try_without_a_place_for_the_ke
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_of_a_vault_that_can_be_opened_here_is_refused() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
     vault.sync_with(&vault.cloud).await.expect("sync");
@@ -867,7 +841,6 @@ async fn test_fetch_of_a_vault_that_can_be_opened_here_is_refused() {
 /// The list of vaults shows it and it opens, so its files may not be put aside.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_of_a_vault_with_a_slightly_damaged_header_is_refused() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_with_waiting_file(Tier::One).await;
     let mut header = vault.saved_header();
     header.key_file_blake3 = Some("not a fingerprint".to_owned());
@@ -888,7 +861,6 @@ async fn test_fetch_of_a_vault_with_a_slightly_damaged_header_is_refused() {
 /// one got lost. The cloud has the old keys, so only the new header on this computer fits.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_uses_the_header_of_an_interrupted_password_change() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::One).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     let root = root_of(&vault).await;
@@ -921,7 +893,6 @@ async fn test_fetch_uses_the_header_of_an_interrupted_password_change() {
 /// of the other device, so a recovery here may not claim that it has replaced them.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_with_the_phrase_does_not_replace_keys_that_another_device_made() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
     vault.sync_with(&vault.cloud).await.expect("sync");
@@ -957,7 +928,6 @@ async fn test_fetch_with_the_phrase_does_not_replace_keys_that_another_device_ma
 /// The vault is only on this computer in name: its header is there, but not its database.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recover_with_phrase_without_a_database_does_not_blame_the_phrase() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
     vault.session.lock().await;
@@ -984,7 +954,6 @@ async fn test_recover_with_phrase_without_a_database_does_not_blame_the_phrase()
 /// the waiting files can be read, so they may not be deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_without_a_database_keeps_the_files_that_wait_in_the_folder() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_with_waiting_file(Tier::One).await;
     std::fs::remove_file(&vault.vault_db_path).unwrap();
     // SQLite would play this back into the new database.
@@ -1005,7 +974,6 @@ async fn test_fetch_without_a_database_keeps_the_files_that_wait_in_the_folder()
 /// The header can also disappear while the vault is open.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_while_a_vault_is_open_changes_nothing() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     add_file(&vault, root_of(&vault).await, "waiting.txt").await;
@@ -1030,7 +998,6 @@ async fn test_fetch_while_a_vault_is_open_changes_nothing() {
 /// The user wants the vault gone, so no copy with its files may stay behind.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_delete_vault_also_deletes_its_replaced_copies_and_a_stopped_fetch() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::One).await;
     let folder = replaced_vaults_folder(&vault);
     let vault_id = vault.vault_id.to_uuid();
@@ -1064,7 +1031,6 @@ async fn test_delete_vault_also_deletes_its_replaced_copies_and_a_stopped_fetch(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_delete_vault_with_a_replaced_copy_in_use_deletes_nothing_else() {
     const READ: u32 = 1;
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::One).await;
     let vault_id = vault.vault_id.to_uuid();
     let copy = replaced_vaults_folder(&vault).join(format!("{vault_id}-1"));

@@ -217,7 +217,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_preserves_x25519_public_key_bytes() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
         let old_key_source = MockKeySource::new(
             std::fs::read(&vault.key_file_path)
@@ -312,7 +311,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_updates_key_file_blake3_in_header() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
         let old_blake3 = vault.header.key_file_blake3.clone();
         let old_bytes: [u8; 32] = std::fs::read(&vault.key_file_path)
@@ -350,7 +348,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_with_recovery_slot_re_wraps_slot_and_phrase_still_unlocks() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
 
         let setup_request = SetupRecoveryRequest {
@@ -421,7 +418,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_leaves_another_vaults_folder_alone() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
         let other_vault_id = put_another_vault_in(&vault.cloud, &vault.header).await;
         let old_salt = vault.header.argon2_salt.clone();
@@ -457,7 +453,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_with_invalid_recovery_phrase_does_not_leave_new_key_file() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
 
         let setup_request = SetupRecoveryRequest {
@@ -520,7 +515,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_rejects_tier_one_vault() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let source = MockKeySource::new([0xAAu8; 32]);
         let new_path = vault._temp.path().join("rotate.bin");
@@ -549,7 +543,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_rejects_existing_target_path_without_overwrite() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
         let old_source = MockKeySource::new(
             std::fs::read(&vault.key_file_path)
@@ -589,7 +582,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_to_a_place_among_the_vaults_changes_nothing() {
-        let _lock = ceremony_lock().await;
         let vault = create_vault_on_disk(crate::auth::Tier::Two).await;
         let mut header = vault.saved_header();
         let source = crate::auth::FileKeySource::new(vault.key_file_path.clone().unwrap());
@@ -627,7 +619,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_upload_failure_succeeds_and_notes_that_the_cloud_is_behind() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
         let failing_cloud = UploadFailCloudTransport;
         let old_salt = vault.header.argon2_salt.clone();
@@ -691,7 +682,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_ignores_nodes_row_with_null_node_id_during_rewrap() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
 
         let current_salt = decode_base64_32(&vault.header.argon2_salt).unwrap();
@@ -751,7 +741,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rotate_key_file_preserves_trusted_non_default_argon2_without_migration() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
 
         let initial_old_key: [u8; 32] = std::fs::read(&vault.key_file_path)

@@ -942,6 +942,14 @@ impl SqlCipherMetadataStore {
     }
 }
 
+/// What is set on every connection. Without it, SQLite doesn't check foreign keys.
+#[cfg(not(test))]
+const CONNECTION_SETTINGS: &str = "PRAGMA foreign_keys = ON;";
+/// The unit tests also don't wait until each change is safe on the disk. That only matters in a power
+/// cut, which they can't test.
+#[cfg(test)]
+const CONNECTION_SETTINGS: &str = "PRAGMA foreign_keys = ON; PRAGMA synchronous = OFF;";
+
 /// Opens and keys a connection, verifies key correctness, and enables FK checks.
 fn open_keyed_connection(
     path: &PathBuf,
@@ -950,7 +958,7 @@ fn open_keyed_connection(
     let conn = Connection::open(path).map_err(StorageError::from_rusqlite)?;
     apply_sqlcipher_key(&conn, sqlcipher_key)?;
     verify_sqlcipher_key(&conn)?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
+    conn.execute_batch(CONNECTION_SETTINGS)
         .map_err(StorageError::from_rusqlite)?;
     Ok(conn)
 }
@@ -987,7 +995,19 @@ fn apply_sqlcipher_key(
         };
         return Err(StorageError::Io(message));
     }
+    #[cfg(test)]
+    use_fast_key_derivation(conn);
     Ok(())
+}
+
+/// Makes opening a database more than 10 times faster in the unit tests, which do it all the time.
+///
+/// SQLCipher hashes the key 256,000 times before it uses it. Call this right after `sqlite3_key`,
+/// everywhere: a database only opens with the count that it was made with.
+#[cfg(test)]
+pub(crate) fn use_fast_key_derivation(conn: &Connection) {
+    conn.execute_batch("PRAGMA kdf_iter = 1;")
+        .expect("the count must be set");
 }
 
 /// Opens a SQLCipher database and applies a raw 32-byte key.
@@ -1003,7 +1023,7 @@ pub(crate) fn open_sqlcipher(
         .map_err(StorageError::from_rusqlite)?;
     apply_sqlcipher_key(&conn, sqlcipher_key)?;
     verify_sqlcipher_key(&conn)?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
+    conn.execute_batch(CONNECTION_SETTINGS)
         .map_err(StorageError::from_rusqlite)?;
     Ok(conn)
 }

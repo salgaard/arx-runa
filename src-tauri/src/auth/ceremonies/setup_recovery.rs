@@ -158,7 +158,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_setup_recovery_adds_bip39_slot_to_vault_header() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let _phrase = add_recovery_slot_and_return_phrase(&mut vault).await;
         assert_eq!(vault.header.recovery_slots.len(), 1);
@@ -167,7 +166,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_setup_recovery_wrapped_master_key_decodes_to_seventy_two_bytes() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let _phrase = add_recovery_slot_and_return_phrase(&mut vault).await;
         let slot = &vault.header.recovery_slots[0];
@@ -179,7 +177,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_setup_recovery_returns_phrase_only_once_in_zeroizing_string() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let phrase = add_recovery_slot_and_return_phrase(&mut vault).await;
         let word_count = phrase.as_str().split_whitespace().count();
@@ -191,7 +188,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_setup_recovery_leaves_another_vaults_folder_alone() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let other_vault_id = put_another_vault_in(&vault.cloud, &vault.header).await;
 
@@ -218,7 +214,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_setup_recovery_rejects_wrong_current_credentials_via_identity_unwrap() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let request = SetupRecoveryRequest {
             current_password_bytes: TEST_WRONG_PASSWORD,
@@ -243,7 +238,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recovery_phrase_never_appears_in_any_persistent_writer_output() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
         let phrase = add_recovery_slot_and_return_phrase(&mut vault).await;
         let phrase_bytes = phrase.as_bytes().to_vec();
@@ -275,7 +269,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_setup_recovery_preserves_trusted_non_default_argon2_params_without_migration() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault().await;
 
         let migrate_request = ChangePasswordRequest {

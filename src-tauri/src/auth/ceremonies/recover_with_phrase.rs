@@ -483,7 +483,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_correct_phrase_unlocks_vault_and_begins_session() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         let phrase_string = phrase.as_str().to_string();
@@ -506,7 +505,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_wrong_phrase_returns_invalid_credentials() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let _phrase = add_recovery_slot_with_default_params(&mut vault).await;
         upload_manifest_backup_for(&vault).await;
@@ -530,7 +528,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_invalid_checksum_returns_invalid_recovery_phrase_without_running_argon2id()
      {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         let bad_phrase = "abandon ".repeat(23) + "abandon";
         let new_session = test_session_manager();
@@ -545,7 +542,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_empty_recovery_slots_returns_no_recovery_slot() {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         let valid_phrase = Mnemonic::from_entropy_in(Language::English, &[0x22u8; 32])
             .unwrap()
@@ -562,7 +558,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_downloaded_header_argon2_params_below_floor_returns_vault_header_invalid()
      {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         vault
@@ -613,7 +608,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_canonicalises_whitespace_and_case_before_deriving() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         let phrase_with_extra_whitespace = phrase
@@ -633,7 +627,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recovery_slot_cross_vault_transplant_fails() {
-        let _lock = ceremony_lock().await;
         let mut vault_a = create_tier_one_vault_with_default_params().await;
         let _phrase_a = add_recovery_slot_with_default_params(&mut vault_a).await;
         let phrase_string = _phrase_a.as_str().to_string();
@@ -688,7 +681,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_when_session_active_returns_session_already_active_before_cloud_download()
      {
-        let _lock = ceremony_lock().await;
         let active_session = test_session_manager();
         let seed_temp = temp_dir();
         let seed_cloud = MockCloudTransport::new();
@@ -726,7 +718,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_failed_import_cleans_temp_and_keeps_destination_absent() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         upload_manifest_backup_payload_for(&vault, b"not valid sql").await;
@@ -752,7 +743,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_manifest_backup_missing_returns_vault_header_invalid() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         vault.session.lock().await;
@@ -772,7 +762,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_unknown_recovery_method_slots_only_returns_no_recovery_slot()
     {
-        let _lock = ceremony_lock().await;
         let vault = create_tier_one_vault_with_default_params().await;
         vault
             .cloud
@@ -834,7 +823,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_destination_exists_returns_vault_header_invalid() {
-        let _lock = ceremony_lock().await;
         let valid_phrase = Mnemonic::from_entropy_in(Language::English, &[0x22u8; 32])
             .unwrap()
             .words()
@@ -860,7 +848,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_corrupted_manifest_backup_returns_invalid_credentials() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         upload_corrupted_manifest_backup_for(&vault).await;
@@ -882,7 +869,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_rekeyed_vault_unlocks_with_new_password() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         let phrase_string = phrase.as_str().to_string();
@@ -933,7 +919,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_preserves_recovery_slot_after_rekey() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         let phrase_string = phrase.as_str().to_string();
@@ -1019,7 +1004,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_clears_post_recovery_flag_when_cloud_uploads_succeed() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         let phrase_string = phrase.as_str().to_string();
@@ -1045,7 +1029,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_sets_post_recovery_flag_when_cloud_uploads_fail() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_one_vault_with_default_params().await;
         let phrase = add_recovery_slot_with_default_params(&mut vault).await;
         let phrase_string = phrase.as_str().to_string();
@@ -1094,7 +1077,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_tier_two_vault_rekeyed_with_new_key_file() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
         let phrase = add_recovery_slot_and_return_phrase_tier_two(&mut vault).await;
         let phrase_string = phrase.as_str().to_string();
@@ -1169,7 +1151,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_recover_with_phrase_tier_two_key_file_write_failure_leaves_no_orphan_db() {
-        let _lock = ceremony_lock().await;
         let mut vault = create_tier_two_vault().await;
         let phrase = add_recovery_slot_and_return_phrase_tier_two(&mut vault).await;
         let phrase_string = phrase.as_str().to_string();

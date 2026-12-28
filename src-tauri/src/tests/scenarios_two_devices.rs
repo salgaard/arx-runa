@@ -161,7 +161,6 @@ async fn assert_sync_is_stopped(outdated: &VaultOnDisk) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_is_stopped_after_a_password_change_on_another_device() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     change_test_password(&first, &first.cloud, None)
         .await
@@ -178,7 +177,6 @@ async fn test_sync_is_stopped_after_a_password_change_on_another_device() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_is_stopped_after_a_key_file_change_on_another_device() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::Two).await;
     rotate_test_key_file(&first, &first.cloud)
         .await
@@ -190,7 +188,6 @@ async fn test_sync_is_stopped_after_a_key_file_change_on_another_device() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_is_stopped_after_a_recovery_on_another_device() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     let phrase = set_up_test_recovery(&first, TEST_PASSWORD)
         .await
@@ -207,7 +204,6 @@ async fn test_sync_is_stopped_after_a_recovery_on_another_device() {
 /// replaces the header there.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_key_changes_are_refused_after_a_key_change_on_another_device() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::Two).await;
     rotate_test_key_file(&first, &first.cloud)
         .await
@@ -232,7 +228,6 @@ async fn test_key_changes_are_refused_after_a_key_change_on_another_device() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_password_change_is_refused_after_a_password_change_on_another_device() {
-    let _lock = ceremony_lock().await;
     let (outdated, other) = create_vault_on_two_devices(Tier::One).await;
     change_test_password(&other, &other.cloud, None)
         .await
@@ -257,7 +252,6 @@ async fn test_password_change_is_refused_after_a_password_change_on_another_devi
 /// alone, and so must the sync that follows.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recovery_leaves_the_cloud_alone_after_a_password_change_on_another_device() {
-    let _lock = ceremony_lock().await;
     let mut outdated = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&outdated, TEST_PASSWORD)
         .await
@@ -288,7 +282,6 @@ async fn test_recovery_leaves_the_cloud_alone_after_a_password_change_on_another
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recovery_phrase_can_be_set_up_on_a_device_that_fetched_the_vault_after_a_key_change()
 {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::Two).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     let (key_file, result) = rotate_test_key_file(&vault, &vault.cloud).await;
@@ -306,7 +299,6 @@ async fn test_recovery_phrase_can_be_set_up_on_a_device_that_fetched_the_vault_a
 /// Both devices have a key change that the cloud should get. The first one to sync wins.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_is_stopped_when_both_devices_changed_the_password() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     let full_cloud = FullCloud;
     change_test_password(&second, &full_cloud, None)
@@ -323,7 +315,6 @@ async fn test_sync_is_stopped_when_both_devices_changed_the_password() {
 /// The device that changed the keys must still be able to repair the cloud.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_replaces_old_keys_after_changes_with_failed_uploads() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::Two).await;
     let full_cloud = FullCloud;
     for _ in 0..2 {
@@ -349,7 +340,6 @@ async fn test_sync_replaces_old_keys_after_changes_with_failed_uploads() {
 /// then, so the other device must not be told to delete its copy.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_repair_that_stops_halfway_keeps_the_old_device_out() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     change_test_password(&first, &FullCloud, None)
         .await
@@ -395,7 +385,6 @@ async fn test_repair_that_stops_halfway_keeps_the_old_device_out() {
 /// Uploading many files can take hours. The keys can change on another device meanwhile.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_is_stopped_when_the_keys_change_during_the_upload() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     let before = contents_of(&first.cloud).await;
     change_test_password(&first, &first.cloud, None)
@@ -458,7 +447,6 @@ async fn keep_the_copy_with_the_old_password(first: &VaultOnDisk, second: &Vault
 /// a replaced one, but the copy is newer than what it has seen.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_copy_that_the_user_kept_is_not_replaced_by_the_device_with_the_new_password() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     keep_the_copy_with_the_old_password(&first, &second).await;
     let in_cloud = contents_of(&first.cloud).await;
@@ -489,7 +477,6 @@ async fn test_copy_that_the_user_kept_is_not_replaced_by_the_device_with_the_new
 /// reaches the cloud. That file isn't on the list of the first device.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_files_synced_before_a_key_change_reaches_the_cloud_are_not_replaced() {
-    let _lock = ceremony_lock().await;
     for with_phrase in [false, true] {
         let mut first = create_vault_on_disk(Tier::One).await;
         let phrase = set_up_test_recovery(&first, TEST_PASSWORD)
@@ -538,7 +525,6 @@ async fn test_files_synced_before_a_key_change_reaches_the_cloud_are_not_replace
 /// longer be on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_key_changes_are_refused_when_the_cloud_has_newer_files() {
-    let _lock = ceremony_lock().await;
     for tier in [Tier::One, Tier::Two] {
         let (first, second) = create_vault_on_two_devices(tier).await;
         add_waiting_file(&first).await;
@@ -565,7 +551,6 @@ async fn test_key_changes_are_refused_when_the_cloud_has_newer_files() {
 /// it would not fit the rest there, and the phrase could not open it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_no_recovery_phrase_is_given_out_for_a_copy_with_other_keys() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     change_test_password(&second, &second.cloud, None)
         .await
@@ -591,7 +576,6 @@ async fn test_no_recovery_phrase_is_given_out_for_a_copy_with_other_keys() {
 /// from a change on another device, so the user must have a way out.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unfinished_change_of_an_older_version_can_be_repaired_by_the_user() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     let old_header = contents_of(&vault.cloud)
@@ -630,7 +614,6 @@ async fn test_unfinished_change_of_an_older_version_can_be_repaired_by_the_user(
 /// it isn't the copy that this device saw last, and its old keys must still be replaced.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_backup_with_old_keys_can_become_the_storage() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     let backup = MockCloudTransport::new();
@@ -661,7 +644,6 @@ async fn test_backup_with_old_keys_can_become_the_storage() {
 /// beside the old one. A recovery phrase that is set up then must open that copy.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recovery_phrase_from_after_an_interrupted_repair_opens_the_copy_in_the_cloud() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let blob_name = add_waiting_file(&vault).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
@@ -712,7 +694,6 @@ async fn test_recovery_phrase_from_after_an_interrupted_repair_opens_the_copy_in
 /// what is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_after_a_key_change_in_an_older_version_lets_the_user_choose() {
-    let _lock = ceremony_lock().await;
     let (vault, outdated) = create_vault_on_two_devices(Tier::One).await;
     change_test_password(&vault, &FullCloud, None)
         .await
@@ -788,7 +769,6 @@ pub(super) async fn back_up(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_backup_gets_new_keys_but_not_old_ones() {
-    let _lock = ceremony_lock().await;
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
     let backup = MockCloudTransport::new();
     assert_eq!(back_up(&first, &backup).await.expect("first backup"), 0);
@@ -846,7 +826,6 @@ async fn test_backup_gets_new_keys_but_not_old_ones() {
 /// "Pull latest" can't read the cloud either, so it must say the same as a sync.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pull_after_a_password_change_on_another_device_says_so() {
-    let _lock = ceremony_lock().await;
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
     change_test_password(&second, &second.cloud, None)
         .await
@@ -869,13 +848,14 @@ async fn test_pull_after_a_password_change_on_another_device_says_so() {
             if message.starts_with("The cloud has this vault with another password or key file")),
         "{result:?}"
     );
+    // Tauri never drops the state of a test app, so the database would stay open.
+    app.state::<AppState>().session_manager.lock().await;
 }
 
 /// A folder with unknown keys can be an old backup. The vault on this computer is then the good
 /// one, so the user must not be told to delete it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_move_to_a_folder_with_unknown_keys_is_refused_as_a_backup() {
-    let _lock = ceremony_lock().await;
     let (vault, other) = create_vault_on_two_devices(Tier::One).await;
     change_test_password(&other, &other.cloud, None)
         .await
@@ -922,7 +902,6 @@ async fn test_move_to_a_folder_with_unknown_keys_is_refused_as_a_backup() {
 /// place. Opening the vault finishes that change, and the next sync must repair the cloud.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_repairs_the_cloud_after_an_interrupted_change_in_an_older_version() {
-    let _lock = ceremony_lock().await;
     for with_phrase in [false, true] {
         let mut vault = create_vault_on_disk(Tier::One).await;
         let phrase = set_up_test_recovery(&vault, TEST_PASSWORD)
@@ -962,7 +941,6 @@ async fn test_sync_repairs_the_cloud_after_an_interrupted_change_in_an_older_ver
 /// empty one. Uploading the files can take hours, so the new header must be there before that.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_deleted_header_is_replaced_before_the_files_are_uploaded() {
-    let _lock = ceremony_lock().await;
     let (vault, outdated) = create_vault_on_two_devices(Tier::One).await;
     change_test_password(&vault, &FullCloud, None)
         .await
@@ -1030,7 +1008,6 @@ impl CloudTransport for CloudThatChecksTheNote<'_> {
 /// Afterwards it is too late to note that, so the vault must know it before the upload begins.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_key_changes_are_noted_before_they_are_uploaded() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD)
         .await
@@ -1069,7 +1046,6 @@ async fn test_key_changes_are_noted_before_they_are_uploaded() {
 /// when it connects.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_vault_in_a_folder_can_be_fetched_with_the_password() {
-    let _lock = ceremony_lock().await;
     let folder = temp_dir();
     for destination_type in ["local_path", "external_drive"] {
         let app = tauri::test::mock_app();
@@ -1108,7 +1084,6 @@ async fn test_vault_in_a_folder_can_be_fetched_with_the_password() {
 /// cloud with a copy that the vault doesn't know.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_keys_and_recovery_phrase_can_not_change_during_a_sync() {
-    let _lock = ceremony_lock().await;
     let mut vault = create_vault_on_disk(Tier::Two).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     let in_cloud = contents_of(&vault.cloud).await;
@@ -1163,13 +1138,14 @@ async fn test_keys_and_recovery_phrase_can_not_change_during_a_sync() {
     }
     assert_unchanged(&vault.cloud, &in_cloud).await;
     assert_eq!(vault.saved_header(), header);
+    // Tauri never drops the state of a test app, so the database would stay open.
+    state.session_manager.lock().await;
 }
 
 /// After a recovery from a backup, the storage of the vault can still have the old keys, and files that
 /// the backup didn't have. There is no other device then, so the message must not claim that.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recovery_from_a_backup_does_not_replace_the_storage_without_asking() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     let phrase = set_up_test_recovery(&vault, TEST_PASSWORD)
         .await
@@ -1211,7 +1187,6 @@ async fn test_recovery_from_a_backup_does_not_replace_the_storage_without_asking
 /// could replace a copy that another device has synced.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_failed_change_of_the_storage_keeps_the_last_seen_copy() {
-    let _lock = ceremony_lock().await;
     let vault = create_vault_on_disk(Tier::One).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
     let store = vault.open_store().await;

@@ -30,12 +30,13 @@ use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::{
     CloudEndpoint, CloudTransport, CloudTransportError, DestinationSessionPublic,
     PENDING_POST_RECOVERY_PUSH_META_KEY, RcloneTransport, SyncConfig, VAULT_HEADER_BLOB_NAME,
+    VaultHeaderSyncError,
     destination_session::{
         BackupSyncMode, DestinationSession, DestinationType, TemporaryRcloneConfig,
         build_session_rclone_conf, connection_config, create_session_rclone_dir,
         destroy_session_rclone_conf, get_primary_destination, insert_destination_session,
     },
-    validate_single_remote_stanza,
+    download_vault_header, validate_single_remote_stanza,
     vault_header::{VaultHeader, VaultHeaderTrustPolicy},
 };
 use secrecy::SecretBox;
@@ -1061,34 +1062,30 @@ pub async fn configure_cloud(
 async fn probe_and_read_vault_header(
     transport: &dyn CloudTransport,
 ) -> Result<VaultHeader, IpcError> {
-    let probe_path = std::env::temp_dir().join("arx-runa-recover-header-probe.json");
-    transport
-        .download_blob("vault-header.json", &probe_path)
-        .await
-        .map_err(|e| {
-            tracing::warn!(?e, "failed to download vault header during cloud recovery");
-            if let CloudTransportError::GoogleDriveApiDisabled { .. } = e {
-                return IpcError::from(e);
-            }
-            IpcError::CloudError(
+    let directory = tempfile::tempdir().map_err(IpcError::from)?;
+    download_vault_header(
+        transport,
+        directory.path(),
+        VaultHeaderTrustPolicy::Bootstrap,
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(%error, "could not read the vault header during cloud recovery");
+        match error {
+            VaultHeaderSyncError::Transport(
+                error @ CloudTransportError::GoogleDriveApiDisabled { .. },
+            ) => IpcError::from(error),
+            VaultHeaderSyncError::Transport(_) => IpcError::CloudError(
                 "Could not reach the vault at the provided destination. \
                  Check your credentials and path prefix."
                     .into(),
-            )
-        })?;
-    let header_bytes = tokio::fs::read(&probe_path).await.map_err(IpcError::from)?;
-    let _ = tokio::fs::remove_file(&probe_path).await;
-    let malformed =
-        || IpcError::CloudError("Vault header at the cloud destination is malformed".into());
-    let vault_header: VaultHeader =
-        serde_json::from_slice(&header_bytes).map_err(|_| malformed())?;
-    vault_header
-        .validate_trust_policy(VaultHeaderTrustPolicy::Bootstrap)
-        .map_err(|error| {
-            tracing::warn!(%error, "refused the vault header at the cloud destination");
-            malformed()
-        })?;
-    Ok(vault_header)
+            ),
+            VaultHeaderSyncError::StagingIo(_) => {
+                IpcError::InternalError("File system error".into())
+            }
+            _ => IpcError::CloudError("Vault header at the cloud destination is malformed".into()),
+        }
+    })
 }
 
 /// Persists the recovery destination, rebuilds the rclone transport, and prepares vault storage.
@@ -1413,14 +1410,34 @@ pub async fn is_path_on_removable_drive(path: String) -> Result<bool, IpcError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::cloud::mock::MockCloudTransport;
     use crate::ui::types::SessionStatus;
+
+    /// Returns a storage folder with the header of a vault.
+    async fn cloud_with_header(vault_id: &str, memory_cost: u32) -> MockCloudTransport {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("vault-header.json");
+        let header = serde_json::json!({
+            "vault_id": vault_id,
+            "schema_version": VaultHeader::SCHEMA_VERSION,
+            "tier": 1,
+            "argon2_salt": "ERERERERERERERERERERERERERERERERERERERERERE=",
+            "argon2_params": { "memory_cost": memory_cost, "time_cost": 3, "parallelism": 4 },
+            "recovery_slots": [],
+        });
+        std::fs::write(&file, header.to_string()).unwrap();
+        let cloud = MockCloudTransport::new();
+        cloud
+            .upload_blob(&file, VAULT_HEADER_BLOB_NAME)
+            .await
+            .unwrap();
+        cloud
+    }
 
     /// The ID becomes the name of the vault's folder, and an incomplete folder is removed before the
     /// vault is fetched. The storage isn't trusted, so its ID must not lead to another folder.
     #[tokio::test]
     async fn test_vault_header_from_the_storage_can_not_name_another_folder() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("vault-header.json");
         let vault_id = "11111111-2222-3333-4444-555555555555";
         let braces = format!("{{{vault_id}}}");
         for (found_id, accepted) in [
@@ -1432,20 +1449,7 @@ mod tests {
             ("/home", false),
             (braces.as_str(), false),
         ] {
-            let header = serde_json::json!({
-                "vault_id": found_id,
-                "schema_version": VaultHeader::SCHEMA_VERSION,
-                "tier": 1,
-                "argon2_salt": "ERERERERERERERERERERERERERERERERERERERERERE=",
-                "argon2_params": { "memory_cost": 65_536, "time_cost": 3, "parallelism": 4 },
-                "recovery_slots": [],
-            });
-            std::fs::write(&file, header.to_string()).unwrap();
-            let cloud = crate::storage::cloud::mock::MockCloudTransport::new();
-            cloud
-                .upload_blob(&file, VAULT_HEADER_BLOB_NAME)
-                .await
-                .unwrap();
+            let cloud = cloud_with_header(found_id, 65_536).await;
 
             let result = probe_and_read_vault_header(&cloud).await;
 
@@ -1456,28 +1460,66 @@ mod tests {
     /// Someone who can change the header in the storage could ask for keys that are easy to guess.
     #[tokio::test]
     async fn test_vault_header_from_the_storage_can_not_weaken_the_keys() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("vault-header.json");
         for (memory_cost, accepted) in [(65_536, true), (8, false)] {
-            let header = serde_json::json!({
-                "vault_id": "11111111-2222-3333-4444-555555555555",
-                "schema_version": VaultHeader::SCHEMA_VERSION,
-                "tier": 1,
-                "argon2_salt": "ERERERERERERERERERERERERERERERERERERERERERE=",
-                "argon2_params": { "memory_cost": memory_cost, "time_cost": 3, "parallelism": 4 },
-                "recovery_slots": [],
-            });
-            std::fs::write(&file, header.to_string()).unwrap();
-            let cloud = crate::storage::cloud::mock::MockCloudTransport::new();
-            cloud
-                .upload_blob(&file, VAULT_HEADER_BLOB_NAME)
-                .await
-                .unwrap();
+            let cloud =
+                cloud_with_header("11111111-2222-3333-4444-555555555555", memory_cost).await;
 
             let result = probe_and_read_vault_header(&cloud).await;
 
             assert_eq!(result.is_ok(), accepted, "{memory_cost}: {result:?}");
         }
+    }
+
+    /// Two downloads of a header at the same time, for example in two test runs, must not get each
+    /// other's file.
+    #[tokio::test]
+    async fn test_vault_headers_that_are_read_at_the_same_time_are_not_mixed_up() {
+        /// Lets a download only finish when the other one has saved its file too.
+        struct WaitsForTheOther<'a>(MockCloudTransport, &'a tokio::sync::Barrier);
+
+        #[async_trait::async_trait]
+        impl CloudTransport for WaitsForTheOther<'_> {
+            async fn upload_blob(
+                &self,
+                local_path: &std::path::Path,
+                blob_name: &str,
+            ) -> Result<(), CloudTransportError> {
+                self.0.upload_blob(local_path, blob_name).await
+            }
+
+            async fn download_blob(
+                &self,
+                blob_name: &str,
+                local_path: &std::path::Path,
+            ) -> Result<(), CloudTransportError> {
+                self.0.download_blob(blob_name, local_path).await?;
+                self.1.wait().await;
+                Ok(())
+            }
+
+            async fn delete_blob(&self, blob_name: &str) -> Result<(), CloudTransportError> {
+                self.0.delete_blob(blob_name).await
+            }
+
+            async fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, CloudTransportError> {
+                self.0.list_blobs(prefix).await
+            }
+        }
+
+        let both_saved = tokio::sync::Barrier::new(2);
+        let ids = [1, 2].map(|number| Uuid::from_u128(number).to_string());
+        let mut clouds = Vec::new();
+        for vault_id in &ids {
+            let cloud = cloud_with_header(vault_id, 65_536).await;
+            clouds.push(WaitsForTheOther(cloud, &both_saved));
+        }
+
+        let (first, second) = tokio::join!(
+            probe_and_read_vault_header(&clouds[0]),
+            probe_and_read_vault_header(&clouds[1]),
+        );
+
+        assert_eq!([first, second].map(|header| header.unwrap().vault_id), ids);
     }
 
     fn google_drive_config() -> DestinationSessionConfig {
@@ -1497,8 +1539,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_new_vault_is_refused_in_a_folder_that_already_has_one() {
-        use crate::storage::cloud::{VAULT_HEADER_BLOB_NAME, mock::MockCloudTransport};
-
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("header.json");
         std::fs::write(&file, b"{}").unwrap();
