@@ -68,6 +68,18 @@ pub enum SharingError {
     /// A received share package contains an invalid or untrusted field value.
     #[error("invalid share package")]
     InvalidSharePackage,
+    /// The sender only shared the file until a date that is over.
+    #[error("share has expired")]
+    ShareExpired,
+    /// A received file is too large to show in the window.
+    #[error("file is too large to open")]
+    FileTooLargeToOpen,
+    /// A received file is damaged, or isn't the one that was shared.
+    #[error("received file could not be decrypted")]
+    DecryptionFailed,
+    /// A file on this computer can't be read or written, for example because the disk is full.
+    #[error("file operation failed: {0}")]
+    FileSystem(String),
 }
 
 #[cfg(test)]

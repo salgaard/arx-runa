@@ -2,7 +2,8 @@
 //!
 //! `decrypt_chunk` consumes a `VerifiedBlob` — the only way to obtain one is
 //! via `verify_checksum`, so the BLAKE3 integrity check is enforced at the
-//! type level.
+//! type level. Only files from somebody else, which have no checksum, go
+//! through `decrypt_chunk_without_checksum`.
 
 use crate::crypto::checksum::VerifiedBlob;
 use crate::crypto::error::CryptoError;
@@ -36,8 +37,23 @@ pub fn decrypt_chunk(
     file_id: &FileId,
     chunk_index: ChunkIndex,
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let blob_bytes: Vec<u8> = blob.into_inner();
+    decrypt_chunk_without_checksum(&blob.into_inner(), file_key, file_id, chunk_index)
+}
 
+/// Decrypts one chunk of a file that has no recorded checksum.
+///
+/// Only for files from somebody else: a share package has no checksums. For the vault's own files, use
+/// [`decrypt_chunk`]. The Poly1305 tag still finds every change to the chunk, and a chunk of
+/// another file or from another place in the file.
+///
+/// # Errors
+/// The same as [`decrypt_chunk`].
+pub(crate) fn decrypt_chunk_without_checksum(
+    blob_bytes: &[u8],
+    file_key: &FileKey,
+    file_id: &FileId,
+    chunk_index: ChunkIndex,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     if blob_bytes.len() < MIN_BLOB_LEN {
         return Err(CryptoError::InvalidBlobFormat {
             expected: MIN_BLOB_LEN,

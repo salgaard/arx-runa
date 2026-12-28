@@ -16,8 +16,8 @@ use zeroize::Zeroizing;
 use crate::crypto::{FileId, WrappedFileKey, unwrap_file_key};
 use crate::sharing::received_remote::{DriveScope, b2_remote, drive_remote};
 use crate::sharing::{
-    Contact, ContactId, DisplayName, SharingStore, X25519PublicKey, export_public_key_bytes,
-    import_share_package, public_key_qr_string,
+    Contact, ContactId, DisplayName, ReceivedFiles, SharingStore, X25519PublicKey,
+    export_public_key_bytes, import_share_package, public_key_qr_string,
 };
 use crate::storage::{MetadataStore, StorageError};
 use crate::ui::commands_common::{
@@ -810,15 +810,8 @@ pub async fn list_received_shares(
         } else {
             None
         };
-        let size_bytes = rs
-            .cloud_endpoint
-            .get("_file_size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or_else(|| (rs.chunk_count as u64).saturating_mul(rs.chunk_size as u64));
-        let is_expired = rs
-            .expires_at
-            .map(|t| t < now_unix_seconds())
-            .unwrap_or(false);
+        let size_bytes = rs.file_size();
+        let is_expired = rs.is_expired(now_unix_seconds());
         entries.push(ReceivedShareEntry {
             share_id: rs.share_id,
             file_name: rs.file_name,
@@ -864,129 +857,32 @@ pub async fn download_received_share(
 
     let rclone_bin: Option<PathBuf> = state.app_handle.get().map(resolve_rclone_bin);
 
-    // Extract share metadata and fetch blobs in one DB lock scope.
-    let (
-        file_name,
-        file_key,
-        file_id_uuid,
-        chunk_uuids,
-        chunk_count,
-        chunk_size,
-        file_size,
-        receipt_ctx,
-        local_blobs,
-    ) = {
-        let db_store = state
-            .session_manager
-            .get_metadata_store()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        let db = &*db_store;
-        let sharing = db as &dyn SharingStore;
-
-        let share = sharing
-            .get_received_share(&share_id)
-            .await
-            .map_err(IpcError::from)?;
-
-        if share.expires_at.is_some_and(|t| t < now_unix_seconds()) {
-            return Err(IpcError::InvalidInput(
-                "Share has expired — contact sender for renewed access".into(),
-            ));
-        }
-
-        let file_id_uuid = Uuid::parse_str(&share.file_id)
-            .map_err(|_| IpcError::InternalError("Invalid file ID in received share".into()))?;
-        let file_key = unwrap_file_key(
-            &WrappedFileKey::new(share.file_key_wrapped),
-            &FileId::from_uuid(file_id_uuid),
-            &kek,
-        )
-        .map_err(|_| IpcError::InternalError("File key unwrap failed".into()))?;
-        let file_size = share
-            .cloud_endpoint
-            .get("_file_size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or_else(|| (share.chunk_count as u64).saturating_mul(share.chunk_size as u64));
-
-        // Capture receipt context before the share is partially moved.
-        let receipt_ctx: Option<(crate::sharing::X25519PublicKey, serde_json::Value, String)> =
-            if share
-                .cloud_endpoint
-                .get("receipt_requested")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                Some((
-                    share.sender_public_key,
-                    share.cloud_endpoint.clone(),
-                    share.share_id.clone(),
-                ))
-            } else {
-                None
-            };
-
-        let local_blobs = crate::sharing::cloud::fetch_received_share_to_local(
-            &share_id,
-            sharing,
-            &*transport,
-            &staging_dir,
-            rclone_bin.clone(),
-        )
+    let destination = std::path::Path::new(&destination_path);
+    let store = state
+        .session_manager
+        .get_metadata_store()
         .await
-        .map_err(IpcError::from)?;
-
-        (
-            share.file_name,
-            file_key,
-            file_id_uuid,
-            share.chunk_uuids,
-            share.chunk_count,
-            share.chunk_size,
-            file_size,
-            receipt_ctx,
-            local_blobs,
-        )
+        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+    let received_files = ReceivedFiles {
+        sharing_store: store,
+        cloud: &*transport,
+        key_encryption_key: &kek,
+        staging_directory: &staging_dir,
+        rclone_binary_path: rclone_bin.clone(),
     };
-
-    tracing::debug!(
-        staging_dir = %staging_dir.display(),
-        chunk_uuids = ?chunk_uuids,
-        local_blobs = ?local_blobs,
-        "download_received_share: staging dir, chunk UUIDs, and downloaded blob paths",
-    );
-
-    let _ = progress_ch.try_send_if_open(ProgressUpdate {
-        percent: 70,
-        bytes_processed: 0,
-        bytes_total: 0,
-        status: "Decrypting file…".into(),
-    });
-
-    let dest = std::path::Path::new(&destination_path);
-    let decrypt_result = decrypt_received_share_blobs(
-        dest,
-        file_id_uuid,
-        &file_key,
-        file_size,
-        chunk_count,
-        chunk_size,
-        &chunk_uuids,
-        &staging_dir,
-    )
-    .await;
-
-    for blob_path in &local_blobs {
-        let _ = tokio::fs::remove_file(blob_path).await;
-    }
-
-    decrypt_result.map_err(|e| {
-        tracing::warn!(error = %e, "decrypt_received_share_blobs failed");
-        IpcError::InternalError("Decryption failed".into())
-    })?;
+    let share = received_files
+        .save(&share_id, now_unix_seconds(), destination, || {
+            let _ = progress_ch.try_send_if_open(ProgressUpdate {
+                percent: 70,
+                bytes_processed: 0,
+                bytes_total: 0,
+                status: "Decrypting file…".into(),
+            });
+        })
+        .await?;
 
     // Register the destination so reveal_in_explorer can open it this session.
-    match std::path::Path::new(&destination_path).canonicalize() {
+    match destination.canonicalize() {
         Ok(canonical) => {
             state
                 .allowed_reveal_paths
@@ -1007,11 +903,16 @@ pub async fn download_received_share(
     });
 
     // Best-effort: write a receipt blob sealed with the sender's public key.
-    if let Some((sender_pub_key, cloud_endpoint, receipt_share_id)) = receipt_ctx {
+    let receipt_requested = share
+        .cloud_endpoint
+        .get("receipt_requested")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if receipt_requested {
         write_receipt_blob(
-            &receipt_share_id,
-            &sender_pub_key,
-            &cloud_endpoint,
+            &share.share_id,
+            &share.sender_public_key,
+            &share.cloud_endpoint,
             &staging_dir,
             rclone_bin,
             "receipts",
@@ -1020,7 +921,9 @@ pub async fn download_received_share(
         .await;
     }
 
-    Ok(DownloadReceivedShareResponse { file_name })
+    Ok(DownloadReceivedShareResponse {
+        file_name: share.file_name,
+    })
 }
 
 /// Decrypts a received share into memory and returns the content for in-app preview.
@@ -1046,95 +949,19 @@ pub async fn get_received_share_content(
 
     let rclone_bin: Option<PathBuf> = state.app_handle.get().map(resolve_rclone_bin);
 
-    const FIFTY_MIB: u64 = 50 * 1024 * 1024;
-
-    let (file_key, file_id_uuid, chunk_uuids, chunk_count, chunk_size, file_size, local_blobs) = {
-        let db_store = state
-            .session_manager
-            .get_metadata_store()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        let db = &*db_store;
-        let sharing = db as &dyn SharingStore;
-
-        let share = sharing
-            .get_received_share(&share_id)
-            .await
-            .map_err(IpcError::from)?;
-
-        if share.expires_at.is_some_and(|t| t < now_unix_seconds()) {
-            return Err(IpcError::InvalidInput(
-                "Share has expired — contact sender for renewed access".into(),
-            ));
-        }
-
-        let file_size = share
-            .cloud_endpoint
-            .get("_file_size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or_else(|| (share.chunk_count as u64).saturating_mul(share.chunk_size as u64));
-
-        if file_size > FIFTY_MIB {
-            return Err(IpcError::InvalidInput(
-                "File exceeds 50 MiB in-app viewing limit".into(),
-            ));
-        }
-
-        let file_id_uuid = Uuid::parse_str(&share.file_id)
-            .map_err(|_| IpcError::InternalError("Invalid file ID in received share".into()))?;
-        let file_key = unwrap_file_key(
-            &WrappedFileKey::new(share.file_key_wrapped),
-            &FileId::from_uuid(file_id_uuid),
-            &kek,
-        )
-        .map_err(|_| IpcError::InternalError("File key unwrap failed".into()))?;
-
-        let local_blobs = crate::sharing::cloud::fetch_received_share_to_local(
-            &share_id,
-            sharing,
-            &*transport,
-            &staging_dir,
-            rclone_bin,
-        )
+    let store = state
+        .session_manager
+        .get_metadata_store()
         .await
-        .map_err(IpcError::from)?;
-
-        (
-            file_key,
-            file_id_uuid,
-            share.chunk_uuids,
-            share.chunk_count,
-            share.chunk_size,
-            file_size,
-            local_blobs,
-        )
+        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+    let received_files = ReceivedFiles {
+        sharing_store: store,
+        cloud: &*transport,
+        key_encryption_key: &kek,
+        staging_directory: &staging_dir,
+        rclone_binary_path: rclone_bin,
     };
-
-    let temp_dir = tempfile::tempdir()
-        .map_err(|e| IpcError::InternalError(format!("Failed to create temp dir: {e}")))?;
-    let temp_path = temp_dir.path().join("content");
-
-    let decrypt_result = decrypt_received_share_blobs(
-        &temp_path,
-        file_id_uuid,
-        &file_key,
-        file_size,
-        chunk_count,
-        chunk_size,
-        &chunk_uuids,
-        &staging_dir,
-    )
-    .await;
-
-    for blob_path in &local_blobs {
-        let _ = tokio::fs::remove_file(blob_path).await;
-    }
-
-    decrypt_result.map_err(|e| IpcError::InternalError(format!("decrypt failed: {e}")))?;
-
-    let bytes = tokio::fs::read(&temp_path)
-        .await
-        .map_err(|e| IpcError::InternalError(format!("Failed to read decrypted content: {e}")))?;
+    let bytes = received_files.open(&share_id, now_unix_seconds()).await?;
 
     let mime_type = detect_mime_type(&bytes).to_owned();
     let size_bytes = bytes.len() as u64;
@@ -1278,101 +1105,6 @@ fn receipt_conf_gdrive(
     // no Drive quota to create a new file, but can update this existing one.
     let remote_path = format!("{receipt_prefix}/{}", crate::sharing::RECEIPT_BLOB_NAME);
     Some((remote.config, remote.root, remote_path))
-}
-
-/// Decrypts chunk blobs for a received share, writing plaintext to `destination`.
-#[allow(clippy::too_many_arguments)]
-async fn decrypt_received_share_blobs(
-    destination: &std::path::Path,
-    file_id: Uuid,
-    file_key: &crate::crypto::FileKey,
-    file_size: u64,
-    chunk_count: u32,
-    chunk_size: u32,
-    chunk_uuids: &[String],
-    blob_directory: &std::path::Path,
-) -> Result<(), StorageError> {
-    use crate::crypto::{Blake3Hash, ChunkIndex, FileId, decrypt_chunk, verify_checksum};
-    use tokio::io::{AsyncWriteExt, BufWriter};
-
-    if chunk_uuids.len() != chunk_count as usize {
-        return Err(StorageError::ConstraintViolation(
-            "chunk_uuids length does not match chunk_count".to_owned(),
-        ));
-    }
-
-    let temp_dest = destination.with_extension("tmp");
-    let file = tokio::fs::File::create(&temp_dest)
-        .await
-        .map_err(|e| StorageError::Io(e.to_string()))?;
-    let mut writer = BufWriter::new(file);
-    let crypto_file_id = FileId::from_uuid(file_id);
-    let chunk_size_u64 = chunk_size as u64;
-
-    tracing::debug!(
-        blob_directory = %blob_directory.display(),
-        chunk_count,
-        "decrypt_received_share_blobs: reading {} blob(s)",
-        chunk_uuids.len(),
-    );
-
-    let result: Result<(), StorageError> = async {
-        for (index, blob_name) in chunk_uuids.iter().enumerate() {
-            let blob_path = blob_directory.join(format!("{blob_name}.blob"));
-            tracing::debug!(blob_path = %blob_path.display(), index, "reading blob");
-            let blob_bytes = tokio::fs::read(&blob_path)
-                .await
-                .map_err(|e| StorageError::Io(format!("{e} (blob: {})", blob_path.display())))?;
-
-            let hash_bytes: [u8; 32] = blake3::hash(&blob_bytes).into();
-            let verified =
-                verify_checksum(blob_bytes, &Blake3Hash(hash_bytes)).map_err(StorageError::from)?;
-
-            let padded = decrypt_chunk(
-                verified,
-                file_key,
-                &crypto_file_id,
-                ChunkIndex::new(index as u32),
-            )
-            .map_err(StorageError::from)?;
-
-            let bytes_to_write = if index + 1 == chunk_count as usize {
-                (file_size.saturating_sub(index as u64 * chunk_size_u64) as usize).min(padded.len())
-            } else {
-                chunk_size as usize
-            };
-
-            writer
-                .write_all(&padded[..bytes_to_write])
-                .await
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-        }
-        writer
-            .flush()
-            .await
-            .map_err(|e| StorageError::Io(e.to_string()))
-    }
-    .await;
-
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temp_dest).await;
-        return result;
-    }
-
-    tracing::debug!(
-        temp_dest = %temp_dest.display(),
-        destination = %destination.display(),
-        "renaming temp file to destination",
-    );
-    tokio::fs::rename(&temp_dest, destination)
-        .await
-        .map_err(|e| {
-            StorageError::Io(format!(
-                "{e} (rename: {} -> {})",
-                temp_dest.display(),
-                destination.display(),
-            ))
-        })
 }
 
 /// Checks for delivery receipts on all active shares that requested one.

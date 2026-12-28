@@ -1,7 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -11,48 +9,49 @@ use crate::crypto::{
 };
 use crate::storage::MetadataStore;
 use crate::storage::error::StorageError;
+use crate::storage::pipeline::destination_file::DestinationFile;
+use crate::storage::pipeline::encrypted_file::{
+    EncryptedChunk, EncryptedFile, Progress, resolve_blob_path,
+};
 use crate::storage::pipeline::read_chunk_size_bytes;
 use crate::storage::types::ChunkRecord;
-use crate::storage::validation::{
-    validate_blob_name_uuid_v4, validate_size_padded_matches_chunk_size,
-};
+use crate::storage::validation::validate_size_padded_matches_chunk_size;
 
-/// Reads chunk-size metadata, validates `chunks` against `file_size`, and returns
-/// the sorted chunk list together with `chunk_size_bytes` and `expected_blob_len`.
-async fn read_and_validate_chunks<'a>(
+/// Describes a file of this vault from the rows in its database.
+async fn file_of_this_vault<'a>(
+    file_id: Uuid,
+    file_key: &'a FileKey,
     file_size: u64,
     chunks: &'a [ChunkRecord],
+    blob_directory: &'a Path,
     metadata_store: &dyn MetadataStore,
-) -> Result<(Vec<&'a ChunkRecord>, u64, u64), StorageError> {
+) -> Result<EncryptedFile<'a>, StorageError> {
     let chunk_size_bytes = read_chunk_size_bytes(metadata_store).await?;
-    let expected_blob_len = chunk_size_bytes.checked_add(40).ok_or_else(|| {
-        StorageError::Database("chunk_size_bytes overflow while sizing blob".to_owned())
-    })?;
-    let expected_chunk_count_u64 = if file_size == 0 {
-        0
-    } else {
-        file_size.div_ceil(chunk_size_bytes)
-    };
-    let expected_chunk_count = usize::try_from(expected_chunk_count_u64)
-        .map_err(|error| StorageError::Database(error.to_string()))?;
-    if chunks.len() != expected_chunk_count {
-        return Err(StorageError::ConstraintViolation(
-            "chunk list is malformed: missing or duplicate chunk_index".to_owned(),
-        ));
-    }
     let mut sorted_chunks: Vec<&ChunkRecord> = chunks.iter().collect();
     sorted_chunks.sort_by_key(|chunk| chunk.chunk_index);
     for (expected_index, chunk) in sorted_chunks.iter().enumerate() {
-        let expected_index_u32 = u32::try_from(expected_index)
-            .map_err(|_| StorageError::ConstraintViolation("chunk index overflow".to_owned()))?;
-        if chunk.chunk_index != expected_index_u32 {
+        if chunk.chunk_index as usize != expected_index {
             return Err(StorageError::ConstraintViolation(
                 "chunk list is malformed: missing or duplicate chunk_index".to_owned(),
             ));
         }
         validate_size_padded_matches_chunk_size(chunk.size_padded, chunk_size_bytes)?;
     }
-    Ok((sorted_chunks, chunk_size_bytes, expected_blob_len))
+    let encrypted_chunks = sorted_chunks
+        .into_iter()
+        .map(|chunk| EncryptedChunk {
+            blob_name: &chunk.blob_name,
+            checksum: Some(Blake3Hash(chunk.blake3_checksum)),
+        })
+        .collect();
+    EncryptedFile::new(
+        file_id,
+        file_key,
+        file_size,
+        chunk_size_bytes,
+        encrypted_chunks,
+        blob_directory,
+    )
 }
 
 /// Decrypts an epoch blob and returns `(decrypted_blob, start, end)` where
@@ -118,28 +117,10 @@ async fn decrypt_epoch_blob_to_slice(
     Ok((decrypted, start, end))
 }
 
-/// Resolves the path of a blob from its name by checking, in order, the
-/// `pending/` subdirectory, the `cache/` subdirectory, then falling back to
-/// flat staging for backwards-compatibility with blobs written before migration.
-async fn resolve_blob_path(staging_dir: &Path, blob_name: &str) -> PathBuf {
-    let pending = staging_dir
-        .join("pending")
-        .join(format!("{blob_name}.blob"));
-    if tokio::fs::try_exists(&pending).await.unwrap_or(false) {
-        return pending;
-    }
-    let cache = staging_dir.join("cache").join(format!("{blob_name}.blob"));
-    if tokio::fs::try_exists(&cache).await.unwrap_or(false) {
-        return cache;
-    }
-    staging_dir.join(format!("{blob_name}.blob"))
-}
-
+/// Decrypts a file of this vault, and saves it as `destination`.
 ///
-/// The optional `progress` callback is invoked after each chunk's plaintext is
-/// written with `(bytes_decrypted, file_size)`.  Callback fires AFTER the
-/// verify+decrypt step, never before.  Pass `None` to suppress progress
-/// reporting.  The callback MUST NOT import or depend on `tauri::`.
+/// The optional `progress` callback is called after each chunk that was written, with
+/// `(bytes_decrypted, file_size)`. It must not depend on `tauri::`.
 #[allow(clippy::too_many_arguments)]
 pub async fn decrypt_file(
     destination: &Path,
@@ -149,150 +130,24 @@ pub async fn decrypt_file(
     chunks: &[ChunkRecord],
     blob_directory: &Path,
     metadata_store: &dyn MetadataStore,
-    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    progress: Progress<'_>,
 ) -> Result<(), StorageError> {
-    let (sorted_chunks, chunk_size_bytes, expected_blob_len) =
-        read_and_validate_chunks(file_size, chunks, metadata_store).await?;
-
-    let temporary_destination = temporary_destination_path(destination);
-    let destination_file = File::create(&temporary_destination)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-    let mut destination_writer = BufWriter::new(destination_file);
-    let crypto_file_id = FileId::from_uuid(file_id);
-    let mut bytes_decrypted: u64 = 0;
-
-    let decrypt_result: Result<(), StorageError> = async {
-        for (position, chunk) in sorted_chunks.iter().enumerate() {
-            validate_blob_name_uuid_v4(&chunk.blob_name)?;
-            let blob_path = resolve_blob_path(blob_directory, &chunk.blob_name).await;
-            let encrypted_blob = read_encrypted_blob(&blob_path, expected_blob_len).await?;
-
-            let expected_hash = Blake3Hash(chunk.blake3_checksum);
-            let verified_blob =
-                verify_checksum(encrypted_blob, &expected_hash).map_err(StorageError::from)?;
-            let plaintext = decrypt_chunk(
-                verified_blob,
-                file_key,
-                &crypto_file_id,
-                ChunkIndex::new(chunk.chunk_index),
-            )
-            .map_err(StorageError::from)?;
-            let bytes_to_write = if position + 1 == sorted_chunks.len() {
-                file_size
-                    .checked_sub(u64::from(chunk.chunk_index) * chunk_size_bytes)
-                    .ok_or_else(|| {
-                        StorageError::ConstraintViolation(
-                            "file_size underflow while computing last-chunk truncation".to_owned(),
-                        )
-                    })?
-            } else {
-                chunk_size_bytes
-            };
-            let bytes_to_write_usize = usize::try_from(bytes_to_write)
-                .map_err(|error| StorageError::Database(error.to_string()))?;
-            if bytes_to_write_usize > plaintext.len() {
-                return Err(StorageError::ConstraintViolation(
-                    "file_size exceeds padded plaintext length".to_owned(),
-                ));
-            }
-            destination_writer
-                .write_all(&plaintext[..bytes_to_write_usize])
-                .await
-                .map_err(|error| StorageError::Io(error.to_string()))?;
-            bytes_decrypted += bytes_to_write_usize as u64;
-            if let Some(cb) = progress {
-                cb(bytes_decrypted, file_size);
-            }
-        }
-        destination_writer
-            .flush()
-            .await
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        let destination_file = destination_writer.into_inner();
-        destination_file
-            .sync_all()
-            .await
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        replace_destination_with_temp(destination, &temporary_destination).await
-    }
-    .await;
-
-    if decrypt_result.is_err() {
-        let _ = tokio::fs::remove_file(&temporary_destination).await;
-    }
-    decrypt_result
+    file_of_this_vault(
+        file_id,
+        file_key,
+        file_size,
+        chunks,
+        blob_directory,
+        metadata_store,
+    )
+    .await?
+    .decrypt_to_file(destination, progress)
+    .await
 }
 
-/// Reads one encrypted blob with strict fixed-size bounds.
-async fn read_encrypted_blob(
-    blob_path: &Path,
-    expected_blob_len: u64,
-) -> Result<Vec<u8>, StorageError> {
-    let blob_metadata = tokio::fs::metadata(blob_path)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-    if blob_metadata.len() != expected_blob_len {
-        return Err(StorageError::ConstraintViolation(
-            "encrypted blob length mismatch for configured chunk_size_bytes".to_owned(),
-        ));
-    }
-    let expected_blob_len_usize = usize::try_from(expected_blob_len)
-        .map_err(|error| StorageError::Database(error.to_string()))?;
-    let encrypted_blob_file = File::open(blob_path)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-    let mut encrypted_blob_reader = BufReader::new(encrypted_blob_file);
-    let mut encrypted_blob = vec![0u8; expected_blob_len_usize];
-    encrypted_blob_reader
-        .read_exact(&mut encrypted_blob)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-    Ok(encrypted_blob)
-}
-
-/// Builds a temporary sibling destination path for atomic replacement.
-fn temporary_destination_path(destination: &Path) -> PathBuf {
-    let temporary_name = format!(".arx-runa-decrypt-{}.tmp", Uuid::new_v4().hyphenated());
-    destination
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(temporary_name)
-}
-
-/// Replaces destination with a fully written temporary file.
-async fn replace_destination_with_temp(
-    destination: &Path,
-    temporary_destination: &Path,
-) -> Result<(), StorageError> {
-    if !tokio::fs::try_exists(destination)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?
-    {
-        return tokio::fs::rename(temporary_destination, destination)
-            .await
-            .map_err(|error| StorageError::Io(error.to_string()));
-    }
-    let backup_destination = temporary_destination_path(destination);
-    tokio::fs::rename(destination, &backup_destination)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-    if let Err(error) = tokio::fs::rename(temporary_destination, destination).await {
-        let _ = tokio::fs::rename(&backup_destination, destination).await;
-        return Err(StorageError::Io(error.to_string()));
-    }
-    tokio::fs::remove_file(backup_destination)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))
-}
-
-/// Decrypts a file into a `Zeroizing<Vec<u8>>` in RAM without writing to disk.
+/// Decrypts a file of this vault in memory, without writing it to disk.
 ///
-/// Identical validation and chunk-decryption logic to [`decrypt_file`], but
-/// collects plaintext into a memory buffer instead of a destination file.
-/// Callers are responsible for enforcing a size gate before invoking this
-/// function (the IPC layer enforces 50 MiB).
-#[allow(clippy::too_many_arguments)]
+/// Callers must limit the size of the file first (the IPC layer allows 50 MiB).
 pub async fn decrypt_file_to_memory(
     file_id: Uuid,
     file_key: &FileKey,
@@ -300,67 +155,26 @@ pub async fn decrypt_file_to_memory(
     chunks: &[ChunkRecord],
     blob_directory: &Path,
     metadata_store: &dyn MetadataStore,
-    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    progress: Progress<'_>,
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-    let (sorted_chunks, chunk_size_bytes, expected_blob_len) =
-        read_and_validate_chunks(file_size, chunks, metadata_store).await?;
-
-    let file_size_usize =
-        usize::try_from(file_size).map_err(|error| StorageError::Database(error.to_string()))?;
-    let mut output: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(file_size_usize));
-    let crypto_file_id = FileId::from_uuid(file_id);
-    let mut bytes_decrypted: u64 = 0;
-
-    for (position, chunk) in sorted_chunks.iter().enumerate() {
-        validate_blob_name_uuid_v4(&chunk.blob_name)?;
-        let blob_path = resolve_blob_path(blob_directory, &chunk.blob_name).await;
-        let encrypted_blob = read_encrypted_blob(&blob_path, expected_blob_len).await?;
-
-        let expected_hash = Blake3Hash(chunk.blake3_checksum);
-        let verified_blob =
-            verify_checksum(encrypted_blob, &expected_hash).map_err(StorageError::from)?;
-        let padded_plaintext = decrypt_chunk(
-            verified_blob,
-            file_key,
-            &crypto_file_id,
-            ChunkIndex::new(chunk.chunk_index),
-        )
-        .map_err(StorageError::from)?;
-        let plaintext = Zeroizing::new(padded_plaintext);
-        let bytes_to_write = if position + 1 == sorted_chunks.len() {
-            file_size
-                .checked_sub(u64::from(chunk.chunk_index) * chunk_size_bytes)
-                .ok_or_else(|| {
-                    StorageError::ConstraintViolation(
-                        "file_size underflow while computing last-chunk truncation".to_owned(),
-                    )
-                })?
-        } else {
-            chunk_size_bytes
-        };
-        let bytes_to_write_usize = usize::try_from(bytes_to_write)
-            .map_err(|error| StorageError::Database(error.to_string()))?;
-        if bytes_to_write_usize > plaintext.len() {
-            return Err(StorageError::ConstraintViolation(
-                "file_size exceeds padded plaintext length".to_owned(),
-            ));
-        }
-        output.extend_from_slice(&plaintext[..bytes_to_write_usize]);
-        bytes_decrypted += bytes_to_write_usize as u64;
-        if let Some(cb) = progress {
-            cb(bytes_decrypted, file_size);
-        }
-    }
-
-    Ok(output)
+    file_of_this_vault(
+        file_id,
+        file_key,
+        file_size,
+        chunks,
+        blob_directory,
+        metadata_store,
+    )
+    .await?
+    .decrypt_to_memory(progress)
+    .await
 }
 
 /// Decrypts a byte-range `[range_start, range_end]` (inclusive) of a multi-chunk file into
 /// memory without writing to disk.
 ///
-/// Only the chunks that overlap with the requested range are downloaded and decrypted,
-/// so RAM usage stays proportional to the range size rather than the whole file.
-/// The streaming invariant holds: at most one chunk's plaintext exists in RAM at a time.
+/// Only the chunks that overlap with the requested range are read and decrypted, one at a time,
+/// so memory use depends on the range and not on the whole file.
 ///
 /// Both `range_start` and `range_end` must satisfy `range_start <= range_end < file_size`.
 #[allow(clippy::too_many_arguments)]
@@ -379,71 +193,28 @@ pub async fn decrypt_file_range_to_memory(
             "range is out of bounds for this file".to_owned(),
         ));
     }
+    let file = file_of_this_vault(
+        file_id,
+        file_key,
+        file_size,
+        chunks,
+        blob_directory,
+        metadata_store,
+    )
+    .await?;
+    let chunk_size_bytes = read_chunk_size_bytes(metadata_store).await?;
 
-    let (sorted_chunks, chunk_size_bytes, expected_blob_len) =
-        read_and_validate_chunks(file_size, chunks, metadata_store).await?;
-
-    let first_chunk_index = (range_start / chunk_size_bytes) as usize;
-    let last_chunk_index = (range_end / chunk_size_bytes) as usize;
-    let range_len = usize::try_from(range_end - range_start + 1)
-        .map_err(|e| StorageError::Database(e.to_string()))?;
-    let mut output: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(range_len));
-    let crypto_file_id = FileId::from_uuid(file_id);
-
-    for chunk in sorted_chunks
-        .iter()
-        .skip(first_chunk_index)
-        .take(last_chunk_index - first_chunk_index + 1)
-    {
-        validate_blob_name_uuid_v4(&chunk.blob_name)?;
-        let blob_path = resolve_blob_path(blob_directory, &chunk.blob_name).await;
-        let encrypted_blob = read_encrypted_blob(&blob_path, expected_blob_len).await?;
-
-        let expected_hash = Blake3Hash(chunk.blake3_checksum);
-        let verified_blob =
-            verify_checksum(encrypted_blob, &expected_hash).map_err(StorageError::from)?;
-        let padded_plaintext = decrypt_chunk(
-            verified_blob,
-            file_key,
-            &crypto_file_id,
-            ChunkIndex::new(chunk.chunk_index),
-        )
-        .map_err(StorageError::from)?;
-        let plaintext = Zeroizing::new(padded_plaintext);
-
-        let chunk_file_offset = u64::from(chunk.chunk_index) * chunk_size_bytes;
-        let real_bytes_in_chunk = if chunk.chunk_index as usize + 1 == sorted_chunks.len() {
-            file_size.checked_sub(chunk_file_offset).ok_or_else(|| {
-                StorageError::ConstraintViolation(
-                    "file_size underflow while computing last-chunk truncation".to_owned(),
-                )
-            })?
-        } else {
-            chunk_size_bytes
-        };
-
-        let chunk_file_end = chunk_file_offset + real_bytes_in_chunk - 1;
-        let overlap_start = range_start.max(chunk_file_offset);
-        let overlap_end = range_end.min(chunk_file_end);
-
-        if overlap_start > overlap_end {
-            continue;
-        }
-
-        let plain_slice_start = usize::try_from(overlap_start - chunk_file_offset)
-            .map_err(|e| StorageError::Database(e.to_string()))?;
-        let plain_slice_end = usize::try_from(overlap_end - chunk_file_offset + 1)
-            .map_err(|e| StorageError::Database(e.to_string()))?;
-
-        if plain_slice_end > plaintext.len() {
-            return Err(StorageError::ConstraintViolation(
-                "range slice exceeds padded plaintext length".to_owned(),
-            ));
-        }
-
-        output.extend_from_slice(&plaintext[plain_slice_start..plain_slice_end]);
+    let to_usize = |value: u64| {
+        usize::try_from(value).map_err(|error| StorageError::Database(error.to_string()))
+    };
+    let mut output = Zeroizing::new(Vec::with_capacity(to_usize(range_end - range_start + 1)?));
+    for index in range_start / chunk_size_bytes..=range_end / chunk_size_bytes {
+        let contents = file.decrypt_chunk_at(to_usize(index)?).await?;
+        let chunk_start = index * chunk_size_bytes;
+        let from = to_usize(range_start.saturating_sub(chunk_start))?;
+        let to = to_usize(range_end - chunk_start + 1)?.min(contents.len());
+        output.extend_from_slice(&contents[from..to]);
     }
-
     Ok(output)
 }
 
@@ -457,45 +228,20 @@ pub async fn decrypt_epoch_file(
     kek: &KeyEncryptionKey,
     blob_directory: &Path,
     metadata_store: &dyn MetadataStore,
-    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    progress: Progress<'_>,
 ) -> Result<(), StorageError> {
-    let byte_length = chunk.byte_length.ok_or_else(|| {
-        StorageError::ConstraintViolation("epoch chunk missing byte_length".to_owned())
-    })?;
-
     let (decrypted, start, end) =
         decrypt_epoch_blob_to_slice(chunk, kek, blob_directory, metadata_store).await?;
     let file_bytes = &decrypted[start..end];
 
-    let temporary_destination = temporary_destination_path(destination);
-    let dest_file = tokio::fs::File::create(&temporary_destination)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-    let mut dest_writer = BufWriter::new(dest_file);
-    dest_writer
-        .write_all(file_bytes)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-    dest_writer
-        .flush()
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-    let dest_file = dest_writer.into_inner();
-    dest_file
-        .sync_all()
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
+    let mut file = DestinationFile::create(destination).await?;
+    file.write(file_bytes).await?;
+    file.finish().await?;
 
-    let replace_result = replace_destination_with_temp(destination, &temporary_destination).await;
-    if replace_result.is_err() {
-        let _ = tokio::fs::remove_file(&temporary_destination).await;
-        return replace_result;
+    if let Some(report) = progress {
+        let byte_length = file_bytes.len() as u64;
+        report(byte_length, byte_length);
     }
-
-    if let Some(cb) = progress {
-        cb(byte_length, byte_length);
-    }
-
     Ok(())
 }
 
@@ -508,7 +254,7 @@ pub async fn decrypt_epoch_file_to_memory(
     kek: &KeyEncryptionKey,
     blob_directory: &Path,
     metadata_store: &dyn MetadataStore,
-    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    progress: Progress<'_>,
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
     let byte_length = chunk.byte_length.ok_or_else(|| {
         StorageError::ConstraintViolation("epoch chunk missing byte_length".to_owned())

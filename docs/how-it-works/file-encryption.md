@@ -120,6 +120,8 @@ Chunks may live in different locations depending on sync state. For each blob, A
 
 The BLAKE3 checksum stored in the manifest is verified against the blob **before** the file key is used. This is enforced at the type level — the `VerifiedBlob` type that `decrypt_chunk` accepts can only be constructed by `verify_checksum`, so it is impossible to decrypt a blob without first checking it. A mismatch means the blob was corrupted in storage or transit; the error is reported and decryption stops immediately.
 
+Files that somebody else has [shared with you](file-sharing.md) are the exception: a share package has no checksums. For them, the authentication tag described below finds every change.
+
 Arx Runa also checks the blob's file size against the expected wire format size (`chunk_size + 40 bytes` for the 24-byte nonce and 16-byte tag) before reading it. A size mismatch fails without reading the blob content.
 
 ## Decrypting each chunk
@@ -140,11 +142,13 @@ The zero-padding added at encryption time is silently discarded. The output file
 
 ## Atomic output
 
-Arx Runa writes each chunk to a temporary file named `<destination>.arx-runa-decrypt-<uuid>.tmp`. Only after all chunks have been written and verified does it atomically rename the temporary file to the final destination. A crash at any point before the rename leaves no partial output at the destination path — the next attempt starts from the beginning.
+Arx Runa writes each chunk to a temporary file named `.arx-runa-decrypt-<uuid>.tmp`, in the folder that you chose. Only after all chunks have been written and verified does it atomically rename the temporary file to the final destination. If something fails, the temporary file is removed, and a file that already had the name stays as it was. A crash at any point before the rename leaves no partial output at the destination path — the next attempt starts from the beginning. The temporary file with the decrypted part does stay in the folder then, and you have to delete it yourself (issue 110 in [Known Issues](../known-issues.md)).
 
 ## Viewing a file without writing it to disk
 
 Exporting is only one reason to decrypt. When Arx Runa renders a preview or passes content to a viewer, the plaintext never needs to reach disk at all. In these cases the decryption path is different: chunks are assembled directly into a `Zeroizing<Vec<u8>>` — a memory buffer that zeroes itself the moment it is dropped.
+
+This is the same for your own files and for files that others have shared with you.
 
 The same integrity guarantees apply: BLAKE3 checksum verified before decryption, AEAD authentication enforced per chunk, padding stripped from the last chunk. The only difference is the output destination.
 
@@ -169,7 +173,7 @@ sequenceDiagram
     note over Buf: zeroed on drop — no disk write ever occurs
 ```
 
-A compile-time security audit test (`test_no_tempfile_crate_in_decrypt_pipeline`) enforces that the temp-file crate is absent from the entire decryption pipeline, making the no-disk-write guarantee structural rather than just conventional.
+A security audit test (`test_only_code_without_decrypted_files_uses_a_temporary_folder`) checks the source code of the whole backend: only a few named files may use a temporary folder, and none of them ever has a decrypted file.
 
 ## The full pipeline
 

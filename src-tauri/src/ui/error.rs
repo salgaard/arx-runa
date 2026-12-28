@@ -226,6 +226,14 @@ impl From<crate::sharing::SharingError> for IpcError {
             | Sh::InvalidSharePackage => {
                 IpcError::InvalidInput("Share package is malformed".into())
             }
+            Sh::ShareExpired => IpcError::InvalidInput(
+                "Share has expired — contact sender for renewed access".into(),
+            ),
+            Sh::FileTooLargeToOpen => {
+                IpcError::InvalidInput("File exceeds 50 MiB in-app viewing limit".into())
+            }
+            Sh::DecryptionFailed => IpcError::InternalError("Decryption failed".into()),
+            Sh::FileSystem(_) => IpcError::InternalError("File system error".into()),
             Sh::EmptyDisplayName => IpcError::InvalidInput("Display name is required".into()),
             Sh::InvalidContactId(_) => {
                 IpcError::InvalidInput("Contact identifier is invalid".into())

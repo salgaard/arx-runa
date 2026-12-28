@@ -3,20 +3,37 @@
 //! Tests the share package round trip: sender creates a package → recipient imports it →
 //! recipient can unwrap the original file key.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use tauri::Manager as _;
+use tauri::ipc::Channel;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::auth::ceremonies::test_support::temp_dir;
-use crate::crypto::{FileId, KeyEncryptionKey, WrappedFileKey, generate_file_key, unwrap_file_key};
-use crate::sharing::{
-    Contact, ContactId, FileShareSnapshot, ReceivedShare, ShareRecord, SharingError, SharingStore,
-    X25519PublicKey, create_share_package, import_share_package,
+use crate::auth::Tier;
+use crate::auth::ceremonies::test_support::{
+    TEST_CHUNK_SIZE_BYTES, VaultOnDisk, create_vault_on_disk, temp_dir,
 };
+use crate::crypto::{FileId, KeyEncryptionKey, WrappedFileKey, generate_file_key, unwrap_file_key};
+use crate::sharing::cloud::{CreateShareRequest, create_share};
+use crate::sharing::{
+    Contact, ContactId, DisplayName, FileShareSnapshot, ReceivedShare, ShareRecord, SharingError,
+    SharingStore, X25519PublicKey, create_share_package, import_share_package,
+};
+use crate::storage::cloud::mock::MockCloudTransport;
 use crate::storage::mock::MockMetadataStore;
-use crate::storage::{MetadataStore, Node, NodeType};
+use crate::storage::{CloudTransport, MetadataStore, Node, NodeType, upload_file};
+use crate::ui::error::IpcError;
+use crate::ui::sharing_commands::{
+    download_received_share, get_received_share_content, import_share,
+};
+use crate::ui::state::AppState;
+use crate::ui::types::DownloadReceivedShareResponse;
+use crate::ui::vault_paths::vault_staging_dir;
 
 // ---------------------------------------------------------------------------
 // Test doubles
@@ -280,10 +297,6 @@ async fn test_share_package_round_trip_recipient_decrypts_file_key() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext() {
     use crate::crypto::{Blake3Hash, ChunkIndex, decrypt_chunk, verify_checksum};
-    use crate::sharing::DisplayName;
-    use crate::sharing::cloud::{CreateShareRequest, create_share};
-    use crate::storage::CloudTransport;
-    use crate::storage::cloud::mock::MockCloudTransport;
     use crate::storage::vault_ops::flush_epoch_buffer;
     use zeroize::Zeroizing;
 
@@ -465,4 +478,425 @@ async fn test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext()
         recovered, shared_plaintext,
         "recipient must recover exactly the shared file's plaintext"
     );
+}
+
+// ---------------------------------------------------------------------------
+// UC4: the receiver opens and saves the file
+// ---------------------------------------------------------------------------
+
+/// A vault that has imported a file from another vault, behind the commands that the window calls.
+struct VaultWithReceivedFile {
+    app: tauri::App<tauri::test::MockRuntime>,
+    share_id: String,
+    staging_directory: PathBuf,
+    /// The cloud of the sender, where the file is.
+    cloud: MockCloudTransport,
+}
+
+impl VaultWithReceivedFile {
+    /// Shares a file with these contents from one vault, and imports it in another one.
+    async fn new(file_name: &str, contents: &[u8]) -> Self {
+        let sender = create_vault_on_disk(Tier::One).await;
+        let receiver = create_vault_on_disk(Tier::One).await;
+        let package = share_file_with(&sender, &receiver, file_name, contents).await;
+
+        let vault_id = receiver.vault_id.to_uuid().to_string();
+        let mut state = AppState::construct_default();
+        state.session_manager = Arc::new(receiver.session);
+        *state.active_vault_id.write().await = Some(vault_id.clone());
+        state
+            .swap_cloud_transport(Arc::new(sender.cloud.clone()))
+            .await;
+        let app = tauri::test::mock_app();
+        app.manage(state);
+
+        let directory = temp_dir();
+        let package_path = directory.path().join("package.arxshare");
+        std::fs::write(&package_path, package).expect("the package must be saved");
+        let imported = import_share(package_path, app.state())
+            .await
+            .expect("the package must be imported");
+        Self {
+            app,
+            share_id: imported.share_id,
+            staging_directory: vault_staging_dir(&vault_id),
+            cloud: sender.cloud,
+        }
+    }
+
+    /// Returns the paths of the encrypted chunks in the cloud, in the order of the file.
+    async fn chunks_in_cloud(&self) -> Vec<String> {
+        let share = self.share().await;
+        let folder = share.cloud_endpoint["path_prefix"]
+            .as_str()
+            .expect("the share must have a folder")
+            .to_owned();
+        let path = |name: &String| format!("{folder}{name}.blob");
+        share.chunk_uuids.iter().map(path).collect()
+    }
+
+    /// Returns the share as the vault has saved it.
+    async fn share(&self) -> ReceivedShare {
+        let state = self.app.state::<AppState>();
+        let store = state.session_manager.get_metadata_store().await.unwrap();
+        store
+            .get_received_share(&self.share_id)
+            .await
+            .expect("the share must be saved")
+    }
+
+    /// Changes the saved share, as if the package had said something else.
+    async fn change_share(&self, change: &str) {
+        let state = self.app.state::<AppState>();
+        let store = state.session_manager.get_metadata_store().await.unwrap();
+        let statement = format!("UPDATE received_shares SET {change}");
+        store
+            .with_connection_blocking(move |conn| {
+                conn.execute(&statement, [])
+                    .map_err(crate::storage::StorageError::from_rusqlite)
+            })
+            .await
+            .expect("the share must be changed");
+    }
+
+    /// Opens the file in the window, and returns its contents.
+    async fn preview(&self) -> Result<Vec<u8>, IpcError> {
+        let content = get_received_share_content(self.share_id.clone(), self.app.state()).await?;
+        let bytes = BASE64_STANDARD
+            .decode(content.data_base64)
+            .expect("the contents must be base64");
+        assert_eq!(content.size_bytes, bytes.len() as u64);
+        Ok(bytes)
+    }
+
+    /// Saves the file.
+    async fn save(&self, destination: &Path) -> Result<DownloadReceivedShareResponse, IpcError> {
+        download_received_share(
+            self.share_id.clone(),
+            destination
+                .to_str()
+                .expect("the path must be text")
+                .to_owned(),
+            Channel::new(|_| Ok(())),
+            self.app.state(),
+        )
+        .await
+    }
+
+    /// Checks that nothing of the file is left in the vault's folder, and locks the vault: Tauri never drops
+    /// the state of a test app, so the database would stay open.
+    async fn finish(self) {
+        // It is made when something is fetched.
+        let mut left = if self.staging_directory.exists() {
+            names_in(&self.staging_directory)
+        } else {
+            Vec::new()
+        };
+        left.retain(|name| !["pending", "cache"].contains(&name.as_str()));
+        assert!(left.is_empty(), "left in the vault's folder: {left:?}");
+        let state = self.app.state::<AppState>();
+        state.session_manager.lock().await;
+    }
+}
+
+/// Uploads a file to the sender's vault, and returns the package that shares it with the receiver.
+async fn share_file_with(
+    sender: &VaultOnDisk,
+    receiver: &VaultOnDisk,
+    file_name: &str,
+    contents: &[u8],
+) -> Vec<u8> {
+    let now = 1_700_000_000;
+    let store = sender.open_store().await;
+    let key_encryption_key = sender
+        .session
+        .with_key_encryption_key(|key| KeyEncryptionKey::from_bytes(*key))
+        .await
+        .expect("the vault must be open");
+    let staging_directory = sender.directory.join("staging");
+    let pending_directory = staging_directory.join("pending");
+    std::fs::create_dir_all(&pending_directory).expect("the folder must be made");
+
+    let directory = temp_dir();
+    let source = directory.path().join(file_name);
+    std::fs::write(&source, contents).expect("the file must be saved");
+    let file_id = Uuid::new_v4();
+    upload_file(
+        &source,
+        file_id,
+        None,
+        file_name,
+        now,
+        now,
+        &*store,
+        &key_encryption_key,
+        &pending_directory,
+        None,
+    )
+    .await
+    .expect("the file must be uploaded");
+
+    let contact_id = ContactId::from_uuid(Uuid::new_v4());
+    let public_key = receiver
+        .open_store()
+        .await
+        .get_own_public_key()
+        .await
+        .expect("the receiver must have a key");
+    store
+        .insert_contact(&Contact {
+            contact_id,
+            display_name: DisplayName::new("Receiver").expect("the name must be valid"),
+            email: None,
+            public_key,
+            created_at: now,
+        })
+        .await
+        .expect("the contact must be saved");
+    create_share(
+        CreateShareRequest {
+            file_id,
+            contact_id,
+            expires_at: None,
+            now_unix_seconds: now,
+        },
+        &*store,
+        &*store,
+        &sender.cloud,
+        &key_encryption_key,
+        &staging_directory,
+    )
+    .await
+    .expect("the file must be shared")
+    .wire_bytes
+}
+
+/// Returns the names of the files and folders in a folder.
+fn names_in(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .expect("the folder must be readable")
+        .map(|entry| {
+            let name = entry.expect("the entry must be readable").file_name();
+            name.to_string_lossy().into_owned()
+        })
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// Contents of two and a half chunks, in which every chunk is different.
+fn contents_of_several_chunks() -> Vec<u8> {
+    let length = TEST_CHUNK_SIZE_BYTES as usize * 5 / 2;
+    (0..length).map(|index| (index / 1000) as u8).collect()
+}
+
+/// What the window shows and what is saved must both be the file that was shared.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_received_file_with_several_chunks_opens_and_saves_unchanged() {
+    let contents = contents_of_several_chunks();
+    let vault = VaultWithReceivedFile::new("report.txt", &contents).await;
+    let directory = temp_dir();
+    let destination = directory.path().join("report.txt");
+
+    let shown = vault.preview().await.expect("the file must open");
+    let saved = vault
+        .save(&destination)
+        .await
+        .expect("the file must be saved");
+
+    assert!(shown == contents, "the window shows something else");
+    assert_eq!(saved.file_name, "report.txt");
+    let on_disk = std::fs::read(&destination).expect("the saved file must be readable");
+    assert!(on_disk == contents, "something else was saved");
+    assert_eq!(names_in(directory.path()), ["report.txt"]);
+    vault.finish().await;
+}
+
+/// The file is first written under another name. That must not be the name of a file that the user has.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_save_received_file_next_to_a_tmp_file_keeps_it() {
+    let vault = VaultWithReceivedFile::new("photo.txt", b"the shared file").await;
+    let directory = temp_dir();
+    let own_file = directory.path().join("photo.tmp");
+    std::fs::write(&own_file, b"a file of the user").expect("the file must be saved");
+
+    let destination = directory.path().join("photo.txt");
+    vault
+        .save(&destination)
+        .await
+        .expect("the file must be saved");
+
+    assert_eq!(names_in(directory.path()), ["photo.tmp", "photo.txt"]);
+    assert_eq!(std::fs::read(&own_file).unwrap(), b"a file of the user");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"the shared file");
+    vault.finish().await;
+}
+
+/// Checks that the file can't be opened or saved, and that saving it keeps the file that has its name.
+async fn assert_refused(vault: &VaultWithReceivedFile, expected: &IpcError, why: &str) {
+    let expected = format!("{expected:?}");
+    let directory = temp_dir();
+    let destination = directory.path().join("report.txt");
+    std::fs::write(&destination, b"an older report").expect("the file must be saved");
+
+    let opened = vault.preview().await.expect_err(why);
+    let saved = vault.save(&destination).await.expect_err(why);
+
+    assert_eq!(format!("{opened:?}"), expected, "{why}");
+    assert_eq!(format!("{saved:?}"), expected, "{why}");
+    assert_eq!(names_in(directory.path()), ["report.txt"], "{why}");
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        b"an older report",
+        "{why}"
+    );
+}
+
+/// A share package has no checksums, so the encryption must find every change. The first chunks can already
+/// be written then, and nothing of them may stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_damaged_received_file_is_refused_and_leaves_nothing() {
+    let vault = VaultWithReceivedFile::new("report.txt", &contents_of_several_chunks()).await;
+    let chunks = vault.chunks_in_cloud().await;
+    let [first, second, last] = chunks.as_slice() else {
+        panic!("the file must have three chunks: {chunks:?}");
+    };
+    let directory = temp_dir();
+    let path = directory.path().join("chunk");
+    let refused = IpcError::InternalError("Decryption failed".into());
+
+    vault.cloud.download_blob(last, &path).await.unwrap();
+    let intact = std::fs::read(&path).unwrap();
+    let mut changed = intact.clone();
+    changed[1000] ^= 1;
+    for (bytes, why) in [
+        (changed.as_slice(), "one bit was changed"),
+        (&intact[..intact.len() - 1], "the end is missing"),
+        (&[], "it is empty"),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        vault.cloud.upload_blob(&path, last).await.unwrap();
+        assert_refused(&vault, &refused, why).await;
+    }
+
+    std::fs::write(&path, &intact).unwrap();
+    vault.cloud.upload_blob(&path, last).await.unwrap();
+    vault.preview().await.expect("the intact file must open");
+
+    vault.cloud.download_blob(first, &path).await.unwrap();
+    vault.cloud.upload_blob(&path, second).await.unwrap();
+    assert_refused(&vault, &refused, "a chunk is in the wrong place").await;
+    vault.finish().await;
+}
+
+/// The sizes come from the sender, and decide how much memory is used. So they are checked before
+/// anything is fetched.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_received_file_with_wrong_sizes_is_refused_before_it_is_fetched() {
+    let contents = contents_of_several_chunks();
+    let vault = VaultWithReceivedFile::new("report.txt", &contents).await;
+    // Fetching something would now give another error.
+    for chunk in vault.chunks_in_cloud().await {
+        vault.cloud.delete_for_good(&chunk).await.unwrap();
+    }
+    let refused = IpcError::InvalidInput("Share package is malformed".into());
+
+    for (chunk_size, file_size, why) in [
+        (0, contents.len(), "chunks can't be empty"),
+        (1, contents.len(), "chunks can't be this small"),
+        (
+            u32::MAX as usize,
+            contents.len(),
+            "chunks can't be this big",
+        ),
+        (
+            TEST_CHUNK_SIZE_BYTES as usize,
+            1,
+            "there are too many chunks",
+        ),
+        (
+            TEST_CHUNK_SIZE_BYTES as usize,
+            contents.len() * 2,
+            "there are too few chunks",
+        ),
+    ] {
+        vault
+            .change_share(&format!(
+                "chunk_size = {chunk_size}, \
+                 cloud_endpoint = json_set(cloud_endpoint, '$._file_size', {file_size})"
+            ))
+            .await;
+        assert_refused(&vault, &refused, why).await;
+    }
+    vault.finish().await;
+}
+
+/// Verifies that an expired share can't be opened or saved, and that a large file can only be saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_expired_and_large_received_files_are_refused() {
+    let vault = VaultWithReceivedFile::new("report.txt", b"the shared file").await;
+
+    let too_large = 50 * 1024 * 1024 + 1;
+    vault
+        .change_share(&format!(
+            "cloud_endpoint = json_set(cloud_endpoint, '$._file_size', {too_large})"
+        ))
+        .await;
+    let opened = vault.preview().await;
+    assert!(
+        matches!(&opened, Err(IpcError::InvalidInput(message)) if message.contains("50 MiB")),
+        "{opened:?}"
+    );
+
+    vault.change_share("expires_at = 1").await;
+    let expired =
+        IpcError::InvalidInput("Share has expired — contact sender for renewed access".into());
+    assert_refused(&vault, &expired, "it has expired").await;
+    vault.finish().await;
+}
+
+/// Decrypting a large file and sending the receipt can take minutes. "Pull latest" can't replace the database
+/// as long as something has it open, so only the download may use it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_save_received_file_releases_the_database_after_the_download() {
+    let vault = VaultWithReceivedFile::new("report.txt", b"the shared file").await;
+    let state = vault.app.state::<AppState>();
+    let store = state.session_manager.get_metadata_store().await.unwrap();
+    let users_before = Arc::strong_count(&store);
+    let users_at_each_step = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progress = Channel::new({
+        let users_at_each_step = users_at_each_step.clone();
+        let store = Arc::downgrade(&store);
+        move |message| {
+            // The first is sent when the file is downloaded, and the second just before the receipt.
+            for step in ["Decrypting file", "Download complete"] {
+                if format!("{message:?}").contains(step) {
+                    let users = store.strong_count();
+                    users_at_each_step.lock().unwrap().push((step, users));
+                }
+            }
+            Ok(())
+        }
+    });
+
+    let directory = temp_dir();
+    let destination = directory.path().join("report.txt");
+    download_received_share(
+        vault.share_id.clone(),
+        destination.to_str().unwrap().to_owned(),
+        progress,
+        vault.app.state(),
+    )
+    .await
+    .expect("the file must be saved");
+
+    assert_eq!(
+        *users_at_each_step.lock().unwrap(),
+        [
+            ("Decrypting file", users_before),
+            ("Download complete", users_before)
+        ]
+    );
+    drop(store);
+    vault.finish().await;
 }
