@@ -1,0 +1,37 @@
+name: Set up the frontend build
+description: >-
+  Install what the app's window needs to build, and the Tauri CLI, which builds the whole app.
+  Run setup-rust first. Shared by the CI and the release, so both use the same versions.
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node with npm cache
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        # WebdriverIO 10, which runs the e2e tests, needs at least 22.23.4.
+        node-version: "^22.23.4"
+        cache: npm
+        cache-dependency-path: |
+          package-lock.json
+          src-tauri/tests/e2e/package-lock.json
+
+    - name: Install npm dependencies (Tailwind CSS)
+      shell: bash
+      run: npm ci
+
+    - name: Add the WebAssembly target
+      shell: bash
+      run: rustup target add wasm32-unknown-unknown
+
+    - name: Download Trunk, wasm-bindgen and the Tauri CLI
+      shell: bash
+      run: node scripts/download-tools.js trunk wasm-bindgen tauri-cli
+
+    # If Trunk can't use a tool from the step above, it downloads one itself and doesn't check it. Offline, it
+    # stops instead. Cargo is then offline too while Trunk uses it, so it needs all packages before.
+    - name: Keep Trunk from downloading tools
+      shell: bash
+      run: |
+        cargo fetch --locked
+        echo "TRUNK_OFFLINE=true" >> "$GITHUB_ENV"

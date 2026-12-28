@@ -84,7 +84,7 @@ Tauri requires several system libraries. Install them first:
 ```bash
 sudo apt update
 sudo apt install -y \
-  build-essential curl git \
+  build-essential curl git unzip \
   libssl-dev pkg-config \
   libgtk-3-dev libwebkit2gtk-4.1-dev \
   libayatana-appindicator3-dev librsvg2-dev \
@@ -131,41 +131,32 @@ Populates `node_modules/` with `tailwindcss` and `@tailwindcss/cli`. Required be
 ## Rclone sidecar binaries
 
 Arx Runa bundles rclone as a Tauri sidecar for cloud transport. The binaries are **not included
-in git** (too large). You must download and place them in `src-tauri/bin/` before building.
+in git** (too large), and the build stops without them. Download the one for your computer:
 
-### Download and rename
-
-Go to [rclone.org/downloads](https://rclone.org/downloads/) and download the archive for your
-platform. You only need the one for your own computer.
-
-| Platform | Archive to download | Required filename in `src-tauri/bin/` |
-|---|---|---|
-| Windows x64 | `rclone-*-windows-amd64.zip` | `rclone-x86_64-pc-windows-msvc.exe` |
-| Linux x64 | `rclone-*-linux-amd64.zip` | `rclone-x86_64-unknown-linux-gnu` |
-| Linux ARM64 | `rclone-*-linux-arm64.zip` | `rclone-aarch64-unknown-linux-gnu` |
-| macOS x64 | `rclone-*-osx-amd64.zip` | `rclone-x86_64-apple-darwin` |
-| macOS Apple Silicon | `rclone-*-osx-arm64.zip` | `rclone-aarch64-apple-darwin` |
-
-The filename **must match exactly** — Tauri's sidecar loader resolves binaries by target triple.
-
-### Windows
-
-This downloads the same version as the releases use (`RCLONE_VERSION` in `release.yml`) and puts it in place:
-
-```powershell
-$ver = "v1.76.1"
-Invoke-WebRequest "https://github.com/rclone/rclone/releases/download/$ver/rclone-$ver-windows-amd64.zip" -OutFile rclone.zip
-Expand-Archive rclone.zip -DestinationPath rclone-tmp
-Copy-Item (Get-ChildItem rclone-tmp -Recurse -Filter rclone.exe | Select-Object -First 1).FullName src-tauri\bin\rclone-x86_64-pc-windows-msvc.exe
-Remove-Item rclone.zip, rclone-tmp -Recurse
-```
-
-### macOS / Linux
-
-After copying, mark the binary executable:
 ```bash
-chmod +x src-tauri/bin/rclone-*
+node scripts/download-tools.js rclone
 ```
+
+It puts rclone in `src-tauri/bin/`, with the name that Tauri expects. The CI and the releases use the
+same script, so all of them have the same version. Some tests use this rclone, and they fail if it is
+another version than the one in `scripts/tools.json`. If that happens after a `git pull`, run the script again.
+
+### Updating a build tool
+
+The versions of rclone, Trunk and the Tauri CLI for the CI and the releases are in `scripts/tools.json`,
+with a SHA-256 checksum for each download. A download with another checksum is refused.
+
+1. Change the version and its checksums. They are in the tool's release on GitHub, for rclone in the
+   file `SHA256SUMS`.
+2. For rclone, run the script, the normal tests and the [tests on the real clouds](#cloud-integration-tests-envtest).
+3. Check that the CI passes on all three systems. It makes a release build with the same tools.
+
+`wasm-bindgen`, which Trunk needs, is also in that file, but only with its checksums: its version comes from
+`Cargo.lock`. If an update of `Cargo.lock` changes it, the CI stops until the new checksums are there. They
+are in its release on GitHub, in the files that end with `.sha256sum`. In the CI and the releases, Trunk runs
+offline, so it can't download a tool that isn't in `scripts/tools.json`.
+
+The version of Rust is in `.github/actions/setup-rust/action.yml`.
 
 ### How the binary is located at runtime
 
@@ -212,9 +203,7 @@ export $(grep -v '^#' .env.test | xargs)
 cargo test -p arx-runa-tauri real_cloud -- --ignored
 ```
 
-They take about a minute, and use the rclone in `src-tauri/bin`. The output shows its
-version. Compare it with `RCLONE_VERSION` in `release.yml`: with another version, the tests don't
-show how the released app behaves.
+They take about a minute, and use the rclone in `src-tauri/bin`, which is the version of the releases.
 
 ### Backblaze B2
 
@@ -278,9 +267,6 @@ cargo test --workspace
 
 # Backend tests only
 cargo test -p arx-runa-tauri
-
-# The test of uploads and downloads with a local folder as the cloud (needs rclone on the PATH)
-cargo test -p arx-runa-tauri --test rclone_integration -- --ignored
 
 # Lint
 cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -611,7 +597,7 @@ curl -sL https://github.com/salgaard/arx-runa-releases/releases/latest/download/
 
 ### CI action pinning
 
-All GitHub Actions across `.github/workflows/` are pinned to commit SHAs (with a trailing
+All GitHub Actions across `.github/workflows/` and `.github/actions/` are pinned to commit SHAs (with a trailing
 `# version` comment) so a mutable tag can't silently swap the code that runs with repo secrets —
 the secret-bearing `release.yml` and the credential-bearing `mirror.yml` in particular.
 `.github/dependabot.yml` opens weekly grouped PRs to bump these SHAs; review and merge to adopt a

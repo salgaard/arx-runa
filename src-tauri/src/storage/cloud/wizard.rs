@@ -1072,7 +1072,7 @@ mod tests {
     use crate::storage::CloudTransportError;
     use crate::storage::cloud::destination_session::list_destination_sessions;
     use crate::storage::sqlcipher::SqlCipherMetadataStore;
-    use crate::tests::scenarios_real_cloud::bundled_rclone_if_present;
+    use crate::tests::bundled_rclone::bundled_rclone;
 
     #[test]
     fn test_decide_answer_config_is_local_uses_default_str_true() {
@@ -1129,13 +1129,9 @@ mod tests {
     }
 
     /// Runs the bundled rclone, because a new version can start with another question.
-    /// Does nothing where rclone isn't in `src-tauri/bin`.
     #[tokio::test]
     async fn test_bundled_rclone_goes_straight_to_the_browser_step() {
-        let Some(rclone) = bundled_rclone_if_present().await else {
-            return;
-        };
-
+        let rclone = bundled_rclone();
         let google = OAuthProvider::GoogleDrive(GoogleClient::new(CLIENT_ID, "GOCSPX-a").unwrap());
         for provider in [google, OAuthProvider::OneDrive] {
             let folder = tempdir().unwrap();

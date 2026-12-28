@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 115.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 116.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -71,12 +71,12 @@ The most important issues are first, both the groups and the issues in each grou
 | 76 | Inside a folder, the path shows an ID instead of the folder's name | Tested | Small |
 | 107 | Nothing says that a login can't delete old lists | Read | Small |
 | 98 | Sharing from Backblaze B2 needs a key for the whole account | Read | Small |
-| 106 | On GitHub, no test runs the real rclone | Read | Small |
 
 ### Small or rare
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
+| 115 | The code of the window isn't optimized, also in the releases | Partly tested | Small |
 | 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
 | 114 | A shared file can't be opened while it is downloaded | Read | Small |
 | 8 | Key files aren't detected on macOS | Read | Medium |
@@ -670,7 +670,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **What it is:** the first step of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). It shows on real clouds what the simulation (`src-tauri/tests/sync-simulation/sync_simulation.py`) can only assume. Issues 94 and 95 must wait for it.
 
-**What it tests**, on Google Drive and OneDrive, with the rclone version of the releases (`RCLONE_VERSION` in `release.yml`):
+**What it tests**, on Google Drive and OneDrive, with the rclone version of the releases (`scripts/tools.json`):
 
 1. Two devices sync at the same moment for several minutes, are stopped at random, and change the password. The checks are the same as in the simulation.
 2. How long it takes until a new file is listed, measured a few hundred times. Rule K8 needs that number. Until it is known, the waiting time is one hour.
@@ -793,22 +793,6 @@ The same happens if the user has moved the vault's folder to another drive and p
 **Suggested fix:** give the key as `x'…'` with 64 hexadecimal digits, which SQLCipher uses as it is. The text is as secret as the key, so wipe it afterwards. This changes the format: databases from before the change don't open any more, also not the copies in the cloud. Then `use_fast_key_derivation`, which the tests use now, can go.
 
 **How to test:** the existing tests must pass without `use_fast_key_derivation`, and just as fast.
-
-### 106. On GitHub, no test runs the real rclone
-
-**What happens:** three tests need the real rclone, but no login. On GitHub, none of them tests anything:
-
-- `test_bundled_rclone_goes_straight_to_the_browser_step` (`src-tauri/src/storage/cloud/wizard.rs`) says "ok" there. It must find out if a new version of rclone asks other questions when you connect Google Drive or OneDrive.
-- `test_bundled_rclone_only_downloads_files_up_to_the_limit` (`src-tauri/src/storage/cloud/rclone.rs`) says "ok" there. It must find out if a new version of rclone treats shared files in another way.
-- `src-tauri/tests/rclone_integration.rs` is shown as "ignored". It uploads, lists, downloads and deletes files in a local folder.
-
-On a developer's computer, the first two run with the rclone in `src-tauri/bin`, which can be another version than the one in the releases. That matters: in December 2026, the first version of a limit for shared files worked with rclone 1.76.1, but with 1.73.5, which the releases had then, no shared file could have been opened. It was only found by trying 1.73.5 by hand.
-
-**Why:** the CI puts an empty file in the place of rclone (`.github/actions/setup-rust-ci/action.yml`), and the first two tests return when they find one.
-
-**Suggested fix:** let the CI download the rclone of the releases, and keep it in the cache as `release.yml` does. Keep the version in one place, for both. Then the tests can always run, with the rclone in `src-tauri/bin`, and fail if it isn't there.
-
-**How to test:** all three tests must run on GitHub on all three systems, and fail with an empty file in the place of rclone.
 
 ### 107. Nothing says that a login can't delete old lists
 
@@ -1001,6 +985,18 @@ If a key file change, or a recovery with a new key file, fails after the new key
 **Suggested fix:** give each download a folder of its own with a random name, which is deleted when it is dropped. Leftovers from a crash must be deleted too, for example when the vault is opened.
 
 **How to test:** open and save the same shared file at the same time, with a mock cloud that lets one of them wait. Both must work, and nothing may be left in `staging`.
+
+### 115. The code of the window isn't optimized, also in the releases
+
+**What happens:** the installed app has the slow, large kind of code for its window that is meant for developers. The installer is larger than needed, and the window probably starts and reacts more slowly.
+
+**Why:** `beforeBuildCommand` in `src-tauri/tauri.conf.json` runs `trunk build` without `--release`. The backend isn't affected.
+
+**Tested:** the code of the window is 100 MB, and about 8 MB if it is optimized. It is compressed in the app, so the app itself shrinks by less than that. How much faster the window gets wasn't measured.
+
+**Suggested fix:** use `trunk build --release`, but keep the quick build for the e2e tests and `run-app`, which use the same setting. `index.html` asks for `wasm-opt`, which Trunk only downloads for an optimized build. Add it to `scripts/download-tools.js`, so it is checked like the other tools. Without that the CI stops, because Trunk is offline there.
+
+**How to test:** the `.wasm` file in `dist` is about 10 MB or smaller, and the e2e tests pass with `E2E_RELEASE=1`.
 
 ## Ideas for later
 

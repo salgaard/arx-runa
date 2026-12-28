@@ -41,8 +41,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Rust CI environment
-        uses: ./.github/actions/setup-rust-ci
+      - name: Set up the Rust build
+        uses: ./.github/actions/setup-rust
         with:
           components: clippy, rustfmt
 
@@ -69,8 +69,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Rust CI environment
-        uses: ./.github/actions/setup-rust-ci
+      - name: Set up the Rust build
+        uses: ./.github/actions/setup-rust
+
+      - name: Test the script that downloads the build tools
+        run: node --test scripts/download-tools.test.js
 
       # Without the benchmarks, which test nothing. Clippy checks that they compile.
       - name: Run tests
@@ -80,7 +83,8 @@ jobs:
           TEMP: ${{ runner.temp }}
         run: cargo test --workspace --tests --all-features
 
-  # On Linux, the e2e job already makes a release build.
+  # With the same tools as the release, so a version that doesn't work is found before a tag is pushed.
+  # On Linux, the e2e job already makes this build.
   release-build:
     name: Release build (${{ matrix.platform }})
     runs-on: ${{ matrix.platform }}
@@ -93,11 +97,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Rust CI environment
-        uses: ./.github/actions/setup-rust-ci
+      - name: Set up the Rust build
+        uses: ./.github/actions/setup-rust
+
+      - name: Set up the frontend build
+        uses: ./.github/actions/setup-frontend
 
       - name: Release build
-        run: cargo build -p arx-runa-tauri --release
+        run: cargo tauri build --no-bundle
 
   e2e:
     name: e2e (${{ matrix.platform }})
@@ -112,11 +119,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Rust CI environment
-        uses: ./.github/actions/setup-rust-ci
+      - name: Set up the Rust build
+        uses: ./.github/actions/setup-rust
         with:
-          targets: wasm32-unknown-unknown
           linux-packages: xvfb webkit2gtk-driver
+
+      - name: Set up the frontend build
+        uses: ./.github/actions/setup-frontend
 
       - name: Update WebView2 runtime to match runner's msedgedriver (Windows)
         if: runner.os == 'Windows'
@@ -130,44 +139,8 @@ jobs:
           Start-Process -FilePath $bootstrapper -ArgumentList "/silent /install" -Wait
           Write-Host "WebView2 updated. Using pre-installed msedgedriver from PATH."
 
-      # Ready-made programs instead of compiling them, which took 10 minutes.
-      # To update one, change the version and the checksum from its GitHub release.
-      - name: Install Trunk and tauri-cli (Linux)
-        if: runner.os == 'Linux'
-        env:
-          TRUNK_VERSION: v0.22.3
-          TRUNK_SHA256: 755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797
-          TAURI_CLI_VERSION: v2.13.1
-          TAURI_CLI_SHA256: a7ce5f42f83c7c6d943b64497969a36d496ca7a10f5be1c4e231e4c29684a245
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL -o trunk.tgz "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
-          curl -fsSL -o tauri-cli.tgz "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-${TAURI_CLI_VERSION}/cargo-tauri-x86_64-unknown-linux-gnu.tgz"
-          printf '%s  %s\n' "$TRUNK_SHA256" trunk.tgz "$TAURI_CLI_SHA256" tauri-cli.tgz | sha256sum --check --strict
-          tar -xzf trunk.tgz -C "$HOME/.cargo/bin" trunk
-          tar -xzf tauri-cli.tgz -C "$HOME/.cargo/bin" cargo-tauri
-
-      - name: Install Trunk and tauri-cli (other systems)
-        if: runner.os != 'Linux'
-        run: |
-          cargo install trunk --locked
-          cargo install tauri-cli --locked
-
       - name: Install tauri-driver
         run: cargo install tauri-driver --locked
-
-      - name: Set up Node with npm cache
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          # WebdriverIO 10 needs at least 22.23.4.
-          node-version: "^22.23.4"
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            src-tauri/tests/e2e/package-lock.json
-
-      - name: Install root npm dependencies (Tailwind CSS)
-        run: npm ci
 
       - name: Install e2e npm dependencies
         run: npm ci
