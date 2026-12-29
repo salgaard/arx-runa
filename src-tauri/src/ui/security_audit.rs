@@ -601,7 +601,7 @@ mod security_audit {
     ///
     /// These commands drive the `ProgressModal` in the frontend. If a command loses its
     /// `Channel` parameter (e.g., during a signature refactor), the frontend channel will
-    /// silently never receive updates and the modal will hang open indefinitely.
+    /// silently never receive updates and the modal will only say "Preparing…".
     #[test]
     fn test_progress_channel_wired_in_auth_slow_commands() {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -624,7 +624,7 @@ mod security_audit {
     /// Verifies that `download_received_share` accepts a `Channel<ProgressUpdate>` parameter.
     ///
     /// Without it the frontend ProgressModal for received-share downloads will never
-    /// receive progress events and the modal will never auto-close.
+    /// receive progress events and will only say "Preparing…".
     #[test]
     fn test_progress_channel_wired_in_download_received_share() {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");

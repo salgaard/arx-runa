@@ -41,6 +41,9 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 
 **Fixed: other problems**
 
+- The window with the progress could stay open and cover the whole app, so that you couldn't even lock the vault. That happened when you added or saved an empty file, when a file couldn't be added or saved, and when you added a small file to a vault that packs small files together.
+- Text files were shown wrong when you opened them, if they had letters such as `å` or `é`. The files themselves were always right.
+- Files that you dropped on the window while others were still being added could be ignored without a word. A message now says that they weren't added.
 - A vault could be created without choosing where to store it, and then nothing could be synced. The form now says what is missing. If you have such a vault, a sync tells you how to add a storage.
 - In a vault with a key file, you couldn't change the password or the key file, or set up a recovery phrase, because Settings didn't ask for the key file.
 - A locked vault could still say that it would lock in a minute.

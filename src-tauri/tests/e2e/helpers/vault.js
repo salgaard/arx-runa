@@ -11,9 +11,20 @@ const TEST_VAULT_PASSWORD = "e2e-test-password-arx-runa-2026";
 const TEST_VAULT_NAME = "e2e-test-vault";
 const LOADING_STATE_VAULT_NAME = "loading-state-test-vault";
 const KEY_FILE_VAULT_NAME = "key-file-test-vault";
+const FILES_VAULT_NAME = "files-test-vault";
+const TEST_VAULT_NAMES = [TEST_VAULT_NAME, LOADING_STATE_VAULT_NAME, KEY_FILE_VAULT_NAME, FILES_VAULT_NAME];
 
-// The storage folders of the test vaults.
+// The storage folders of the test vaults, and the folders from `createTestFolder`.
 const storageRoot = path.join(testDataDirectory ?? os.tmpdir(), "arx-runa-e2e-storage");
+
+/**
+ * Makes an empty folder for the files of a test, and returns it. It is removed after the run, together with
+ * the test vaults.
+ */
+function createTestFolder() {
+  fs.mkdirSync(storageRoot, { recursive: true });
+  return fs.mkdtempSync(path.join(storageRoot, "files-"));
+}
 
 /**
  * Dismisses the demo-warning modal that opens on every app launch.
@@ -293,7 +304,7 @@ function cleanupTestVaults() {
     if (!fs.existsSync(headerPath)) continue;
     try {
       const header = JSON.parse(fs.readFileSync(headerPath, "utf8"));
-      if ([TEST_VAULT_NAME, LOADING_STATE_VAULT_NAME, KEY_FILE_VAULT_NAME].includes(header.name)) {
+      if (TEST_VAULT_NAMES.includes(header.name)) {
         fs.rmSync(vaultDir, { recursive: true, force: true });
         console.log(`[e2e cleanup] Removed test vault: ${vaultDir}`);
         removed++;
@@ -315,6 +326,8 @@ module.exports = {
   TEST_VAULT_PASSWORD,
   LOADING_STATE_VAULT_NAME,
   KEY_FILE_VAULT_NAME,
+  FILES_VAULT_NAME,
+  createTestFolder,
   chooseStorageFolder,
   createAndUnlockVault,
   unlockExistingVault,

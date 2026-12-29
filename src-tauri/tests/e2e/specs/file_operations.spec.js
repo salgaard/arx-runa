@@ -1,9 +1,5 @@
-// File operations e2e tests: verify the vault file browser behaves correctly
-// for upload-related UI state and adversarial authentication scenarios.
-//
-// Note: actual encrypt/decrypt round-trip correctness is covered by the Rust
-// integration tests in tests/integration_cloud_sync.rs. These tests focus on
-// the UI layer — what the user sees — rather than the cryptographic pipeline.
+// The list of files is only there while the vault is unlocked, and a wrong password doesn't unlock it.
+// files.spec.js has the tests that add, open, save and delete files.
 
 const assert = require("assert");
 const {

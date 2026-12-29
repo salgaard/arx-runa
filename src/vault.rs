@@ -4,6 +4,8 @@
 //! All components read vault state via `use_vault()` and trigger navigation via
 //! `use_vault_actions()` from the `VaultProvider` context.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -11,18 +13,17 @@ use crate::components::{Button, Modal, Spinner, use_toast};
 use crate::dialog::{open_file_dialog, open_save_dialog};
 use crate::drag_drop::on_file_drop;
 use crate::error::IpcError;
-use crate::invoke::{invoke_command, invoke_command_with_channel};
-use crate::ipc_channel::IpcChannel;
+use crate::invoke::invoke_command;
 use crate::ipc_types::{
     ComposeEmailWithAttachmentRequest, CreateVaultDirectoryRequest, DeleteDirectoryRequest,
     DeleteFileRequest, DestinationEntry, DownloadFileRequest, FileContentResponse, FileEntry,
     GetFileContentRequest, ListLocalDirectoryRequest, LocalEntry, PrefetchVideoRequest,
-    ProgressUpdate, RevealInExplorerRequest, ShareResponse, StatLocalPathRequest,
-    UploadFileRequest, UploadFileResponse,
+    RevealInExplorerRequest, ShareResponse, StatLocalPathRequest, UploadFileRequest,
+    UploadFileResponse,
 };
 use crate::shares::ShareModal;
 use crate::state::{SessionState, VaultActions, use_session, use_vault, use_vault_actions};
-use crate::transfer::ProgressModal;
+use crate::transfer::{CommandProgress, ProgressModal};
 
 // ─── Preview type detection ──────────────────────────────────────────────────
 
@@ -113,20 +114,18 @@ pub fn join_vault_path(current_path: &str, entry_name: &str) -> String {
     }
 }
 
-// ─── Base64 decoding ─────────────────────────────────────────────────────────
+// ─── Text of a file ──────────────────────────────────────────────────────────
 
-/// Decodes a base64 string to bytes using JavaScript's atob.
-fn base64_decode(encoded: &str) -> Option<Vec<u8>> {
-    use wasm_bindgen::prelude::*;
-
-    #[wasm_bindgen]
-    extern "C" {
-        #[wasm_bindgen(js_name = atob)]
-        fn atob_js(s: &str) -> String;
-    }
-
-    let decoded_str = atob_js(encoded);
-    Some(decoded_str.into_bytes())
+/// Returns the text of a file for the viewer, or `None` if `data_base64` isn't base64.
+///
+/// Text that isn't UTF-8 is read as Latin-1, an older encoding that has a character for every byte. So something
+/// is always shown, and it is right for most old files in Western European languages.
+fn text_of_file(data_base64: &str) -> Option<String> {
+    let bytes = STANDARD.decode(data_base64).ok()?;
+    Some(
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| error.as_bytes().iter().copied().map(char::from).collect()),
+    )
 }
 
 // ─── ContentViewerModal ──────────────────────────────────────────────────────
@@ -149,7 +148,7 @@ pub fn ContentViewerModal(
             open=is_open
             on_close=move || content.set(None)
         >
-            <div class="w-full max-w-3xl max-h-[80vh] flex flex-col">
+            <div class="w-full max-w-3xl max-h-[80vh] flex flex-col" data-testid="file-viewer">
                 <div class="flex items-center justify-between mb-4">
                     <h2 class="text-lg text-bone truncate">{filename.clone()}</h2>
                     <button
@@ -166,10 +165,7 @@ pub fn ContentViewerModal(
                             <div class="flex-1 overflow-auto bg-surface-overlay rounded p-4">
                                 <pre class="text-text-secondary text-sm font-mono whitespace-pre-wrap break-words">
                                     {move || {
-                                        content.get().and_then(|fc| {
-                                            let decoded = base64_decode(&fc.data_base64)?;
-                                            String::from_utf8(decoded).ok()
-                                        })
+                                        content.read().as_ref().and_then(|file| text_of_file(&file.data_base64))
                                     }}
                                 </pre>
                             </div>
@@ -303,10 +299,8 @@ pub fn FileItem(
     let share_result = RwSignal::new(None::<ShareResponse>);
     let file_content = RwSignal::new(None::<FileContentResponse>);
     let video_url = RwSignal::new(None::<String>);
-    let (preview_progress_channel, set_preview_progress_channel) =
-        signal::<Option<IpcChannel<ProgressUpdate>>>(None);
-    let (download_progress_channel, set_download_progress_channel) =
-        signal::<Option<IpcChannel<ProgressUpdate>>>(None);
+    let preview_progress = CommandProgress::new();
+    let download_progress = CommandProgress::new();
     let (delete_error, set_delete_error) = signal::<Option<String>>(None);
 
     let file_name = entry.name.clone();
@@ -323,7 +317,10 @@ pub fn FileItem(
 
     view! {
         <>
-            <div class="flex items-center gap-4 px-3 py-3 rounded hover:bg-surface-overlay">
+            <div
+                class="flex items-center gap-4 px-3 py-3 rounded hover:bg-surface-overlay"
+                data-testid="file-row"
+            >
                 <span class="text-rune w-6 text-xl text-center">
                     {if is_dir { "📁" } else { "📄" }}
                 </span>
@@ -348,31 +345,20 @@ pub fn FileItem(
                         }
                         if is_video {
                             let file_id = entry_clone.id.clone();
-                            let channel = IpcChannel::<ProgressUpdate>::new();
-                            set_preview_progress_channel.set(Some(channel.clone()));
                             spawn_local(async move {
                                 let req = PrefetchVideoRequest {
                                     file_id: file_id.clone(),
                                 };
-                                match invoke_command_with_channel::<
-                                    PrefetchVideoRequest,
-                                    String,
-                                >(
-                                    "prefetch_video",
-                                    &req,
-                                    "progress",
-                                    channel.inner(),
-                                )
-                                .await
+                                match preview_progress
+                                    .invoke::<PrefetchVideoRequest, String>("prefetch_video", &req)
+                                    .await
                                 {
                                     Ok(base_url) => {
-                                        set_preview_progress_channel.set(None);
                                         video_url.set(Some(format!(
                                             "{base_url}/view/{file_id}"
                                         )));
                                     }
                                     Err(err) => {
-                                        set_preview_progress_channel.set(None);
                                         leptos::logging::error!(
                                             "Failed to prefetch video: {}",
                                             err.message
@@ -383,29 +369,19 @@ pub fn FileItem(
                             });
                         } else if file_size_allows_preview(entry_clone.size_bytes) {
                             let entry = entry_clone.clone();
-                            let channel = IpcChannel::<ProgressUpdate>::new();
-                            set_preview_progress_channel.set(Some(channel.clone()));
                             spawn_local(async move {
                                 let req = GetFileContentRequest {
                                     file_id: entry.id.clone(),
                                 };
-                                match invoke_command_with_channel::<
-                                    GetFileContentRequest,
-                                    FileContentResponse,
-                                >(
-                                    "get_file_content",
-                                    &req,
-                                    "progress",
-                                    channel.inner(),
-                                )
-                                .await
+                                match preview_progress
+                                    .invoke::<GetFileContentRequest, FileContentResponse>(
+                                        "get_file_content",
+                                        &req,
+                                    )
+                                    .await
                                 {
-                                    Ok(content) => {
-                                        set_preview_progress_channel.set(None);
-                                        file_content.set(Some(content));
-                                    }
+                                    Ok(content) => file_content.set(Some(content)),
                                     Err(err) => {
-                                        set_preview_progress_channel.set(None);
                                         leptos::logging::error!(
                                             "Failed to fetch file content: {}",
                                             err.message
@@ -642,31 +618,20 @@ pub fn FileItem(
                                     set_show_download_warn.set(false);
                                     let entry = entry_stored.get_value();
                                     let actions = actions;
-                                    let set_download_progress_channel = set_download_progress_channel;
                                     leptos::task::spawn_local(async move {
                                         let default_name = entry.name.clone();
                                         if let Some(dest_path) =
                                             open_save_dialog(Some(&default_name)).await
                                         {
-                                            let channel = IpcChannel::<ProgressUpdate>::new();
-                                            set_download_progress_channel.set(Some(channel.clone()));
                                             let req = DownloadFileRequest {
                                                 file_id: entry.id.clone(),
                                                 destination_path: dest_path,
                                             };
-                                            match invoke_command_with_channel::<
-                                                DownloadFileRequest,
-                                                (),
-                                            >(
-                                                "download_file",
-                                                &req,
-                                                "progress",
-                                                channel.inner(),
-                                            )
-                                            .await
+                                            if let Err(error) = download_progress
+                                                .invoke::<DownloadFileRequest, ()>("download_file", &req)
+                                                .await
                                             {
-                                                Ok(()) => {}
-                                                Err(err) => actions.set_error(err.message),
+                                                actions.set_error(error.message);
                                             }
                                         }
                                     });
@@ -679,41 +644,8 @@ pub fn FileItem(
                 </Modal>
             </Show>
 
-            // Download progress modal
-            <Show
-                when=move || download_progress_channel.get().is_some()
-                fallback=|| ()
-            >
-                {move || {
-                    download_progress_channel.get().map(|channel| {
-                        view! {
-                            <ProgressModal
-                                channel=channel
-                                title="Downloading file"
-                                on_close=move || set_download_progress_channel.set(None)
-                            />
-                        }
-                    })
-                }}
-            </Show>
-
-            // Preview loading progress modal
-            <Show
-                when=move || preview_progress_channel.get().is_some()
-                fallback=|| ()
-            >
-                {move || {
-                    preview_progress_channel.get().map(|channel| {
-                        view! {
-                            <ProgressModal
-                                channel=channel
-                                title="Loading file"
-                                on_close=move || set_preview_progress_channel.set(None)
-                            />
-                        }
-                    })
-                }}
-            </Show>
+            <ProgressModal progress=download_progress title="Downloading file" />
+            <ProgressModal progress=preview_progress title="Loading file" />
 
             // File content viewer modal (text / image)
             <ContentViewerModal
@@ -896,6 +828,10 @@ fn warn_about_kept_metadata(
 const UPLOAD_STOPPED_BY_LOCK: &str =
     "The vault was locked, so the upload was stopped. Add the missing files again.";
 
+/// The message for files that are dropped while others are still being uploaded.
+const DROP_NOT_ACCEPTED: &str = "The files that you just dropped weren't added, \
+     because others are still being added. Drop them again when that is done.";
+
 /// Tells the user why an upload has ended early.
 fn show_upload_error(vault_actions: VaultActions, error: IpcError) {
     if error.kind == "vaultLocked" {
@@ -906,13 +842,13 @@ fn show_upload_error(vault_actions: VaultActions, error: IpcError) {
     }
 }
 
-/// Uploads a single file to the vault and streams progress via `set_upload_channel`.
+/// Uploads a single file to the vault, and shows how far it is with `progress`.
 ///
 /// Adds the file's name to `photos_with_metadata` if its metadata couldn't be removed.
 async fn upload_one_file(
     source_path: String,
     vault_path: String,
-    set_upload_channel: WriteSignal<Option<IpcChannel<ProgressUpdate>>>,
+    progress: CommandProgress,
     photos_with_metadata: &mut Vec<String>,
 ) -> Result<(), IpcError> {
     let file_name = local_file_name(&source_path).to_owned();
@@ -920,15 +856,9 @@ async fn upload_one_file(
         source_path,
         vault_path,
     };
-    let channel = IpcChannel::<ProgressUpdate>::new();
-    set_upload_channel.set(Some(channel.clone()));
-    let response = invoke_command_with_channel::<UploadFileRequest, UploadFileResponse>(
-        "upload_file",
-        &req,
-        "progress",
-        channel.inner(),
-    )
-    .await?;
+    let response = progress
+        .invoke::<UploadFileRequest, UploadFileResponse>("upload_file", &req)
+        .await?;
     if response.metadata_kept {
         photos_with_metadata.push(file_name);
     }
@@ -944,7 +874,7 @@ async fn upload_directory(
     dir_path: String,
     dir_name: String,
     vault_parent_path: String,
-    set_upload_channel: WriteSignal<Option<IpcChannel<ProgressUpdate>>>,
+    progress: CommandProgress,
     photos_with_metadata: &mut Vec<String>,
 ) -> Result<(), IpcError> {
     // Build the vault path for the new directory node.
@@ -983,31 +913,25 @@ async fn upload_directory(
                 child.path,
                 child.name,
                 child_parent.clone(),
-                set_upload_channel,
+                progress,
                 photos_with_metadata,
             ))
             .await?;
         } else {
             let file_vault_path = format!("{}/{}", child_parent.trim_end_matches('/'), child.name);
-            upload_one_file(
-                child.path,
-                file_vault_path,
-                set_upload_channel,
-                photos_with_metadata,
-            )
-            .await?;
+            upload_one_file(child.path, file_vault_path, progress, photos_with_metadata).await?;
         }
     }
     Ok(())
 }
 
-/// Uploads dropped files and folders one at a time, so they don't race on `set_upload_channel`.
+/// Uploads dropped files and folders one at a time, because `progress` can only show one.
 ///
 /// Returns the first error encountered, if any.
 async fn upload_dropped_paths(
     paths: Vec<String>,
     current_path: &str,
-    set_upload_channel: WriteSignal<Option<IpcChannel<ProgressUpdate>>>,
+    progress: CommandProgress,
     photos_with_metadata: &mut Vec<String>,
 ) -> Result<(), IpcError> {
     for source_path in paths {
@@ -1023,7 +947,7 @@ async fn upload_dropped_paths(
                 source_path,
                 dir_name,
                 current_path.to_owned(),
-                set_upload_channel,
+                progress,
                 photos_with_metadata,
             )
             .await?;
@@ -1031,13 +955,7 @@ async fn upload_dropped_paths(
             let vault_path = join_vault_path(current_path, local_file_name(&source_path))
                 .trim_start_matches('/')
                 .to_owned();
-            upload_one_file(
-                source_path,
-                vault_path,
-                set_upload_channel,
-                photos_with_metadata,
-            )
-            .await?;
+            upload_one_file(source_path, vault_path, progress, photos_with_metadata).await?;
         }
     }
     Ok(())
@@ -1050,13 +968,15 @@ async fn upload_dropped_paths(
 /// the listener to be re-registered on each effect re-run; if the async Tauri
 /// unlisten promise had not yet resolved, the previous listener was never
 /// removed, leaving two active listeners that both triggered `upload_file`.
-/// Shows a progress modal for the most-recently-started upload.
+/// While the files of a drop are being uploaded, other drops aren't accepted, and a message says so.
 #[component]
 pub fn DropZone(children: Children) -> impl IntoView {
     let session = use_session();
     let vault = use_vault();
     let vault_actions = use_vault_actions();
-    let (upload_channel, set_upload_channel) = signal::<Option<IpcChannel<ProgressUpdate>>>(None);
+    let upload_progress = CommandProgress::new();
+    // Empty if nothing is being uploaded. `upload_progress` doesn't know that between two files.
+    let paths_being_uploaded = RwSignal::new(Vec::<String>::new());
 
     // Register the listener once in the component body (not inside Effect::new).
     // Effect::new can re-run if any tracked signal changes, and if the async
@@ -1066,12 +986,15 @@ pub fn DropZone(children: Children) -> impl IntoView {
     let unsub = on_file_drop(move |paths| {
         // If the component has been unmounted (user navigated away) the signals
         // are disposed; try_get_untracked() returns None in that case so we can
-        // bail out safely instead of panicking.  Also guards against a second
-        // listener or Tauri double-fire while an upload is already in progress.
-        let Some(in_flight) = upload_channel.try_get_untracked() else {
+        // bail out safely instead of panicking.
+        let Some(being_uploaded) = paths_being_uploaded.try_get_untracked() else {
             return;
         };
-        if in_flight.is_some() {
+        if !being_uploaded.is_empty() {
+            // The same drop can arrive twice, from a second listener or from Tauri.
+            if being_uploaded != paths {
+                use_toast().error(DROP_NOT_ACCEPTED);
+            }
             return;
         }
         let Some(vault_state) = vault.try_get_untracked() else {
@@ -1079,17 +1002,19 @@ pub fn DropZone(children: Children) -> impl IntoView {
         };
         let current_path = vault_state.current_path;
         let va = vault_actions;
+        // Before anything is waited for, because the second event comes at once.
+        paths_being_uploaded.set(paths.clone());
         leptos::task::spawn_local(async move {
             let vault_id = session.with_untracked(|session| session.vault_id.clone());
             let mut photos_with_metadata = Vec::new();
             let result = upload_dropped_paths(
                 paths,
                 &current_path,
-                set_upload_channel,
+                upload_progress,
                 &mut photos_with_metadata,
             )
             .await;
-            set_upload_channel.set(None);
+            paths_being_uploaded.set(Vec::new());
             warn_about_kept_metadata(session, vault_id, &photos_with_metadata);
             match result {
                 Ok(()) => va.navigate(current_path),
@@ -1104,19 +1029,7 @@ pub fn DropZone(children: Children) -> impl IntoView {
             <div class="relative w-full h-full">
                 {children()}
             </div>
-            <Show when=move || upload_channel.get().is_some() fallback=|| ()>
-                {move || {
-                    upload_channel.get().map(|ch| {
-                        view! {
-                            <ProgressModal
-                                channel=ch
-                                title="Uploading file"
-                                on_close=move || set_upload_channel.set(None)
-                            />
-                        }
-                    })
-                }}
-            </Show>
+            <ProgressModal progress=upload_progress title="Uploading file" />
         </>
     }
 }
@@ -1132,7 +1045,7 @@ pub fn UploadButton() -> impl IntoView {
     let vault = use_vault();
     let vault_actions = use_vault_actions();
     let (loading, set_loading) = signal(false);
-    let (upload_channel, set_upload_channel) = signal::<Option<IpcChannel<ProgressUpdate>>>(None);
+    let upload_progress = CommandProgress::new();
 
     let on_click = move |_| {
         let vault_actions = vault_actions;
@@ -1151,7 +1064,7 @@ pub fn UploadButton() -> impl IntoView {
             match upload_one_file(
                 source_path,
                 vault_path,
-                set_upload_channel,
+                upload_progress,
                 &mut photos_with_metadata,
             )
             .await
@@ -1167,19 +1080,7 @@ pub fn UploadButton() -> impl IntoView {
     view! {
         <>
             <Button loading=loading on_click=on_click>"Upload File"</Button>
-            <Show when=move || upload_channel.get().is_some() fallback=|| ()>
-                {move || {
-                    upload_channel.get().map(|ch| {
-                        view! {
-                            <ProgressModal
-                                channel=ch
-                                title="Uploading file"
-                                on_close=move || set_upload_channel.set(None)
-                            />
-                        }
-                    })
-                }}
-            </Show>
+            <ProgressModal progress=upload_progress title="Uploading file" />
         </>
     }
 }
@@ -1279,6 +1180,18 @@ mod tests {
             metadata_kept_message(&names(&["a.jpg", "b.png"])),
             "Location and camera data couldn't be removed from 2 photos. They were saved unchanged: a.jpg, b.png"
         );
+    }
+
+    #[test]
+    fn test_text_of_file_reads_utf_8_and_latin_1() {
+        let text_of = |bytes: &[u8]| text_of_file(&STANDARD.encode(bytes));
+        assert_eq!(
+            text_of("Blåbær 東京 🔑".as_bytes()).unwrap(),
+            "Blåbær 東京 🔑"
+        );
+        assert_eq!(text_of(b"Bl\xE5b\xE6r").unwrap(), "Blåbær");
+        assert_eq!(text_of(b"").unwrap(), "");
+        assert_eq!(text_of_file("not base64!"), None);
     }
 
     #[test]
