@@ -973,7 +973,7 @@ async fn test_save_received_file_releases_the_database_after_the_download() {
         let store = Arc::downgrade(&store);
         move |message| {
             // The first is sent when the file is downloaded, and the second just before the receipt.
-            for step in ["Decrypting file", "Download complete"] {
+            for step in ["Decrypting file", "Sending the receipt"] {
                 if format!("{message:?}").contains(step) {
                     let users = store.strong_count();
                     users_at_each_step.lock().unwrap().push((step, users));
@@ -998,7 +998,7 @@ async fn test_save_received_file_releases_the_database_after_the_download() {
         *users_at_each_step.lock().unwrap(),
         [
             ("Decrypting file", users_before),
-            ("Download complete", users_before)
+            ("Sending the receipt", users_before)
         ]
     );
     drop(store);

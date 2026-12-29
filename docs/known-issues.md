@@ -28,7 +28,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 **The order of the steps:** first what a later step needs, and what can still change a later step, such as a trial or a design review. So nothing is built twice. After that, the most important first.
 
-**A new issue** gets the next number, which is **142**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
+**A new issue** gets the next number, which is **145**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
 
 **When an issue is fixed**, delete its text and its place in the overview in the same pull request. Leave the other numbers as they are. If something is left, change the text to describe that. When a step is done, do the same for the issues in its third column: the ones that aren't solved get a place of their own.
 
@@ -40,10 +40,9 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 127` | No e2e test adds, opens, saves or deletes a file | 68 | Small |
 | `/fix-issue 139` | One rclone for each storage, with the login only in memory | 18, 60, 108 | Large |
 | `/fix-issue 140` | Delete many files at once, and say when a cloud wants the app to wait | 88, 128, 132 | Medium |
-| `/fix-issue 134` | One open vault, and one way to lock it | 58 | Large |
+| `/fix-issue 134` | One open vault, and one way to lock it | 58, 144 | Large |
 | `/fix-issue 141` | The backend signs in to a cloud, and saves renewed logins | 57, 63 | Medium |
 | `/fix-issue 135` | The window starts over after a lock | 70, 71, 125 | Small |
 | `/fix-issue 41` | Starting the app twice | | Small |
@@ -66,6 +65,7 @@ This list is also the plan, and there is no other one. So it must be right after
 | 122 | A password change refuses a second recovery phrase | Tested | Small |
 | 101 | A vault with a damaged database can't be fetched again | Read | Small |
 | 136 | Small files that are packed together can be lost in a power cut | Read | Small |
+| 142 | Of two files that are added to an empty vault at the same moment, one can disappear | Tested | Small |
 | 15 | Some points that aren't described here | Read | Large |
 
 ### Everything else: breaks something that people rely on, or weakens the protection
@@ -89,6 +89,7 @@ This list is also the plan, and there is no other one. So it must be right after
 | 116 | The first folder of an older vault isn't backed up after another storage becomes the primary | Read | Small |
 | 115 | The code of the window isn't optimized, also in the releases | Partly tested | Small |
 | 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
+| 143 | The progress of dropped files disappears when a sync ends | Tested | Small |
 | 8 | Key files aren't detected on macOS | Read | Medium |
 | 50 | Key files aren't detected on a new device | Read | Small |
 | 124 | A new recovery phrase is never shown if you leave Settings too early | Read | Small |
@@ -510,16 +511,6 @@ Explain in `docs/guides/security-model.md` what the app can't control. Encryptin
 If the drive is full or is removed while a new key file is written, the unfinished file stays there. Nothing else has changed then, and the app doesn't accept a key file of the wrong size. But the next try in the same folder stops, because there already is a key file.
 
 **Why:** `write_owner_only_new` (`src-tauri/src/auth/staging.rs`) creates the file before it writes to it, and doesn't remove it when the writing fails. **Fix:** remove the file if it was created here. **Test:** needs a write that fails after the file is created, so the writing must be split from the creating first.
-
-### 68. The upload window can stay open after an upload
-
-**Fix it with issue 127**, which writes the e2e tests for uploading.
-
-**What happens:** the window that says "Uploading file" stays open with "Preparing…" until you close it yourself. This happens with the "Upload File" button when the upload fails, when the file is empty, and when small-file packing is on (it is off by default) and the file is small. Files that are dropped on the window don't have the problem.
-
-**Why:** `ProgressModal` (`src/transfer.rs`) closes when the progress reaches 100%, but in these cases no progress is sent. `UploadButton` (`src/vault.rs`) doesn't close it afterwards, as `DropZone` does.
-
-**Suggested fix:** close it in `UploadButton` when the upload is done, also after an error. **How to test:** upload an empty file with the button in an e2e test.
 
 ### 70. Dropped files can end up in another vault
 
@@ -1095,16 +1086,6 @@ It doesn't wait for issue 94, because it is small, and somebody can lose their o
 
 **Suggested fix:** keep the copies in `Zeroizing<String>`, which is wiped when it is dropped. The answer to the window then needs a small type around it. What Tauri and the browser part of the window copy themselves can't be wiped from here. Issue 16 is the same for decrypted files.
 
-### 127. No e2e test adds, opens, saves or deletes a file
-
-**What happens:** the e2e tests cover vaults, storages, the keys in Settings and what is left after a lock. But none of them does the most basic things with a file in the window. The backend has tests for all of that, so only a mistake between the window and the backend can go unnoticed.
-
-**Why it comes before the rebuilds:** issues 94, 95, 134 and 139 change the keys, the lists, the open vault and the cloud connections underneath. These tests only look at what the user sees, so they stay valid and show if a rebuild breaks something.
-
-**Why it was missing:** the file dialogs couldn't be answered in a test. Now `answerFileDialog` (`src-tauri/tests/e2e/helpers/vault.js`) does that.
-
-**What to build:** a spec with one vault. Upload a text file, open it and see its contents, save it to a folder and compare the bytes, and delete it. Do the same with a file of more than one chunk, without opening it. Lock and unlock in between: a file that was uploaded before must still open. Issue 68 adds the empty file. "Pull & Sync" isn't part of this, because issue 95 changes it, and sharing waits for its review (issue 121).
-
 ### 128. OneDrive can stop answering for minutes, and the app doesn't say so
 
 **Don't fix this on its own:** issue 140 will solve it ([Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)).
@@ -1272,6 +1253,40 @@ The sign-in may keep its file until issue 141. A new login that is checked alrea
 - Leave a place for the user's own client ID for OneDrive (issue 44).
 
 **How to test:** with an imitation of the sign-in server: a whole sign-in, one that is stopped by a lock, and one that is started while another waits. After that, no rclone may run and the port 53682 must be free. A renewed login is there after a lock and an unlock. If the user signs in again during a sync, the new login must stay. An expired login must lead to "Sign in again". By hand: sign in to both on the real clouds, and change the login of a vault that is in use (issue 46).
+
+### 142. Of two files that are added to an empty vault at the same moment, one can disappear
+
+**What happens:** one of the two files is in the list, and the other isn't, without an error. Its contents are still in the vault, but nothing in the app shows them. If you delete the original, you can't get at the file any more.
+
+It only happens with the very first files of a vault, if both start within a few milliseconds. By hand that is almost impossible: you would have to use "Upload File" and drop another file at once. It was tested with two drops at the same time. The window no longer accepts the second one, but the backend still has the problem.
+
+**Why:** `get_or_create_root` (`src-tauri/src/storage/vault_ops/root_folder.rs`) looks if there is a top folder, and makes one if not. Both files find none, so each makes its own, and only the last one is remembered in `root_id`.
+
+**Suggested fix:** make the top folder together with the vault, so that it is always there. Then `list_directory` doesn't need an answer for a vault without one either. Look at the vaults that are fetched or pulled too: `pull.rs` also calls `get_or_create_root`.
+
+**How to test:** add two files with `SessionManager::add_file` at the same time to a new vault, many times. Both must be in the list each time.
+
+### 143. The progress of dropped files disappears when a sync ends
+
+**What happens:** you drop files on the window while a sync is running. When the sync ends, the window with the progress disappears, although the files are still being added. They do arrive, and the list shows them at the end. Until then, nothing says that the app is busy, and you can drop more files, which are then added at the same time.
+
+**Why:** the list is loaded again after a sync. `VaultBrowser` (`src/vault.rs`) shows a spinner in the place of the list meanwhile, and `DropZone` with its progress is part of what is replaced.
+
+**Suggested fix:** put `DropZone` around the spinner and the list, so that it stays. The windows of a file in the list, such as "Downloading file", have the same problem. They would stay if the old list stays until the new one is there.
+
+**How to test:** in an e2e test, click "Sync" and drop a large file at once, as `files.spec.js` does. The window must stay until the file is in the list.
+
+### 144. Saving a shared file waits for the receipt
+
+**Don't fix this on its own:** issue 134 will solve it. Then a lock and the end of the app stop everything that still runs, and since issue 139 there is no login on the disk.
+
+**What happens:** after you save a file that somebody shared with you, the window with the progress stays until the sender's receipt is sent. It says that the file is already saved. That normally takes a few seconds. But if the connection stops at that moment, it can take five minutes, and meanwhile the window covers the whole app, also the lock button.
+
+**Why:** `download_received_share` (`src-tauri/src/ui/sharing_commands.rs`) waits for `write_receipt_blob`. Until that is done, the login for the sender's cloud is in a file in the vault's `staging` folder. If the receipt were sent in the background today, closing the app would leave that file behind (see issue 60).
+
+**Suggested fix:** end the command when the file is saved, and send the receipt in the background as a part of the open vault, so that a lock stops it. `import_share` waits for its receipt too.
+
+**How to test:** let the upload of the receipt stand still. The window must close when the file is saved, and after a lock nothing may still run.
 
 ## Ideas for later
 

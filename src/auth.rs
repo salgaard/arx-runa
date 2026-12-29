@@ -15,18 +15,16 @@ use crate::components::{
 use crate::destinations::GdriveShareSetupModal;
 use crate::dialog::{open_directory_dialog, open_file_dialog};
 use crate::events::{event_payload, on_tauri_event_raw};
-use crate::invoke::{invoke_command, invoke_command_with_channel};
-use crate::ipc_channel::IpcChannel;
+use crate::invoke::invoke_command;
 use crate::ipc_types::VaultSummary;
 use crate::ipc_types::{
     AuthResponse, AuthenticateRequest, ChosenStorage, CopyOnThisComputer, CreateVaultRequest,
-    IsPathOnRemovableDriveRequest, ProgressUpdate, RecoverFromCloudResponse,
-    RecoverVaultFromCloudRequest, RecoverVaultFromCloudWithPhraseRequest,
-    RecoverVaultWithPhraseRequest, ScanForKeyFileRequest, SessionStatus,
-    SetGdriveServiceAccountRequest,
+    IsPathOnRemovableDriveRequest, RecoverFromCloudResponse, RecoverVaultFromCloudRequest,
+    RecoverVaultFromCloudWithPhraseRequest, RecoverVaultWithPhraseRequest, ScanForKeyFileRequest,
+    SessionStatus, SetGdriveServiceAccountRequest,
 };
 use crate::state::use_session_actions;
-use crate::transfer::ProgressModal;
+use crate::transfer::{CommandProgress, ProgressModal};
 
 // Re-export chunk-size primitives so existing tests via `use super::*` still compile.
 pub use crate::components::{CHUNK_MAX, CHUNK_MIN, PRESETS, clamp_chunk_size};
@@ -346,7 +344,7 @@ pub fn VaultCreationPage(
 
     // ── Submit state ──────────────────────────────────────────────────────────
     let (loading, set_loading) = signal(false);
-    let (create_channel, set_create_channel) = signal::<Option<IpcChannel<ProgressUpdate>>>(None);
+    let progress = CommandProgress::new();
 
     let session_actions = use_session_actions();
     let on_back = on_back_to_login.clone();
@@ -404,16 +402,9 @@ pub fn VaultCreationPage(
         };
 
         leptos::task::spawn_local(async move {
-            let channel = IpcChannel::<ProgressUpdate>::new();
-            set_create_channel.set(Some(channel.clone()));
-            let result = invoke_command_with_channel::<CreateVaultRequest, AuthResponse>(
-                "create_vault",
-                &req,
-                "progress",
-                channel.inner(),
-            )
-            .await;
-            set_create_channel.set(None);
+            let result = progress
+                .invoke::<CreateVaultRequest, AuthResponse>("create_vault", &req)
+                .await;
             password_value.zeroize();
             set_password.update(|s| s.zeroize());
             set_loading.set(false);
@@ -758,15 +749,7 @@ pub fn VaultCreationPage(
                     </div>
                 </div>
             </Modal>
-            <Show when=move || create_channel.get().is_some() fallback=|| ()>
-                {move || create_channel.get().map(|ch| view! {
-                    <ProgressModal
-                        channel=ch
-                        title="Creating vault…"
-                        on_close=move || set_create_channel.set(None)
-                    />
-                })}
-            </Show>
+            <ProgressModal progress=progress title="Creating vault…" />
         </div>
     }
 }
@@ -807,10 +790,7 @@ pub fn VaultRecoveryPage(
     // ── Shared ──
     let storage = RwSignal::new(nothing_chosen());
     let (loading, set_loading) = signal(false);
-    let (recover_cloud_channel, set_recover_cloud_channel) =
-        signal::<Option<IpcChannel<ProgressUpdate>>>(None);
-    let (recover_phrase_cloud_channel, set_recover_phrase_cloud_channel) =
-        signal::<Option<IpcChannel<ProgressUpdate>>>(None);
+    let progress = CommandProgress::new();
     let use_phrase = RwSignal::new(false);
 
     // ── Password mode ──
@@ -862,25 +842,18 @@ pub fn VaultRecoveryPage(
                 storage: chosen_storage,
             };
 
-            let channel = IpcChannel::<ProgressUpdate>::new();
-            set_recover_phrase_cloud_channel.set(Some(channel.clone()));
             leptos::task::spawn_local(async move {
-                let result = invoke_command_with_channel::<
-                    RecoverVaultFromCloudWithPhraseRequest,
-                    RecoverFromCloudResponse,
-                >(
-                    "recover_vault_from_cloud_with_phrase",
-                    &req,
-                    "progress",
-                    channel.inner(),
-                )
-                .await;
+                let result = progress
+                    .invoke::<RecoverVaultFromCloudWithPhraseRequest, RecoverFromCloudResponse>(
+                        "recover_vault_from_cloud_with_phrase",
+                        &req,
+                    )
+                    .await;
                 pw_value.zeroize();
                 set_new_password.update(|s| s.zeroize());
                 set_confirm_password.update(|s| s.zeroize());
                 set_phrase.update(|s| s.zeroize());
                 set_loading.set(false);
-                set_recover_phrase_cloud_channel.set(None);
                 match result {
                     Ok(resp) => {
                         show_recovery_result(resp.copy_on_this_computer);
@@ -907,23 +880,16 @@ pub fn VaultRecoveryPage(
                 storage: chosen_storage,
             };
 
-            let channel = IpcChannel::<ProgressUpdate>::new();
-            set_recover_cloud_channel.set(Some(channel.clone()));
             leptos::task::spawn_local(async move {
-                let result = invoke_command_with_channel::<
-                    RecoverVaultFromCloudRequest,
-                    RecoverFromCloudResponse,
-                >(
-                    "recover_vault_from_cloud",
-                    &req,
-                    "progress",
-                    channel.inner(),
-                )
-                .await;
+                let result = progress
+                    .invoke::<RecoverVaultFromCloudRequest, RecoverFromCloudResponse>(
+                        "recover_vault_from_cloud",
+                        &req,
+                    )
+                    .await;
                 password_value.zeroize();
                 set_password.update(|s| s.zeroize());
                 set_loading.set(false);
-                set_recover_cloud_channel.set(None);
                 match result {
                     Ok(resp) => {
                         show_recovery_result(resp.copy_on_this_computer);
@@ -1075,32 +1041,7 @@ pub fn VaultRecoveryPage(
                     </div>
                 </div>
             </div>
-            <Show when=move || recover_cloud_channel.get().is_some() fallback=|| ()>
-                {move || {
-                    recover_cloud_channel.get().map(|ch| {
-                        view! {
-                            <ProgressModal
-                                channel=ch
-                                title="Recovering vault from cloud…"
-                                on_close=move || set_recover_cloud_channel.set(None)
-                            />
-                        }
-                    })
-                }}
-            </Show>
-            <Show when=move || recover_phrase_cloud_channel.get().is_some() fallback=|| ()>
-                {move || {
-                    recover_phrase_cloud_channel.get().map(|ch| {
-                        view! {
-                            <ProgressModal
-                                channel=ch
-                                title="Recovering vault from cloud…"
-                                on_close=move || set_recover_phrase_cloud_channel.set(None)
-                            />
-                        }
-                    })
-                }}
-            </Show>
+            <ProgressModal progress=progress title="Recovering vault from cloud…" />
         </div>
     }
 }
@@ -1124,7 +1065,7 @@ pub fn RecoverWithPhrasePage(
     let (confirm_password, set_confirm_password) = signal(String::new());
     let (key_file_path, set_key_file_path) = signal::<Option<String>>(None);
     let (loading, set_loading) = signal(false);
-    let (recover_channel, set_recover_channel) = signal::<Option<IpcChannel<ProgressUpdate>>>(None);
+    let progress = CommandProgress::new();
     let session_actions = use_session_actions();
     let vault_id = vault.vault_id.clone();
     let vault_tier = vault.tier;
@@ -1160,10 +1101,8 @@ pub fn RecoverWithPhrasePage(
             let vault_id = vault_id.clone();
 
             leptos::task::spawn_local(async move {
-                let channel = IpcChannel::<ProgressUpdate>::new();
-                set_recover_channel.set(Some(channel.clone()));
-                let result =
-                    invoke_command_with_channel::<RecoverVaultWithPhraseRequest, AuthResponse>(
+                let result = progress
+                    .invoke::<RecoverVaultWithPhraseRequest, AuthResponse>(
                         "recover_vault_with_phrase",
                         &RecoverVaultWithPhraseRequest {
                             vault_id,
@@ -1171,11 +1110,8 @@ pub fn RecoverWithPhrasePage(
                             new_password: pw_value.clone(),
                             new_key_file_path: key_file_path.get(),
                         },
-                        "progress",
-                        channel.inner(),
                     )
                     .await;
-                set_recover_channel.set(None);
                 phrase_value.zeroize();
                 pw_value.zeroize();
                 set_phrase.update(|s| s.zeroize());
@@ -1285,15 +1221,7 @@ pub fn RecoverWithPhrasePage(
                 </div>
             </div>
         </div>
-        <Show when=move || recover_channel.get().is_some() fallback=|| ()>
-            {move || recover_channel.get().map(|ch| view! {
-                <ProgressModal
-                    channel=ch
-                    title="Recovering vault…"
-                    on_close=move || set_recover_channel.set(None)
-                />
-            })}
-        </Show>
+        <ProgressModal progress=progress title="Recovering vault…" />
     }
 }
 

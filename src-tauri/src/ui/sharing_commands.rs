@@ -895,20 +895,25 @@ pub async fn download_received_share(
         }
     }
 
-    let _ = progress_ch.try_send_if_open(ProgressUpdate {
-        percent: 100,
-        bytes_processed: 0,
-        bytes_total: 0,
-        status: "Download complete".into(),
-    });
-
     // Best-effort: write a receipt blob sealed with the sender's public key.
     let receipt_requested = share
         .cloud_endpoint
         .get("receipt_requested")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let status = if receipt_requested {
+        "The file is saved. Sending the receipt…"
+    } else {
+        "Download complete"
+    };
+    let _ = progress_ch.try_send_if_open(ProgressUpdate {
+        percent: 100,
+        bytes_processed: 0,
+        bytes_total: 0,
+        status: status.into(),
+    });
     if receipt_requested {
+        // Waited for, because the sender's login is in a file until the receipt is sent.
         write_receipt_blob(
             &share_id,
             &share.sender_public_key,
