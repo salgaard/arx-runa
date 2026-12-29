@@ -587,7 +587,7 @@ mod tests {
         .await
         .expect("epoch upload should succeed");
 
-        flush_epoch_buffer(&store, &kek, &staging_directory, chunk_size_bytes, None)
+        flush_epoch_buffer(&store, &kek, &staging_directory, chunk_size_bytes)
             .await
             .expect("flush should succeed");
 

@@ -1,7 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::crypto::{FileId, FileKey, KeyEncryptionKey, generate_file_key, wrap_file_key};
 use crate::storage::MetadataStore;
@@ -9,7 +9,8 @@ use crate::storage::NodeId;
 use crate::storage::error::StorageError;
 use crate::storage::pipeline;
 use crate::storage::pipeline::exif::{self, StrippedImage};
-use crate::storage::types::{Node, NodeType};
+use crate::storage::pipeline::source_file;
+use crate::storage::types::{ChunkRecord, Node, NodeType};
 use crate::storage::vault_ops::{RouteDecision, decide};
 use tokio::fs;
 
@@ -30,6 +31,7 @@ pub struct UploadedFile {
 async fn strip_exif_if_image(
     source: &Path,
     source_len: u64,
+    on_data: &(dyn Fn() + Send + Sync),
 ) -> Result<Option<StrippedImage>, StorageError> {
     if source_len == 0 {
         return Ok(None);
@@ -38,26 +40,183 @@ async fn strip_exif_if_image(
     let mut file = fs::File::open(source)
         .await
         .map_err(|e| StorageError::Io(e.to_string()))?;
-    let n = file
-        .read(&mut header)
-        .await
-        .map_err(|e| StorageError::Io(e.to_string()))?;
+    let n = source_file::read_into(&mut file, &mut header, on_data).await?;
     if !exif::is_image_magic(&header[..n]) {
         return Ok(None);
     }
     drop(file);
-    let bytes = fs::read(source)
-        .await
-        .map_err(|e| StorageError::Io(e.to_string()))?;
-    Ok(Some(exif::strip_exif(zeroize::Zeroizing::new(bytes))))
+    let bytes = source_file::read_all(source, on_data).await?;
+    Ok(Some(exif::strip_exif(bytes)))
 }
 
-/// Uploads a local file into staged encrypted chunks and persists manifest rows.
+/// A file that is ready to be added to the vault, but isn't on the list of files yet.
 ///
-/// The optional `progress` callback is forwarded to the encryption pipeline and
-/// invoked after each chunk write with `(bytes_processed, file_size_total)`.
-/// Pass `None` to suppress progress reporting.  The callback MUST NOT import
-/// or depend on `tauri::`.
+/// Opening the vault removes encrypted parts that aren't on the list. So the vault may not be locked and
+/// opened again before [`Self::save`] is done: `SessionManager::add_file` takes care of that.
+#[must_use = "the file is only in the vault once it is saved"]
+pub(crate) struct NewFile {
+    node: Node,
+    contents: NewFileContents,
+    metadata_kept: bool,
+}
+
+enum NewFileContents {
+    /// Encrypted parts that are in `folder` already.
+    Parts {
+        chunks: Vec<ChunkRecord>,
+        folder: PathBuf,
+    },
+    /// A small file, which waits in the database until it is packed together with others.
+    Small(Zeroizing<Vec<u8>>),
+}
+
+impl NewFile {
+    /// Puts the file on the list. If that fails, its parts are removed.
+    pub(crate) async fn save(
+        self,
+        metadata_store: &dyn MetadataStore,
+    ) -> Result<UploadedFile, StorageError> {
+        match self.contents {
+            NewFileContents::Parts { chunks, folder } => {
+                let saved = metadata_store.insert_file_with_chunks(&self.node, &chunks);
+                if let Err(error) = saved.await {
+                    cleanup_staged_blobs(&folder, &chunks).await;
+                    return Err(error);
+                }
+            }
+            NewFileContents::Small(plaintext) => {
+                metadata_store
+                    .insert_file_node_and_stage_epoch_entry(&self.node, plaintext)
+                    .await?;
+            }
+        }
+        Ok(UploadedFile {
+            node: self.node,
+            metadata_kept: self.metadata_kept,
+        })
+    }
+}
+
+/// Encrypts a local file into parts in `staging_directory`, or reads it if it is small enough to be packed
+/// with others. Nothing is on the list of files before the result is saved.
+///
+/// The optional `progress` callback is invoked with `(bytes_processed, file_size_total)`
+/// for each piece of the source that is read and after each chunk write.  Pass `None` to
+/// suppress progress reporting.  The callback MUST NOT import or depend on `tauri::`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn encrypt_new_file(
+    source: &Path,
+    node_id: Uuid,
+    parent_id: Option<Uuid>,
+    name: &str,
+    created_at: i64,
+    modified_at: i64,
+    metadata_store: &dyn MetadataStore,
+    key_encryption_key: &KeyEncryptionKey,
+    staging_directory: &Path,
+    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+) -> Result<NewFile, StorageError> {
+    let source_metadata = fs::metadata(source)
+        .await
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+
+    let on_data = || {
+        if let Some(progress) = progress {
+            progress(0, source_metadata.len());
+        }
+    };
+
+    // Strip EXIF/XMP/IPTC in RAM before routing; returns None for non-image files.
+    let stripped = strip_exif_if_image(source, source_metadata.len(), &on_data).await?;
+    let (stripped, metadata_kept) = match stripped {
+        Some(image) => (Some(image.bytes), image.metadata_kept),
+        None => (None, false),
+    };
+
+    let file_size = stripped
+        .as_ref()
+        .map(|b| b.len() as u64)
+        .unwrap_or(source_metadata.len());
+    let chunk_size_bytes = pipeline::read_chunk_size_bytes(metadata_store).await?;
+    let epoch_buffer_enabled = read_epoch_buffer_enabled(metadata_store).await?;
+    let file_id = FileId::from_uuid(node_id);
+
+    let (file_size, wrapped_file_key, contents) =
+        match decide(file_size, chunk_size_bytes, epoch_buffer_enabled) {
+            RouteDecision::EpochBuffer => {
+                let plaintext = match stripped {
+                    Some(bytes) => bytes,
+                    None => source_file::read_all(source, &on_data).await?,
+                };
+                // The blob that the file is packed into has the real key.
+                let sentinel_file_key =
+                    FileKey::from_secret_box(secrecy::SecretBox::new(Box::new([0u8; 32])));
+                let sentinel_wrapped =
+                    wrap_file_key(&sentinel_file_key, &file_id, key_encryption_key)
+                        .map_err(StorageError::from)?;
+                (
+                    plaintext.len() as u64,
+                    sentinel_wrapped,
+                    NewFileContents::Small(plaintext),
+                )
+            }
+            RouteDecision::Immediate => {
+                let file_key = generate_file_key();
+                let wrapped_file_key = wrap_file_key(&file_key, &file_id, key_encryption_key)
+                    .map_err(StorageError::from)?;
+                let mut chunks = match stripped {
+                    Some(bytes) => {
+                        pipeline::encrypt_bytes(
+                            bytes,
+                            node_id,
+                            &file_key,
+                            metadata_store,
+                            staging_directory,
+                            progress,
+                        )
+                        .await?
+                    }
+                    None => {
+                        pipeline::encrypt_file(
+                            source,
+                            node_id,
+                            &file_key,
+                            metadata_store,
+                            staging_directory,
+                            progress,
+                        )
+                        .await?
+                    }
+                };
+                pipeline::assign_node_id(&mut chunks, NodeId::new(node_id));
+                let folder = staging_directory.to_path_buf();
+                (
+                    file_size,
+                    wrapped_file_key,
+                    NewFileContents::Parts { chunks, folder },
+                )
+            }
+        };
+    let node = Node::new(
+        node_id,
+        parent_id,
+        NodeType::File,
+        name.to_owned(),
+        created_at,
+        modified_at,
+        file_size,
+        Some(*wrapped_file_key.as_bytes()),
+    );
+    Ok(NewFile {
+        node,
+        contents,
+        metadata_kept,
+    })
+}
+
+/// Encrypts a local file and puts it on the list of files.
+///
+/// For tests, where nothing locks the vault meanwhile. The app uses `SessionManager::add_file`.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_file(
     source: &Path,
@@ -71,112 +230,21 @@ pub async fn upload_file(
     staging_directory: &Path,
     progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<UploadedFile, StorageError> {
-    let source_metadata = fs::metadata(source)
-        .await
-        .map_err(|error| StorageError::Io(error.to_string()))?;
-
-    // Strip EXIF/XMP/IPTC in RAM before routing; returns None for non-image files.
-    let (stripped, metadata_kept) = match strip_exif_if_image(source, source_metadata.len()).await?
-    {
-        Some(image) => (Some(image.bytes), image.metadata_kept),
-        None => (None, false),
-    };
-
-    let file_size = stripped
-        .as_ref()
-        .map(|b| b.len() as u64)
-        .unwrap_or(source_metadata.len());
-    let chunk_size_bytes = pipeline::read_chunk_size_bytes(metadata_store).await?;
-    let epoch_buffer_enabled = read_epoch_buffer_enabled(metadata_store).await?;
-    let route_decision = decide(file_size, chunk_size_bytes, epoch_buffer_enabled);
-
-    match route_decision {
-        RouteDecision::EpochBuffer => {
-            let plaintext = match stripped {
-                Some(bytes) => bytes,
-                None => zeroize::Zeroizing::new(
-                    tokio::fs::read(source)
-                        .await
-                        .map_err(|error| StorageError::Io(error.to_string()))?,
-                ),
-            };
-            let file_size = plaintext.len() as u64;
-            let sentinel_file_key =
-                FileKey::from_secret_box(secrecy::SecretBox::new(Box::new([0u8; 32])));
-            let sentinel_wrapped = wrap_file_key(
-                &sentinel_file_key,
-                &FileId::from_uuid(node_id),
-                key_encryption_key,
-            )
-            .map_err(StorageError::from)?;
-            let node = Node::new(
-                node_id,
-                parent_id,
-                NodeType::File,
-                name.to_owned(),
-                created_at,
-                modified_at,
-                file_size,
-                Some(*sentinel_wrapped.as_bytes()),
-            );
-            metadata_store
-                .insert_file_node_and_stage_epoch_entry(&node, plaintext)
-                .await?;
-            Ok(UploadedFile {
-                node,
-                metadata_kept,
-            })
-        }
-        RouteDecision::Immediate => {
-            let file_key = generate_file_key();
-            let wrapped_file_key =
-                wrap_file_key(&file_key, &FileId::from_uuid(node_id), key_encryption_key)
-                    .map_err(StorageError::from)?;
-            let mut chunks = match stripped {
-                Some(bytes) => {
-                    pipeline::encrypt_bytes(
-                        bytes,
-                        node_id,
-                        &file_key,
-                        metadata_store,
-                        staging_directory,
-                        progress,
-                    )
-                    .await?
-                }
-                None => {
-                    pipeline::encrypt_file(
-                        source,
-                        node_id,
-                        &file_key,
-                        metadata_store,
-                        staging_directory,
-                        progress,
-                    )
-                    .await?
-                }
-            };
-            pipeline::assign_node_id(&mut chunks, NodeId::new(node_id));
-            let node = Node::new(
-                node_id,
-                parent_id,
-                NodeType::File,
-                name.to_owned(),
-                created_at,
-                modified_at,
-                file_size,
-                Some(*wrapped_file_key.as_bytes()),
-            );
-            if let Err(error) = metadata_store.insert_file_with_chunks(&node, &chunks).await {
-                cleanup_staged_blobs(staging_directory, &chunks).await;
-                return Err(error);
-            }
-            Ok(UploadedFile {
-                node,
-                metadata_kept,
-            })
-        }
-    }
+    encrypt_new_file(
+        source,
+        node_id,
+        parent_id,
+        name,
+        created_at,
+        modified_at,
+        metadata_store,
+        key_encryption_key,
+        staging_directory,
+        progress,
+    )
+    .await?
+    .save(metadata_store)
+    .await
 }
 
 /// Reads and parses `epoch_buffer_enabled` from manifest metadata.
@@ -199,7 +267,7 @@ async fn read_epoch_buffer_enabled(
 }
 
 /// Removes staged blobs when upload persistence fails after encryption.
-async fn cleanup_staged_blobs(staging_directory: &Path, chunks: &[crate::storage::ChunkRecord]) {
+async fn cleanup_staged_blobs(staging_directory: &Path, chunks: &[ChunkRecord]) {
     for chunk in chunks {
         let blob_path = staging_directory.join(format!("{}.blob", chunk.blob_name));
         let _ = tokio::fs::remove_file(blob_path).await;

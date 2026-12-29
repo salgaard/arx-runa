@@ -354,15 +354,9 @@ async fn test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext()
         .await
         .expect("stage shared file");
 
-    flush_epoch_buffer(
-        &metadata_store,
-        &sender_kek,
-        staging.path(),
-        chunk_size,
-        None,
-    )
-    .await
-    .expect("flush epoch buffer");
+    flush_epoch_buffer(&metadata_store, &sender_kek, staging.path(), chunk_size)
+        .await
+        .expect("flush epoch buffer");
 
     // Confirm the fixture really packed both files into one shared epoch blob.
     let shared_chunks = metadata_store

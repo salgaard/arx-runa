@@ -41,15 +41,11 @@ use crate::storage::cloud::{
     download_vault_header,
     vault_header::{VaultHeader, VaultHeaderTrustPolicy},
 };
-use secrecy::SecretBox;
 use tauri::State;
 use tauri::ipc::Channel;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
-use crate::crypto::KeyEncryptionKey;
 use crate::storage::MetadataStore as _;
-use crate::storage::vault_ops::flush_epoch_buffer;
 use crate::ui::commands_common::{
     ProgressChannel, connected_storage, lock_out_sync, prepare_opened_vault, rclone_binary_path,
     require_active_session, sanitise_password,
@@ -696,46 +692,6 @@ pub async fn delete_vault(
     Ok(())
 }
 
-/// Attempts a best-effort epoch buffer flush before locking the vault.
-///
-/// Returns `Ok(())` silently when the session is not active, the database is not
-/// open, or the epoch buffer feature is disabled.  Any flush error is logged at
-/// `warn!` and does not block the lock.
-async fn try_flush_on_lock(
-    state: &AppState,
-    db: &crate::storage::SqlCipherMetadataStore,
-) -> Result<(), crate::storage::error::StorageError> {
-    let vault_id = match state.active_vault_id.read().await.clone() {
-        Some(id) => id,
-        None => return Ok(()),
-    };
-    let staging_dir = vault_staging_dir(&vault_id);
-    let kek_raw: Zeroizing<[u8; 32]> = match state
-        .session_manager
-        .with_key_encryption_key(|k| Zeroizing::new(*k))
-        .await
-    {
-        Ok(raw) => raw,
-        Err(_) => return Ok(()),
-    };
-    let kek = KeyEncryptionKey::from_secret_box(SecretBox::new(Box::new(*kek_raw)));
-    let chunk_size_bytes = match db.get_meta("chunk_size_bytes").await? {
-        Some(value) => value.parse::<u64>().map_err(|_| {
-            crate::storage::error::StorageError::Database("invalid chunk_size_bytes".to_owned())
-        })?,
-        None => return Ok(()),
-    };
-    let _flush_guard = state.flush_mutex.lock().await;
-    flush_epoch_buffer(
-        db,
-        &kek,
-        &staging_dir.join("pending"),
-        chunk_size_bytes,
-        None,
-    )
-    .await
-}
-
 /// Zero all session keys and lock the vault.
 #[tauri::command]
 pub async fn lock_session(state: State<'_, AppState>) -> Result<(), IpcError> {
@@ -743,17 +699,11 @@ pub async fn lock_session(state: State<'_, AppState>) -> Result<(), IpcError> {
 
     let vault_id = state.active_vault_id.read().await.clone();
 
-    if let Some(db) = state.session_manager.get_metadata_store().await {
-        let epoch_enabled = db
-            .get_meta("epoch_buffer_enabled")
-            .await
-            .ok()
-            .flatten()
-            .map(|v| v == "true")
-            .unwrap_or(false);
-        if epoch_enabled && let Err(error) = try_flush_on_lock(&state, &db).await {
-            tracing::warn!(?error, "epoch flush on lock failed; continuing lock");
-        }
+    // A small file can only be opened once it is packed, and a vault without a storage never syncs.
+    if state.session_manager.state().await == LifecycleState::Active
+        && let Err(error) = state.session_manager.pack_small_files().await
+    {
+        tracing::warn!(?error, "packing small files failed; continuing lock");
     }
 
     state.session_manager.lock().await;

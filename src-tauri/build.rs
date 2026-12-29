@@ -66,7 +66,6 @@ fn main() {
             "prefetch_video",
             "check_cloud_configured",
             "configure_cloud",
-            "flush_epoch_buffer",
         ]),
     ))
     .expect("failed to build tauri application");

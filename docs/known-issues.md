@@ -28,7 +28,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 **The order of the steps:** first what a later step needs, and what can still change a later step, such as a trial or a design review. So nothing is built twice. After that, the most important first.
 
-**A new issue** gets the next number, which is **136**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
+**A new issue** gets the next number, which is **138**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
 
 **When an issue is fixed**, delete its text and its place in the overview in the same pull request. Leave the other numbers as they are. If something is left, change the text to describe that. When a step is done, do the same for the issues in its third column: the ones that aren't solved get a place of their own.
 
@@ -40,10 +40,9 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 133` | A file can be lost if the vault is locked while it is added | | Small |
 | `/design-review 120` | The cloud connections | 18, 57, 60, 88, 128, 132, part of 15 | Review |
 | `/fix-issue 127` | No e2e test adds, opens, saves or deletes a file | 68 | Small |
-| `/fix-issue 134` | One open vault, and one way to lock it | 58, 73 | Large |
+| `/fix-issue 134` | One open vault, and one way to lock it | 58 | Large |
 | `/fix-issue 135` | The window starts over after a lock | 70, 71, 125 | Small |
 | `/fix-issue 41` | Starting the app twice | | Small |
 | `/fix-issue 66` | Lock when the computer sleeps or the USB drive is removed | 59 | Medium |
@@ -64,6 +63,7 @@ This list is also the plan, and there is no other one. So it must be right after
 | 131 | The same storage can be in a vault twice, and a sync can then delete new files of another device | Read | Small |
 | 122 | A password change refuses a second recovery phrase | Tested | Small |
 | 101 | A vault with a damaged database can't be fetched again | Read | Small |
+| 136 | Small files that are packed together can be lost in a power cut | Read | Small |
 | 15 | Some points that aren't described here | Read | Large |
 
 ### Everything else: breaks something that people rely on, or weakens the protection
@@ -96,6 +96,7 @@ This list is also the plan, and there is no other one. So it must be right after
 | 69 | Data after the picture in a photo is kept | Read | Small |
 | 75 | Some damaged JPEG files keep their metadata without a warning | Read | Small |
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
+| 137 | A dropped folder with a named pipe stops the upload without an error | Read | Small |
 | 108 | Old lists go to the trash of other providers, such as Mega | Read | Small |
 | 21 | Argon2id only uses one processor core | Read | Small |
 | 82 | Very large vaults may not be backed up | Not tried | Small |
@@ -221,9 +222,9 @@ People who already have a share package from you aren't affected.
 
 ### 9. Large photos are read into memory all at once
 
-**What happens:** other files are read in small pieces, but a photo is read whole, and then copied once more without metadata. A very large image can use a lot of memory.
+**What happens:** other files are read in small pieces, but a photo is read whole, and then copied once more without metadata. A very large image can use a lot of memory. If there is enough for the photo but not for the copy, the app crashes. That was read, not tried.
 
-**Where:** `strip_exif_if_image` (`src-tauri/src/storage/vault_ops/upload_file.rs:21-44`) and `src-tauri/src/storage/pipeline/encrypt_file.rs:33-37`.
+**Where:** `strip_exif_if_image` (`src-tauri/src/storage/vault_ops/upload_file.rs`) reads the photo, and `strip_exif` (`src-tauri/src/storage/pipeline/exif.rs`) makes the copy with `Vec::with_capacity`, which ends the app if there isn't enough memory. `empty_buffer` in `source_file.rs` next to it gives an error instead.
 
 **Suggested fix:** set a limit, and remove metadata in small pieces above it.
 
@@ -284,7 +285,7 @@ None of these change how the app works.
 
 **Why:** the clean-up at the start (`src-tauri/src/lib.rs`) removes every folder named `arx-runa-` plus 16 characters, without checking that it is left over from a crash. The login of a shared file is in such a folder too (`TemporaryRcloneConfig`). Nothing stops the app from being started twice.
 
-**It can also lose a file** (only simulated): if both have the same vault open, the second one takes the parts of a file that the first one is adding for leftovers, and deletes them (issue 133). And two syncs from one device can run at the same time.
+**It can also lose a file** (only simulated): if both have the same vault open, the second one takes the parts of a file that the first one is adding for leftovers, and deletes them. And two syncs from one device can run at the same time.
 
 **Suggested fix:**
 
@@ -391,12 +392,12 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 **What happens:** the vault locks after 15 minutes without a click, also while it is syncing. The rest of the upload fails, because the cloud login is deleted. A first sync of many files easily takes longer than that. The files aren't lost, and the next sync continues where it stopped. A video that plays for more than 15 minutes is stopped in the same way.
 
-**Why:** `SessionManager::begin_operation` exists to hold the lock back, and `.claude/rules/auth.md` says that long operations must use it. Only the password, key file and recovery phrase changes do. Sync, backup, upload and download only restart the 15 minutes when they begin, and `video_stream.rs` never does.
+**Why:** sync, backup and download only restart the 15 minutes when they begin, and `video_stream.rs` never does.
 
 **Suggested fix:**
 
-- Call `begin_operation` in all long commands, so the automatic lock waits for them. Restart the 15 minutes when they end, and when a video asks for more data.
-- The lock button must still work within seconds. With `begin_operation` alone, it would wait for the whole sync. So let `lock` send a stop signal: key changes are finished first, but sync, backup, upload and download stop between two blobs. `run_until_locked` in the session manager already does this for the check in "Set as Primary", but it stops at once and not between two blobs. rclone stops when its caller does. "Pull & Sync" needs it too: until its download is done, the database and two keys stay in memory, also after a lock. A backup must not go on with the next storage either: after a lock, `sync_backup` still writes the login for that one to disk, and copies to it.
+- Let the progress of all long commands count as activity, as `add_file` in `src-tauri/src/auth/session/vault_files.rs` does. With `begin_operation`, the vault would stay open forever if a command stands still. Restart the 15 minutes when they end, and when a video asks for more data.
+- The lock button must still work within seconds. So let `lock` send a stop signal: key changes are finished first, but sync, backup and download stop between two blobs. `run_until_locked` in the session manager already does this for the check in "Set as Primary" and for files that are added, but it stops at once and not between two blobs. rclone stops when its caller does. "Pull & Sync" needs it too: until its download is done, the database and two keys stay in memory, also after a lock. A backup must not go on with the next storage either: after a lock, `sync_backup` still writes the login for that one to disk, and copies to it.
 
 **How to test:** use a session with a short time limit and a slow simulated cloud. The sync must finish, and the vault must lock afterwards. Then lock during a sync: the vault must lock within a few seconds, and the next sync must upload the rest.
 
@@ -558,16 +559,6 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 **Suggested fix:** remember that a backup has been filled once. If a folder or drive that was filled has no header any more, show a failure ("The backup is empty. Is the drive connected?") and let the user choose to fill it again.
 
 **How to test:** fill a backup, empty the folder and sync. Nothing may be written there before the user has said so. `test_backup_that_was_emptied_is_filled_but_a_missing_drive_is_not` expects the opposite today.
-
-### 73. A locked vault can still warn that it will lock soon
-
-**Don't fix this on its own:** issue 134 will solve it ([Decision-014](architecture-decisions/014-one-open-vault.md)). There is then one timer, which ends with the vault.
-
-**What happens:** you click Lock while a password or key file change is running, or click something else while the lock waits for it. About 14 minutes later, the lock screen says "Session locks in 1m 0s due to inactivity". The vault is locked, so only the message is wrong.
-
-**Why:** `lock` (`src-tauri/src/auth/session/manager.rs`) stops the timer first, and then waits for the change to finish. The end of the change, or the click, starts a new timer, because the vault still counts as open.
-
-**Suggested fix:** stop the timer once more in `lock`, after the wait. **How to test:** `test_activity_does_not_stop_a_waiting_lock` has the same setup. Check there that no timer is left.
 
 ### 74. HDR photos lose their HDR effect
 
@@ -999,6 +990,8 @@ If a key file change, or a recovery with a new key file, fails after the new key
 
 **Why:** nothing in the app tells the system not to. Locking memory only keeps it out of the swap file.
 
+The last piece of a large file that was added, up to 2 MB, can be in it too, also after a lock: `encrypt_file` reads with `tokio::fs::File`, which doesn't wipe its own buffer. `read_all` in `src-tauri/src/storage/pipeline/source_file.rs` shows how to read without it. Packing small files leaves copies too: the buffer in `pack_into_blob` (`src-tauri/src/storage/vault_ops/epoch_flush.rs`) grows with each file, and the old memory isn't wiped. Reserve all of it first.
+
 **Suggested fix:** turn it off for the whole app when it starts, because SQLCipher's keys and the decrypted files are in ordinary memory: `RLIMIT_CORE` 0 on Linux and macOS, and also `PR_SET_DUMPABLE` on Linux, because a limit of 0 doesn't stop programs that collect the dumps, such as `systemd-coredump`. Find out what Windows Error Reporting saves, and how to leave the app out.
 
 **How to test:** let a test program with these settings crash on Linux, and check that `coredumpctl` has no memory of it.
@@ -1182,20 +1175,6 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **How to test:** delete a file with many blobs and sync. rclone must be started only a few times.
 
-### 133. A file can be lost if the vault is locked while it is added
-
-**Until it's fixed:** don't lock the vault while files are added, and don't open it in a second window.
-
-**What happens:** you add a file, lock the vault before it is done, and open the same vault again. The app says that the upload worked, and the file is on the list. But its contents are gone, and it can't be opened. If you delete the original, it is lost. It is most likely with large files, because they take longer.
-
-**Why:** a lock doesn't stop `upload_file` (`src-tauri/src/ui/file_commands.rs`): it goes on with its own copies of the key and the database. It first saves the encrypted parts, and puts the file on the list at the end. Opening the vault removes all parts that aren't on the list (`cleanup_orphaned_blobs` in `src-tauri/src/storage/staging.rs`), so also those.
-
-**How sure:** tested. Packing small files (`flush_one_blob` in `src-tauri/src/storage/vault_ops/epoch_flush.rs`) has the same gap, but only for a moment. That was read.
-
-**Suggested fix:** run both in `run_until_locked`, with the guard of `begin_operation` inside. Then the lock button stops them, and the automatic lock waits for them. This was tried with `upload_file` and worked: the upload ended with "Vault is locked", and nothing was left. Issue 134 does the same for all commands later, and the test stays. Starting the app twice can lose a file in the same way: that is issue 41.
-
-**How to test:** call the command with a progress channel that waits after the second part. Lock, open the vault, prepare it with `prepare_opened_vault`, and let the upload go on. Either the file opens, or it isn't on the list and the upload has failed.
-
 ### 134. One open vault, and one way to lock it
 
 **What to build:** [Decision-014](architecture-decisions/014-one-open-vault.md). It says what the open vault holds, what a lock stops, and what it waits for.
@@ -1211,7 +1190,13 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 1. `OpenVault` in `auth/session` gets all parts: keys, database, connection and login, paths, unlock methods, sync status, the paths that may be shown in the file manager, and the locks for syncing and packing. It is made complete, and only then can it be borrowed. A cloud that can't be connected doesn't stop it.
 2. `run` and `finish`, and the marker that the lock waits for. A command gets the vault as an argument (Tauri's `CommandArg`), so it can't forget to ask if one is open. Move all commands to it, a file at a time.
 3. One way to lock, one timer that looks once a second, and `RunEvent::Exit` for every end of the app. On Windows, the updater ends the app itself, so it needs its hook `on_before_exit`.
-4. Remove what isn't needed any more: the gate and its counter, `begin_vault_operation`, `run_until_locked`, `rclone_conf_path`, `NoOpCloudTransport`, `active_vault_id` in `AppState`, and packing small files at a lock. Downloaded parts of files are removed at the end of a lock, and again when the vault is opened, for after a crash.
+4. Remove what isn't needed any more: the gate and its counter, `begin_vault_operation`, `run_until_locked`, `rclone_conf_path`, `NoOpCloudTransport`, and `active_vault_id` in `AppState`. Downloaded parts of files are removed at the end of a lock, and again when the vault is opened, for after a crash.
+
+**Packing small files at a lock must stay for now**, although the decision removes it because a sync packs them. A small file can only be opened once it is packed, and a vault without a storage never syncs. So first let `download_file` read a file that waits in the database.
+
+**The last step of adding a file must not be stopped halfway:** the database works on another thread, which goes on when the work is dropped. It could then put the file on the list after the next unlock has removed its parts. So `add_file` in `src-tauri/src/auth/session/vault_files.rs` only stops the encryption, and the lock waits for the rest. The tests in `src-tauri/src/tests/scenarios_lock.rs` check it, and stay. Look for the same in the other commands.
+
+**Work that stands still must not hold back the automatic lock.** The decision says that the timer only counts while nothing is borrowed. But reading a file from a network drive that is gone can take forever without an error, and the vault would then stay open. So `add_file` counts each piece of data that arrives as activity, and the timer goes on in between. Finished parts aren't enough: a photo is read completely before its first part is done, which can take long on a slow drive. Tests check both. Do the same in `run`: a sync gets such signs from rclone, or from each blob that is done.
 
 **Look at each step that changes something in the cloud and notes it here:** a lock now stops it halfway, as a crash does. Making or removing the login of a share belongs in `finish` together with the note. Adding a file, a sync and "Pull & Sync" were stopped at every point, and no file was missing. A backup, a move to another storage and sharing weren't tried.
 
@@ -1233,6 +1218,22 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 - A sign-in to a cloud must be stopped by the backend, because the page can't do it any more. See what issue 120 decided.
 
 **How to test:** e2e tests that lock during an upload of several files and open another vault, that lock during "Pull & Sync", and that let a new vault lock itself while the messages about the key file are shown.
+
+### 136. Small files that are packed together can be lost in a power cut
+
+**What happens:** this only affects vaults that pack small files together, which you choose when you make the vault. If the power goes out within seconds after a sync or a lock has packed them, they can be on the list without their contents, and can't be opened. If you delete the originals, they are lost. A sync that has uploaded them is safe.
+
+**Why:** `pack_into_blob` (`src-tauri/src/storage/vault_ops/epoch_flush.rs`) writes the packed blob with `tokio::fs::write`, which doesn't wait until it is really on the drive. The database does wait, and removes its own copy of the files in the same step. Large files don't have this problem: `write_owner_only` waits for each part.
+
+**Suggested fix:** write the blob with `write_owner_only` in `src-tauri/src/storage/staging.rs`, as `encrypt_file` does. **How to test:** a test can't cut the power, so check by reading that nothing else writes blobs without waiting.
+
+### 137. A dropped folder with a named pipe stops the upload without an error
+
+**What happens:** on Linux and macOS, a folder can have a named pipe in it, which programs use to talk to each other. It looks like a file. If you drop such a folder on the window, the upload waits forever at the pipe, and the files after it aren't added. The vault locks itself after 15 minutes, and then a message says that the upload was stopped.
+
+**Why:** `list_local_directory` (`src-tauri/src/ui/file_commands.rs`) returns everything that isn't a folder as a file, and `encrypt_new_file` (`src-tauri/src/storage/vault_ops/upload_file.rs`) opens it. Opening a pipe waits until another program writes to it.
+
+**Suggested fix:** let `encrypt_new_file` refuse what isn't an ordinary file, with an error that names the reason. **How to test:** on Linux, add a pipe made with `mkfifo`. It must fail at once.
 
 ## Ideas for later
 

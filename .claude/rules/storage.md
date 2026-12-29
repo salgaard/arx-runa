@@ -21,6 +21,7 @@ paths:
 - There is one decryption of files in chunks, `EncryptedFile` in `storage/pipeline/encrypted_file.rs`, also for files from others: `decrypt_to_memory` for a preview, `decrypt_to_file` for a file that the user saves. What the user saves is written with `DestinationFile`, which never touches another file and leaves nothing behind if it fails
 - Plaintext buffers must be `Zeroizing<Vec<u8>>`; decrypt flow: `verify_checksum` before `decrypt_chunk` (`VerifiedBlob` enforces this — skipping is compile error); only files from others have no checksum
 - Decrypted content must never be written to temp files, OS caches, or thumbnails — RAM only; no exceptions for previews or intermediate processing steps
+- Read a file that is added to the vault only with `read_into` and `read_all` in `storage/pipeline/source_file.rs`. They report each piece that arrives, and the automatic lock goes by that
 - Hybrid routing decision: `storage::vault_ops::routing::decide`
 - Storage must never depend on `tauri::`: it reports progress through a callback, and the command in `ui` sends it on with a `Channel<T>`
 
@@ -56,7 +57,7 @@ paths:
 - Transaction order: read blob names → enqueue `pending_deletions` → delete node (CASCADE removes chunks) → commit → delete local staging blobs
 - `storage::vault_ops::delete_file` is the orchestration entry point
 - Staging path: `vaults/<vault_id>/staging` from `ui::vault_paths::vault_staging_dir`, with `pending/` (waiting for upload) and `cache/` (downloaded). Only the two recovery ceremonies use `staging::default_staging_directory`
-- Orphan cleanup runs when a vault is opened, not when the app starts
+- Orphan cleanup runs when a vault is opened, not when the app starts. So nothing that began before a lock may still put a blob on the list: see `auth/session/vault_files.rs`. `upload_file` and `flush_epoch_buffer` don't check that, so use them only in tests or where no vault can be open
 - `cleanup_orphaned_blobs`: delete only files where extension=`.blob`, stem=UUID v4, stem absent from `chunks.blob_name`; `ErrorKind::NotFound` on delete = success
 - `list_all_blob_names`: SQLCipher-specific, must not be added to `MetadataStore`
 

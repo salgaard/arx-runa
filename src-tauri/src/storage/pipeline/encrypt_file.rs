@@ -9,7 +9,7 @@ use crate::crypto::{ChunkIndex, FileId, FileKey, compute_checksum, encrypt_chunk
 use crate::storage::MetadataStore;
 use crate::storage::error::StorageError;
 use crate::storage::pipeline::exif::{is_image_magic, strip_exif};
-use crate::storage::pipeline::read_chunk_size_bytes;
+use crate::storage::pipeline::{read_chunk_size_bytes, source_file};
 use crate::storage::types::{ChunkRecord, NodeId};
 
 /// Encrypts a source file into fixed-size encrypted chunk blobs in staging.
@@ -19,9 +19,10 @@ use crate::storage::types::{ChunkRecord, NodeId};
 /// source file on disk is never modified.  All other formats follow the
 /// streaming chunk path.
 ///
-/// The optional `progress` callback is invoked after each chunk write with
-/// `(bytes_processed, file_size_total)`.  Pass `None` to suppress progress
-/// reporting.  The callback MUST NOT import or depend on `tauri::`.
+/// The optional `progress` callback is invoked with `(bytes_processed, file_size_total)`
+/// after each chunk write, and with the same numbers as before for each piece of the
+/// source that is read.  Pass `None` to suppress progress reporting.  The callback MUST
+/// NOT import or depend on `tauri::`.
 pub async fn encrypt_file(
     source: &Path,
     file_id: Uuid,
@@ -32,10 +33,8 @@ pub async fn encrypt_file(
 ) -> Result<Vec<ChunkRecord>, StorageError> {
     let magic = read_magic_bytes(source).await?;
     if is_image_magic(&magic) {
-        let raw_bytes = tokio::fs::read(source)
-            .await
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        let stripped = strip_exif(Zeroizing::new(raw_bytes)).bytes;
+        let raw_bytes = source_file::read_all(source, &|| {}).await?;
+        let stripped = strip_exif(raw_bytes).bytes;
         return encrypt_bytes(
             stripped,
             file_id,
@@ -65,8 +64,8 @@ pub async fn encrypt_file(
 
 /// Performs chunked encryption and records staged blob names for cleanup on failure.
 ///
-/// Invokes `progress(bytes_processed, file_size)` after each successful chunk
-/// write, where `file_size` is read from filesystem metadata at entry.
+/// Invokes `progress(bytes_processed, file_size)` for each piece that is read and after
+/// each successful chunk write, where `file_size` is read from filesystem metadata at entry.
 async fn encrypt_file_inner(
     source: &Path,
     file_id: Uuid,
@@ -94,7 +93,13 @@ async fn encrypt_file_inner(
 
     loop {
         let mut plaintext = Zeroizing::new(vec![0u8; chunk_size_usize]);
-        let bytes_read = read_chunk_plaintext(&mut source_reader, plaintext.as_mut_slice()).await?;
+        let on_data = || {
+            if let Some(cb) = progress {
+                cb(bytes_processed, file_size);
+            }
+        };
+        let bytes_read =
+            source_file::read_into(&mut source_reader, plaintext.as_mut_slice(), &on_data).await?;
         if bytes_read == 0 && chunk_index == 0 {
             return Ok(chunk_records);
         }
@@ -139,25 +144,6 @@ async fn encrypt_file_inner(
     }
 
     Ok(chunk_records)
-}
-
-/// Reads up to one chunk from the source stream.
-async fn read_chunk_plaintext(
-    source_reader: &mut BufReader<File>,
-    plaintext: &mut [u8],
-) -> Result<usize, StorageError> {
-    let mut bytes_read = 0usize;
-    while bytes_read < plaintext.len() {
-        let read_now = source_reader
-            .read(&mut plaintext[bytes_read..])
-            .await
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        if read_now == 0 {
-            break;
-        }
-        bytes_read += read_now;
-    }
-    Ok(bytes_read)
 }
 
 /// Writes an encrypted blob to staging with the `.blob` extension, owner-only permissions.

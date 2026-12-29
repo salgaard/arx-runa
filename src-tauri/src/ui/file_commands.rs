@@ -15,7 +15,7 @@ use crate::storage::cloud::sync::fetch_missing_file_blobs;
 use crate::storage::vault_ops::{
     delete_directory as vault_delete_directory, delete_file as vault_delete,
     download_file as vault_download, download_file_to_memory as vault_download_to_memory,
-    get_or_create_root, upload_file as vault_upload,
+    get_or_create_root,
 };
 use crate::storage::{MetadataStore, Node, NodeType};
 use crate::ui::commands_common::{
@@ -31,20 +31,15 @@ use crate::ui::vault_paths::vault_staging_dir;
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
 
-/// Resolves the parent directory UUID from a normalised, slash-stripped vault path.
+/// Returns the parent directory UUID from a normalised, slash-stripped vault path.
 ///
-/// An empty parent component (file at root) triggers [`get_or_create_root`].
-/// A non-empty parent must be a directory node UUID.
-async fn resolve_parent_uuid(vault_path: &str, db: &dyn MetadataStore) -> Result<Uuid, IpcError> {
-    let parent = match vault_path.rfind('/') {
-        Some(pos) => &vault_path[..pos],
-        None => "",
-    };
-    if parent.is_empty() {
-        get_or_create_root(db).await.map_err(IpcError::from)
-    } else {
-        Uuid::parse_str(parent)
-            .map_err(|_| IpcError::InvalidInput("Parent directory path must be a UUID".into()))
+/// `None` is the top of the vault. A non-empty parent must be a directory node UUID.
+fn parent_uuid(vault_path: &str) -> Result<Option<Uuid>, IpcError> {
+    match vault_path.rsplit_once('/') {
+        None | Some(("", _)) => Ok(None),
+        Some((parent, _)) => Uuid::parse_str(parent)
+            .map(Some)
+            .map_err(|_| IpcError::InvalidInput("Parent directory path must be a UUID".into())),
     }
 }
 
@@ -190,23 +185,7 @@ pub async fn upload_file(
         .ok_or_else(|| IpcError::InvalidInput("Source path has no valid file name".into()))?
         .to_owned();
 
-    let vault_id = require_vault_id(&state).await?;
-    let staging_dir = vault_staging_dir(&vault_id);
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
-
-    let kek = extract_kek(&state).await?;
-
-    let node_id = Uuid::new_v4();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let folder = parent_uuid(vault_path)?;
 
     let progress_ch = ProgressChannel::new(progress);
     let progress_fn = {
@@ -222,22 +201,10 @@ pub async fn upload_file(
         }
     };
 
-    let parent_id = resolve_parent_uuid(vault_path, db).await?;
-
-    let uploaded = vault_upload(
-        &source_path,
-        node_id,
-        Some(parent_id),
-        &name,
-        now,
-        now,
-        db,
-        &kek,
-        &staging_dir.join("pending"),
-        Some(&progress_fn),
-    )
-    .await
-    .map_err(IpcError::from)?;
+    let uploaded = state
+        .session_manager
+        .add_file(&source_path, folder, &name, &progress_fn)
+        .await?;
 
     crate::ui::events::emit_sync_status(&state).await;
     Ok(UploadFileResponse {
@@ -551,66 +518,6 @@ pub async fn list_remote(
     Ok(entries)
 }
 
-/// Flush all files staged in the epoch buffer into encrypted blobs.
-///
-/// Reports encryption progress via the `progress` channel.  Acquiring the flush
-/// mutex ensures at most one flush runs at a time even when called concurrently.
-#[tauri::command]
-pub async fn flush_epoch_buffer(
-    progress: Channel<ProgressUpdate>,
-    state: State<'_, AppState>,
-) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
-    let vault_id = require_vault_id(&state).await?;
-    let staging_dir = vault_staging_dir(&vault_id);
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
-
-    let kek = extract_kek(&state).await?;
-    let chunk_size_bytes = crate::storage::pipeline::read_chunk_size_bytes(db)
-        .await
-        .map_err(IpcError::from)?;
-
-    let progress_ch = ProgressChannel::new(progress);
-    let progress_fn = {
-        let progress = progress_ch.clone();
-        move |bytes_flushed: u64, bytes_total: u64| {
-            let percent = (bytes_flushed * 100 / bytes_total.max(1)) as u8;
-            let _ = progress.try_send_if_open(ProgressUpdate {
-                percent,
-                bytes_processed: bytes_flushed,
-                bytes_total,
-                status: "Flushing".into(),
-            });
-        }
-    };
-
-    let _flush_guard = state.flush_mutex.lock().await;
-
-    crate::storage::vault_ops::flush_epoch_buffer(
-        db,
-        &kek,
-        &staging_dir,
-        chunk_size_bytes,
-        Some(&progress_fn),
-    )
-    .await
-    .map_err(IpcError::from)?;
-
-    // Release the flush guard before emitting so the status read isn't serialised
-    // behind the flush mutex.
-    drop(_flush_guard);
-    crate::ui::events::emit_sync_status(&state).await;
-    Ok(())
-}
-
 /// Check whether a local filesystem path is a directory.
 ///
 /// Returns `true` when `path` refers to a directory, `false` when it is a regular
@@ -710,7 +617,10 @@ pub async fn create_vault_directory(
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
     let db = &*db_store;
 
-    let parent_id = resolve_parent_uuid(vault_path, db).await?;
+    let parent_id = match parent_uuid(vault_path)? {
+        Some(parent) => parent,
+        None => get_or_create_root(db).await.map_err(IpcError::from)?,
+    };
 
     let node_id = Uuid::new_v4();
     let now = SystemTime::now()
