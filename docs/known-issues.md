@@ -28,7 +28,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 **The order of the steps:** first what a later step needs, and what can still change a later step, such as a trial or a design review. So nothing is built twice. After that, the most important first.
 
-**A new issue** gets the next number, which is **128**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
+**A new issue** gets the next number, which is **130**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
 
 **When an issue is fixed**, delete its text and its place in the overview in the same pull request. Leave the other numbers as they are. If something is left, change the text to describe that. When a step is done, do the same for the issues in its third column: the ones that aren't solved get a place of their own.
 
@@ -40,10 +40,9 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 91` | Trial: sync without overwriting files, on real clouds. If it fails, stop and choose again |  | Medium |
 | `/fix-issue 99` | Files in a backup that keeps deleted files can't be opened |  | Medium |
 | `/design-review 119` | The open vault | 41, 58, 59, 66, 70, 73, 111, 113, 125 | Review |
-| `/design-review 120` | The cloud connections | 18, 57, 60, 88, part of 15 | Review |
+| `/design-review 120` | The cloud connections | 18, 57, 60, 88, 128, part of 15 | Review |
 | `/fix-issue 127` | No e2e test adds, opens, saves or deletes a file | 68 | Small |
 | `/fix-issue 94` | A vault key of its own, in keyrings that are never overwritten | 4, 22, 38, 45, 49, 67, 72, 80, 105, 107, 112, 118, 123 | Large |
 | `/design-review 121` | Sharing, and if Backblaze B2 stays | 19, 20, 64, 65, 98, 109, 114, part of 15 | Review |
@@ -104,6 +103,7 @@ This list is also the plan, and there is no other one. So it must be right after
 | 90 | A library used on Linux has a known security problem | Read | Small |
 | 12 | The database allows more than one primary destination | Read | Small |
 | 25 | One error type sends its text straight to the window | Read | Small |
+| 129 | The tests on the real clouds leave empty folders behind | Tested | Small |
 | 10 | Clean-up after a failed photo upload isn't waited for | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
 
@@ -135,13 +135,15 @@ Each one is done with `/design-review` and its number. It changes nothing before
 
 **Where:** `wizard.rs`, `rclone*.rs` and `destination_session.rs` in `src-tauri/src/storage/cloud`, `src-tauri/src/ui/destination_commands.rs`, `src/cloud_setup.rs` and `src/destinations.rs`.
 
-**Hard cases:** the login expires, the user stops halfway, the folder has another vault, the storage changes during a sync, a new provider is added.
+**Hard cases:** the login expires, the user stops halfway, the folder has another vault, the storage changes during a sync, the provider slows the app down (issue 128), a new provider is added.
+
+**Measured in the trial of Decision-013:** a new rclone for each step costs about 1 second on Backblaze B2, and 1.5 to 4 seconds on Google Drive and OneDrive, also if the step does almost nothing. The new sync has at least eight steps, so this is more than 20 of its 59 seconds for a very large vault.
 
 ### 121. Sharing, and if Backblaze B2 stays
 
 **Why:** issues 19, 20, 64, 65, 98, 109 and 114 and a part of issue 15 are all about packages, contacts and the logins in them. Several change the format of a package, and that should happen only once. It comes after issue 94, because that changes the keys that shares use.
 
-**It also decides if the app keeps Backblaze B2.** `.claude/reviews/issue-15-state.md` says what speaks for and against it, and has a design for the login in a package.
+**It also decides if the app keeps Backblaze B2.** `.claude/reviews/issue-15-state.md` says what speaks for and against it, and has a design for the login in a package. The new way to sync works on B2 too: it passed the same trial as the other two, and was the fastest (see the result in [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)).
 
 **Where:** `src-tauri/src/sharing`, `src-tauri/src/storage/sharing.rs`, `src-tauri/src/ui/sharing_commands.rs`, `src/shares.rs` and `src/contacts.rs`.
 
@@ -680,30 +682,6 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **How to test:** `cargo audit` passes without the line in `.cargo/audit.toml`, and showing a file in the file manager still works on Linux.
 
-### 91. Trial: sync without overwriting files, on real clouds
-
-**What it is:** the first step of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). It shows on real clouds what the simulation (`src-tauri/tests/sync-simulation/sync_simulation.py`) can only assume. Issues 94 and 95 must wait for it.
-
-**What it tests**, on Google Drive and OneDrive, with the rclone version of the releases (`scripts/tools.json`):
-
-1. Two devices sync at the same moment for several minutes, are stopped at random, and change the password. The checks are the same as in the simulation.
-2. How long it takes until a new file is listed, measured a few hundred times. Rule K8 needs that number. Until it is known, the waiting time is one hour.
-3. A vault with 100,000 files of three blobs: the time, memory and size of one sync after one change, with real encryption and SQLCipher.
-4. Deleting for good, with the two devices of point 1. For a single file, the tests on the real clouds already show it (`deleted_list_is_gone` in `scenarios_real_cloud.rs`), also with the rclone of the releases. Don't look at the size of OneDrive's trash, as the earlier check did: it stays 0 after a normal delete too.
-
-**Backblaze B2 comes last**, and nothing waits for it: the review of sharing (issue 121) decides if the app keeps it.
-
-**The design doesn't work** if one of these happens. Then the user chooses again:
-
-- One of the checks of the simulation fails.
-- A file that was listed once is missing in a later listing, although nobody removed it, or it takes longer than an hour until a new one is listed.
-- A list or keyring that was deleted for good can still be read.
-- The sync in point 3 takes more than a minute at 20 Mbit/s, or more than 500 MB of memory. Then the small files with only the changes (idea 97) must be part of the design from the start.
-
-**What the user must do:** load the login variables in a terminal, as described in `docs/guides/development.md`, and start the trial with one command. The rest runs by itself, in folders with random names that it removes afterwards.
-
-**Afterwards:** the code of the trial is thrown away. Its result goes in the decision record, under "Result of the trial".
-
 ### 94. A vault key of its own, in keyrings that are never overwritten
 
 **What happens today:** the password makes the keys that encrypt everything. So a new password encrypts all file keys and the list again. Other devices are locked out (issue 2), shares stop working (issue 4), backups keep the old password (issue 49), and a recovery can be refused without a message (issue 80).
@@ -712,7 +690,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **Until it's fixed:** if somebody knows your password and your vault is on Google Drive or OneDrive, make a new vault, move your files to it, and delete the folder of the old one, also from the trash. The same goes for an S3 bucket that keeps versions, but there it will always be needed.
 
-**What to build:** the part "Keys" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules K1 to K13, and F1 to F3 for the keyrings in backups. The trial (issue 91) and the review of the open vault (issue 119) must be done first, because the review decides who holds the keys. It works without issue 95: the one list that there is now is then encrypted with the newest vault key.
+**What to build:** the part "Keys" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules K1 to K13, and F1 to F3 for the keyrings in backups. The review of the open vault (issue 119) must be done first, because it decides who holds the keys. What the trial found is in the decision, under "Result of the trial". It works without issue 95: the one list that there is now is then encrypted with the newest vault key.
 
 - A random vault key, and a new one for each password change. File keys are no longer encrypted with something that a password change touches.
 - A keyring with all keys so far, locked with the password (and the key file on the USB drive), and a second time with the recovery phrase. It replaces `vault-header.json`. The decision has a table of what goes in and where the rest goes.
@@ -725,17 +703,20 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 - Fetching a vault first tries the copy that is still on the computer (`find_fitting_header` in `src-tauri/src/auth/ceremonies/fetched_vault.rs`). It then has to try all keys in the keyring instead of the saved headers. If the local database is locked with one of them, a copy from before a password change opens, and is no longer put aside.
 - A password change sends the keyring to the vault's storage and all backups of this device, and starts a sync there. The window names the backups that still open with the old password, also those that another device updates.
 - Fix issues 67, 107 and 112 with it. They are small and in the same code.
+- An empty or incomplete keyring counts as damaged (K7), and not as an error of the cloud: OneDrive shows every file as empty while it is uploaded, and an interrupted upload can leave it like that. rclone then says "corrupted on transfer".
+- If a listed keyring is gone before it is downloaded, the sync starts again. That is normal when two devices sync. A new device that finds a list that it can't open also starts again, with the keyrings, because the password may have been changed in that moment.
 - After a password change, the window also says that someone who knows the old password must lose their access to the cloud folder. Otherwise they can still put faked files in it (see the consequences in the decision).
 
 **Decide first** with `/interactive-design`:
 
+- **How long a device waits in K8.** In the trial, all 912 new files were in the first listing, at most about 2 seconds after the upload. But that was from one place. The trial suggests 10 minutes. Until this is decided, it is one hour.
 - **The exact format of the keyring:** how the password and the phrase lock it, and how each vault key proves it (K12). Try to use only what the app already uses today. Issues 22 and 38 are about what can be read without the password.
 - **What the window offers if a keyring stops the sync and nobody knows its password.** It can be a fake by someone with an old password, or the user has forgotten it. If it is a fake and somebody types the old password, the attacker can read everything new. Refusing every password that was replaced isn't enough as a rule: adding a phrase also makes a new vault key, but keeps the password (K13).
 - How the local database is locked. Solve issue 105 with it, so the format of the database only changes once.
 
 Then check it as the decision describes under "How the keyring is checked": the list of attacks before it is built, a test for each of them, and at the end a new session that tries to break it.
 
-**How to test:** a scenario test for each of the rules K1 to K11, with the same steps as the situation in the simulation, and the check that fails there when the rule is broken. For K12, put faked keyrings in the cloud: one with a vault key of its own that says that it replaces all others, a real one in which one byte was changed, and one with the readable part of one keyring and the locked part of another. A device that has the vault must ignore them without asking for a password, and a new device must refuse them, with the password and with the phrase. Also one that was made with an old password, and says that it has all keys but can only prove the old ones: a device with the newest key must ignore it. A device that was off during the password change asks for the new password once, opens the real keyring with it, and ignores the fake after that. For K4: copy a computer, and change the password on both at the same moment. Files from both must still open. For K11: a device that has seen a keyring in the folder must not ask before the waiting time is over. For K13: after a password change with the 24 words, the phrase opens the vault. After one without them, it doesn't, and the window says so. A phrase that was added on one device works after the other ones have synced. After two password changes at the same moment, no phrase works, and the window offers a new one. For F1 to F3: a backup gets the new keyring without waiting, also if its drive was connected days later, and nothing is written to a backup that was filled and is now empty.
+**How to test:** the mock cloud must also do what the trial found: a new file is empty at first, and a listed file is gone before the download. Then a scenario test for each of the rules K1 to K11, with the same steps as the situation in the simulation, and the check that fails there when the rule is broken. For K12, put faked keyrings in the cloud: one with a vault key of its own that says that it replaces all others, a real one in which one byte was changed, and one with the readable part of one keyring and the locked part of another. A device that has the vault must ignore them without asking for a password, and a new device must refuse them, with the password and with the phrase. Also one that was made with an old password, and says that it has all keys but can only prove the old ones: a device with the newest key must ignore it. A device that was off during the password change asks for the new password once, opens the real keyring with it, and ignores the fake after that. For K4: copy a computer, and change the password on both at the same moment. Files from both must still open. For K11: a device that has seen a keyring in the folder must not ask before the waiting time is over. For K13: after a password change with the 24 words, the phrase opens the vault. After one without them, it doesn't, and the window says so. A phrase that was added on one device works after the other ones have synced. After two password changes at the same moment, no phrase works, and the window offers a new one. For F1 to F3: a backup gets the new keyring without waiting, also if its drive was connected days later, and nothing is written to a backup that was filled and is now empty.
 
 Also: a file that was shared before the change opens afterwards, and the phrase opens files from before two password changes. Update the invariants 9, 14, 18 and 19, `docs/how-it-works`, the glossary and `.claude/rules`.
 
@@ -749,9 +730,16 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 
 1. **Versions and merging in the database:** a version for each field, marks for deleted files and revoked shares, and one function that merges rows into any table. "Pull & Sync" uses it instead of exchanging the database.
 2. **Lists with new names:** the sync reads all, merges, writes one and removes the others, with the part that issue 94 built for keyrings. Don't build it a second time. A list then never has files that still wait for upload (L2), so a fetch no longer needs `add_waiting_blobs` (`fetched_vault.rs`) and `take_over_newer_files` (`recover_with_phrase.rs`). "Pull & Sync", the checks for conflicts and the history from Decision-012 go away.
+
+   What the trial showed for this part (see "Result of the trial" in the decision):
+
+   - Remember the names of the lists that were opened, with a checksum of what was in them, and don't download those again. Otherwise a sync of 100,000 files takes almost a minute at 20 Mbit/s. But compare the size in the listing, and download the list again from time to time, for example once a week. Otherwise nobody notices if the provider has damaged it. Test both.
+   - Keep the list small: file keys without a second encryption, and folders as numbers. A list of 100,000 files then has 26 MB.
+   - Merge the folders before the files. SQLite otherwise looks through all files for each folder, because `parent_id` has no index.
+   - An empty or incomplete list counts as damaged (L4), and one that is gone before the download is left out. Both are normal, and not an error.
 3. **Backups** (L11 and F1 to F3): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again.
 
-**How to test:** a scenario test for each of the rules L1 to L12 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. For L12, let a blob never show up in the mock cloud: its copy must stay on the device, and it must be sent again. For M5, pack two files together and delete one on each device. After the first deletion the other file must still open, and after both devices have synced, the key must be gone. For F1, sync a file to the vault's storage and let its upload to the backup fail: the list in the backup must not have the file. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. Update the invariants 10 and 20 and `.claude/rules`.
+**How to test:** a scenario test for each of the rules L1 to L12 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. For L12, let a blob never show up in the mock cloud: its copy must stay on the device, and it must be sent again. For M5, pack two files together and delete one on each device. After the first deletion the other file must still open, and after both devices have synced, the key must be gone. For F1, sync a file to the vault's storage and let its upload to the backup fail: the list in the backup must not have the file. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. The mock cloud must also do what the trial found: a new file is empty at first, and a listed file is gone before the download. Update the invariants 10 and 20 and `.claude/rules`.
 
 **By hand, after the last part:** the user changes things on two real devices while both are offline, and then syncs both.
 
@@ -1127,6 +1115,30 @@ It doesn't wait for issue 94, because it is small, and somebody can lose their o
 **Why it was missing:** the file dialogs couldn't be answered in a test. Now `answerFileDialog` (`src-tauri/tests/e2e/helpers/vault.js`) does that.
 
 **What to build:** a spec with one vault. Upload a text file, open it and see its contents, save it to a folder and compare the bytes, and delete it. Do the same with a file of more than one chunk, without opening it. Lock and unlock in between: a file that was uploaded before must still open. Issue 68 adds the empty file. "Pull & Sync" isn't part of this, because issue 95 changes it, and sharing waits for its review (issue 121).
+
+### 128. OneDrive can stop answering for minutes, and the app doesn't say so
+
+**Don't fix this on its own:** the review of the cloud connections (issue 120) decides how.
+
+**What happens:** after many requests in a few minutes, OneDrive answers "Too many requests" and asks the app to wait for about two minutes. rclone waits, but nobody else knows about it. The window looks as if the upload hangs. If it takes longer than five minutes, the app stops rclone, and the user gets an error that doesn't name the reason. It is most likely in the first upload of a large vault.
+
+**How sure:** partly tested. The trial of Decision-013 met this limit with two vaults that synced without a pause for some minutes, and rclone's log shows the answer. In the app, it was only read in the code: nothing in `src-tauri/src/storage/cloud` looks for it.
+
+**Why:** `run_rclone` (`src-tauri/src/storage/cloud/rclone_subprocess.rs`) only sees how rclone ends. The five minutes are `operation_timeout_seconds` in `sync_config.rs`.
+
+**It can be related to issue 44:** all users of rclone share one login for OneDrive, and may share a limit too. That wasn't tested.
+
+**How to test:** let a mock rclone wait as long as OneDrive asked for. The window must say that OneDrive wants the app to wait, and the upload must go on after that.
+
+### 129. The tests on the real clouds leave empty folders behind
+
+**What happens:** after each run, there are new empty folders in `arx-runa-test` on Google Drive and OneDrive. On 29 December 2026 there were 101 and 86. The six that were opened had no files in them.
+
+**Why:** `cleanup_transport` (`src-tauri/src/tests/scenarios_real_cloud.rs`) only deletes files.
+
+**Suggested fix:** at the end of each test, delete its own folder `ci-…` for good, with `rclone purge`. The old folders can be deleted by hand.
+
+**How to test:** run the tests on the real clouds, and look into `arx-runa-test` afterwards.
 
 ## Ideas for later
 

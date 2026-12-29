@@ -1,7 +1,7 @@
 # Decision-013: No file in the cloud is overwritten
 
 **Date**: 2026-12-27  
-**Status**: Accepted. A trial comes first (issue 91 in [Known Issues](../known-issues.md))
+**Status**: Accepted. It passed a trial on real clouds on 29 December 2026, see [the result](#result-of-the-trial)
 
 ## Context
 
@@ -55,7 +55,7 @@ Most rules were found or confirmed by a simulation, `src-tauri/tests/sync-simula
 | K5 | A device remembers one keyring: the newest that it knows, from the moment it is made. If it got lost, it is sent again. | `new_keyring_never_arrives` |
 | K6 | A key is only used for lists once its keyring can be seen, and a device never goes back to an older key. | `new_keyring_never_arrives_but_the_list_does` |
 | K7 | A keyring only counts if it was downloaded and opened. A damaged one is ignored, and removed by the device that sent it. It has a checksum, so the app doesn't ask for a password that can't work. | `new_keyring_arrives_damaged` |
-| K8 | If a device's keyring is missing, it waits before it sends it again: longer than a new file can take to show up (one hour, until the trial has measured it). It doesn't sync meanwhile, and the window says why. Otherwise it can bring an old password back, because a newer keyring may be there that it can't see yet. | `new_keyring_shows_up_late` |
+| K8 | If a device's keyring is missing, it waits before it sends it again: longer than a new file can take to show up (one hour, until issue 94 decides: the trial suggests 10 minutes). It doesn't sync meanwhile, and the window says why. Otherwise it can bring an old password back, because a newer keyring may be there that it can't see yet. | `new_keyring_shows_up_late` |
 | K9 | But it does send it again. Otherwise the old password works again after the provider puts the folder back to an earlier day. | `provider_puts_the_old_keyring_back` |
 | K10 | It looks again right before it writes a keyring. If anything has changed, it stops, and the next sync starts from the beginning. | `computer_sleeps_before_it_writes_a_keyring` |
 | K11 | If there is no keyring at all, a device that has seen one in this folder waits first, as in K8. After that, the app asks the user, because it can be the wrong folder. | none |
@@ -205,4 +205,50 @@ The names and folders in the cloud, the keyring, how the phrase opens it, the fo
 
 ## Result of the trial
 
-Not done yet. Issue 91 says what it tests, and which result means that this design doesn't work.
+**Done on 29 December 2026. The design works on Google Drive, OneDrive and Backblaze B2**, with rclone 1.76.1. For large vaults, a device should remember which lists it has opened, see "Speed".
+
+**How it was tested:** with the rules and checks of the simulation, unchanged, but in real cloud folders. Two devices synced at the same time, each with its own rclone, which was stopped at random moments. A third one read the folder the whole time, as a new device would, and the checks ran on what it found. Rule L12 was added, because the simulation doesn't have it. The waiting time of K8 was one minute. Rules that were broken on purpose were noticed here too.
+
+| | Google Drive | OneDrive | Backblaze B2 |
+|---|---|---|---|
+| Vaults, and syncs in them | 9 and 765 | 7 and 711 | 5 and 1,580 |
+| Stopped at a random moment | 175 times | 81 times | 395 times |
+| Password changes | 63 | 28 | 39 |
+| Vaults that failed a check | 0 | 1, see below | 0 |
+| New files that were in the first listing | 304 of 304 | 304 of 304 | 304 of 304 |
+| Files that were listed once and missing later | 0 | 0 | 0 |
+| Files that were deleted for good and could still be read | 0 of 576 | 0 of 413 | 0 of 723 |
+
+Of the files in the last row, 304 on each cloud were small test files, and a second device asked for them by name. The others were the lists and keyrings of the syncs. They were looked for by their ID on Google Drive and OneDrive, and among the old versions on B2. A file in the normal trash is found by its ID.
+
+**The vault that failed** wasn't finished when the time ran out. Twelve devices used the same account without a break, and then all requests to OneDrive hung for minutes. The log of the next run showed the reason: OneDrive answers "Too many requests" and asks for a pause of about two minutes. The two vaults in that run got enough time, and passed. In a copy of the situation in a local folder, all four vaults failed in the same way with too little time, and none with enough.
+
+**What real clouds do that the simulation doesn't:**
+
+- **OneDrive shows a file while it is still being uploaded, and it is empty until then.** An interrupted upload can leave it like that. So a device often sees a damaged list or keyring, and must ignore it (K7, L4) instead of reporting an error. Google Drive and B2 only show complete files.
+- **A listed file can be gone before it is downloaded**, because another device has removed it. This happened 295 times. If it is a list, the device goes on without it. If it is a keyring, the sync starts again.
+- **A new device can find a list that it can't open**, if the password is changed while it reads the folder. It then starts again with the keyrings.
+- **OneDrive limits how much is asked in a few minutes** (issue 128). A sync then takes minutes longer, but nothing is lost.
+
+**The waiting time of K8:** no new file took longer than the first listing, which was done at most 2.1 seconds after the upload. All devices were in the same place, and others may see a file later. So the time should be much longer than that. 10 minutes is a suggestion, and issue 94 decides.
+
+### Speed
+
+A vault with 100,000 files of three blobs in 1,000 folders, with the app's own encryption and SQLCipher, at 20 Mbit/s, and with a new rclone for each step, as the app does it now. One file was renamed.
+
+| Seconds for one sync | Google Drive | OneDrive | Backblaze B2 |
+|---|---|---|---|
+| The device with the change: gets the old list, sends the new one, gets it back to check it, and removes the old one | 58 | 59 | 41 |
+| The same, but it doesn't get the old list again, because it has opened it before | 43 | 43 | 30 |
+| The other device: gets the new list and merges it | 24 | 23 | 17 |
+
+- **The limit was one minute, so the first row is too close to it.** With a simpler format, the list had 33 MB instead of 26 MB, and the same sync took 66 seconds on OneDrive. So a device should remember the names of the lists that it has opened, with a checksum of what was in them. No device changes a list, and a new one still has to be downloaded and opened first (L4). If a device forgets what it has opened, it only downloads the list again. The weak point: if the provider damages a list later, the device doesn't notice it until the next change. So it also compares the size in the listing, and downloads the list again from time to time. Then the small files with only the changes aren't needed from the start (chosen on 29 December 2026).
+- **Memory:** 83 MB for the sync and 101 MB for rclone, of the 500 MB that were allowed. The app's window isn't counted.
+- **The list has 26 MB**, if the file keys in it aren't encrypted a second time. More than half of it is the names and checksums of the blobs. The database has 121 MB.
+- **A new device** needs 36 seconds on OneDrive to get the list (of 33 MB) and store it.
+- **Starting rclone and connecting** takes about 1 second for each step on B2, and 1.5 to 4 seconds on the others. Together that is more than 20 of the 59 seconds, so one rclone that keeps running (issue 120) would help more than a smaller list.
+- Two devices that change something at the same moment need longer, because each one also gets the list of the other. That wasn't measured.
+
+### Not tested
+
+Devices in different places, a folder with 300,000 blobs (one sync must never list them all, only look them up by name), a provider that cheats, the part for the phrase (K13), and backups (F1 to F3). The app's own code doesn't exist yet: each rule still needs its test there.
