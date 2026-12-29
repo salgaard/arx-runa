@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use super::keys::SessionKeys;
+use super::open_vault::{OpenVault, UnlockMethods};
 use crate::auth::KeySource;
 use crate::auth::config;
 use crate::auth::error::{AuthenticationError, KeySourceError};
@@ -63,7 +64,7 @@ struct TimerContext {
     counter: watch::Receiver<u32>,
     gate_and_counter: Arc<AtomicU32>,
     stoppable_work: watch::Sender<()>,
-    vault_id: Arc<RwLock<Option<String>>>,
+    open_vault: Arc<RwLock<Option<OpenVault>>>,
     vault_db_path: Arc<RwLock<Option<PathBuf>>>,
     rclone_conf_path: Arc<RwLock<Option<PathBuf>>>,
 }
@@ -84,10 +85,8 @@ pub struct SessionManager {
     failed_attempts: Arc<AtomicU32>,
     backoff_deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
     event_sender: broadcast::Sender<SessionEvent>,
-    /// Deadline for the current session timeout, updated on every timer restart.
-    timer_deadline: Arc<RwLock<Option<tokio::time::Instant>>>,
-    /// Active vault identifier, populated on session install and cleared on lock.
-    vault_id: Arc<RwLock<Option<String>>>,
+    /// The open vault, populated on session install and cleared on lock.
+    open_vault: Arc<RwLock<Option<OpenVault>>>,
     /// Path to the vault database file, populated on session install and cleared on lock.
     vault_db_path: Arc<RwLock<Option<PathBuf>>>,
     /// Path to the session-lived `rclone.conf` file inside the process-owned temp directory.
@@ -166,8 +165,7 @@ impl SessionManager {
             failed_attempts: Arc::new(AtomicU32::new(0)),
             backoff_deadline: Arc::new(Mutex::new(None)),
             event_sender,
-            timer_deadline: Arc::new(RwLock::new(None)),
-            vault_id: Arc::new(RwLock::new(None)),
+            open_vault: Arc::new(RwLock::new(None)),
             vault_db_path: Arc::new(RwLock::new(None)),
             rclone_conf_path: Arc::new(RwLock::new(None)),
         }
@@ -192,8 +190,7 @@ impl SessionManager {
             failed_attempts: Arc::new(AtomicU32::new(0)),
             backoff_deadline: Arc::new(Mutex::new(None)),
             event_sender,
-            timer_deadline: Arc::new(RwLock::new(None)),
-            vault_id: Arc::new(RwLock::new(None)),
+            open_vault: Arc::new(RwLock::new(None)),
             vault_db_path: Arc::new(RwLock::new(None)),
             rclone_conf_path: Arc::new(RwLock::new(None)),
         }
@@ -216,7 +213,7 @@ impl SessionManager {
         key_source: Option<&(dyn KeySource + Send + Sync)>,
         salt: &[u8; 32],
         parameters: &Argon2Params,
-        vault_id: String,
+        vault: OpenVault,
     ) -> Result<(), AuthenticationError> {
         let _authenticate_permit = self
             .authenticate_gate
@@ -301,11 +298,11 @@ impl SessionManager {
         *self.backoff_deadline.lock().unwrap() = None;
 
         // Open SQLCipher database with derived key after keys are validated.
-        let db_path = vault_db_path(&vault_id);
+        let db_path = vault_db_path(&vault.id);
         let metadata_store = if db_path.exists() {
             match SqlCipherMetadataStore::open(&db_path, derived.sqlcipher_key.expose()).await {
                 Ok(store) => {
-                    tracing::info!("opened vault metadata database for vault_id={}", vault_id);
+                    tracing::info!("opened vault metadata database for vault_id={}", vault.id);
                     Some(Arc::new(store))
                 }
                 Err(error) => {
@@ -330,8 +327,8 @@ impl SessionManager {
         }
         // Before the gate opens, so that no operation starts with the ID of the last vault.
         {
-            let mut vault_id_guard = self.vault_id.write().await;
-            *vault_id_guard = Some(vault_id);
+            let mut open_vault_guard = self.open_vault.write().await;
+            *open_vault_guard = Some(vault);
         }
         {
             let mut vault_db_path_guard = self.vault_db_path.write().await;
@@ -390,8 +387,8 @@ impl SessionManager {
             *lifecycle_guard = LifecycleState::Expired;
         }
         {
-            let mut vault_id_guard = self.vault_id.write().await;
-            *vault_id_guard = None;
+            let mut open_vault_guard = self.open_vault.write().await;
+            *open_vault_guard = None;
         }
         {
             let mut vault_db_path_guard = self.vault_db_path.write().await;
@@ -543,7 +540,7 @@ impl SessionManager {
         &self,
         _reservation: SessionInstallReservation,
         mut keys: SessionKeys,
-        vault_id: String,
+        vault: OpenVault,
         vault_db_path: &std::path::Path,
     ) -> Result<(), AuthenticationError> {
         if !Self::derived_keys_are_initialized(&keys) {
@@ -561,7 +558,7 @@ impl SessionManager {
                 Ok(store) => {
                     tracing::info!(
                         "opened vault metadata database for vault_id={} (ceremony install)",
-                        vault_id
+                        vault.id
                     );
                     Some(Arc::new(store))
                 }
@@ -593,8 +590,8 @@ impl SessionManager {
         *self.backoff_deadline.lock().unwrap() = None;
         // Before the gate opens, so that no operation starts with the ID of the last vault.
         {
-            let mut vault_id_guard = self.vault_id.write().await;
-            *vault_id_guard = Some(vault_id);
+            let mut open_vault_guard = self.open_vault.write().await;
+            *open_vault_guard = Some(vault);
         }
         {
             let mut vault_db_path_guard = self.vault_db_path.write().await;
@@ -617,11 +614,11 @@ impl SessionManager {
     pub(crate) async fn install_session(
         &self,
         keys: SessionKeys,
-        vault_id: String,
+        vault: OpenVault,
         vault_db_path: &std::path::Path,
     ) -> Result<(), AuthenticationError> {
         let reservation = self.reserve_session_install().await?;
-        self.finalize_session_install(reservation, keys, vault_id, vault_db_path)
+        self.finalize_session_install(reservation, keys, vault, vault_db_path)
             .await
     }
 
@@ -640,7 +637,7 @@ impl SessionManager {
     pub(crate) async fn swap_active_session(
         &self,
         mut new_keys: SessionKeys,
-        vault_id: String,
+        vault: OpenVault,
     ) -> Result<(), AuthenticationError> {
         if !Self::derived_keys_are_initialized(&new_keys) {
             tracing::error!("swap_active_session received an all-zero session key buffer");
@@ -667,7 +664,7 @@ impl SessionManager {
                 Ok(store) => {
                     tracing::info!(
                         "swapped vault metadata database connection for vault_id={}",
-                        vault_id
+                        vault.id
                     );
                     Some(Arc::new(store))
                 }
@@ -701,8 +698,8 @@ impl SessionManager {
         }
         self.restart_timer().await;
         {
-            let mut vault_id_guard = self.vault_id.write().await;
-            *vault_id_guard = Some(vault_id);
+            let mut open_vault_guard = self.open_vault.write().await;
+            *open_vault_guard = Some(vault);
         }
         Ok(())
     }
@@ -797,21 +794,25 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Returns the seconds remaining until session timeout, or `None` if not `Active`.
-    pub async fn remaining_seconds(&self) -> Option<u64> {
-        if self.state().await != LifecycleState::Active {
-            return None;
-        }
-        let deadline = *self.timer_deadline.read().await;
-        deadline.map(|d| {
-            let now = tokio::time::Instant::now();
-            if d > now { (d - now).as_secs() } else { 0 }
-        })
-    }
-
     /// Returns the active vault identifier, or `None` if not `Active`.
     pub async fn active_vault_id(&self) -> Option<String> {
-        self.vault_id.read().await.clone()
+        let open_vault = self.open_vault.read().await;
+        open_vault.as_ref().map(|vault| vault.id.clone())
+    }
+
+    /// Returns what opens the vault that is open now, or `None` if no vault is open.
+    pub(crate) async fn unlock_methods(&self) -> Option<UnlockMethods> {
+        let open_vault = self.open_vault.read().await;
+        open_vault.as_ref().map(|vault| vault.unlock_methods)
+    }
+
+    /// Remembers a header that has changed without new keys. With new keys, use
+    /// [`Self::swap_active_session`].
+    pub(crate) async fn update_open_vault(&self, vault: OpenVault) {
+        let mut open_vault = self.open_vault.write().await;
+        if open_vault.is_some() {
+            *open_vault = Some(vault);
+        }
     }
 
     /// Records a failed authentication attempt and sets the backoff deadline.
@@ -894,10 +895,6 @@ impl SessionManager {
             let _ = handle.cancel.send(());
             let _ = handle.join.await;
         }
-        {
-            let mut deadline_guard = self.timer_deadline.write().await;
-            *deadline_guard = None;
-        }
     }
 
     /// Cancels and respawns the timeout task.
@@ -908,10 +905,6 @@ impl SessionManager {
         }
         self.gate_and_counter
             .fetch_and(!GATE_CLOSED_BY_TIMEOUT_FLAG, Ordering::SeqCst);
-        {
-            let mut deadline_guard = self.timer_deadline.write().await;
-            *deadline_guard = Some(tokio::time::Instant::now() + self.timeout);
-        }
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let timeout = self.timeout;
@@ -923,7 +916,7 @@ impl SessionManager {
             counter: self.operation_counter_receiver.clone(),
             gate_and_counter: Arc::clone(&self.gate_and_counter),
             stoppable_work: self.stoppable_work.clone(),
-            vault_id: Arc::clone(&self.vault_id),
+            open_vault: Arc::clone(&self.open_vault),
             vault_db_path: Arc::clone(&self.vault_db_path),
             rclone_conf_path: Arc::clone(&self.rclone_conf_path),
         };
@@ -1025,7 +1018,7 @@ impl SessionManager {
             }
             *lifecycle_guard = LifecycleState::Expired;
         }
-        *context.vault_id.write().await = None;
+        *context.open_vault.write().await = None;
         *context.vault_db_path.write().await = None;
 
         let _ = context.event_sender.send(SessionEvent::Locked);
@@ -1048,7 +1041,9 @@ mod tests {
     use tokio::time::{sleep, timeout};
     use zeroize::Zeroizing;
 
-    use super::{LifecycleState, PRE_WARNING_SECONDS, SessionEvent, SessionManager};
+    use super::{
+        LifecycleState, OpenVault, PRE_WARNING_SECONDS, SessionEvent, SessionManager, UnlockMethods,
+    };
     use crate::auth::{AuthenticationError, KeySource, KeySourceError, MockKeySource};
     use crate::memory::platform::{clear_last_release_snapshot, take_last_release_snapshot};
 
@@ -1058,6 +1053,16 @@ mod tests {
         parallelism: 1,
     };
     const TEST_SALT: [u8; 32] = [0x44u8; 32];
+
+    fn test_vault() -> OpenVault {
+        OpenVault {
+            id: "test-vault".to_owned(),
+            unlock_methods: UnlockMethods {
+                key_file: false,
+                recovery_phrase: false,
+            },
+        }
+    }
 
     struct NotFoundKeySource;
     struct InvalidSizeKeySource;
@@ -1085,13 +1090,7 @@ mod tests {
 
     async fn authenticate_tier1(manager: &SessionManager) {
         manager
-            .authenticate(
-                b"password",
-                None,
-                &TEST_SALT,
-                &TEST_PARAMS,
-                "test-vault".to_owned(),
-            )
+            .authenticate(b"password", None, &TEST_SALT, &TEST_PARAMS, test_vault())
             .await
             .expect("tier1 authentication should succeed");
     }
@@ -1104,7 +1103,7 @@ mod tests {
                 Some(&key_source),
                 &TEST_SALT,
                 &TEST_PARAMS,
-                "test-vault".to_owned(),
+                test_vault(),
             )
             .await
             .expect("tier2 authentication should succeed");
@@ -1159,13 +1158,7 @@ mod tests {
         authenticate_tier1(&manager).await;
 
         let error = manager
-            .authenticate(
-                b"password",
-                None,
-                &TEST_SALT,
-                &TEST_PARAMS,
-                "test-vault".to_owned(),
-            )
+            .authenticate(b"password", None, &TEST_SALT, &TEST_PARAMS, test_vault())
             .await
             .expect_err("re-authentication while active must fail");
 
@@ -1177,20 +1170,8 @@ mod tests {
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
 
         let (first, second) = tokio::join!(
-            manager.authenticate(
-                b"password",
-                None,
-                &TEST_SALT,
-                &TEST_PARAMS,
-                "test-vault".to_owned()
-            ),
-            manager.authenticate(
-                b"password",
-                None,
-                &TEST_SALT,
-                &TEST_PARAMS,
-                "test-vault".to_owned()
-            ),
+            manager.authenticate(b"password", None, &TEST_SALT, &TEST_PARAMS, test_vault()),
+            manager.authenticate(b"password", None, &TEST_SALT, &TEST_PARAMS, test_vault()),
         );
 
         let success_count = usize::from(first.is_ok()) + usize::from(second.is_ok());
@@ -1213,7 +1194,7 @@ mod tests {
                 Some(&source),
                 &TEST_SALT,
                 &TEST_PARAMS,
-                "test-vault".to_owned(),
+                test_vault(),
             )
             .await
             .expect_err("missing key source must fail authentication");
@@ -1232,7 +1213,7 @@ mod tests {
                 Some(&source),
                 &TEST_SALT,
                 &TEST_PARAMS,
-                "test-vault".to_owned(),
+                test_vault(),
             )
             .await
             .expect_err("invalid-size key source must fail authentication");
@@ -1251,7 +1232,7 @@ mod tests {
                 Some(&source),
                 &TEST_SALT,
                 &TEST_PARAMS,
-                "test-vault".to_owned(),
+                test_vault(),
             )
             .await
             .expect_err("io-failing key source must fail authentication");
@@ -1482,14 +1463,13 @@ mod tests {
         assert!(manager.session.read().await.is_none());
         assert_eq!(manager.active_vault_id().await, None);
         assert!(manager.begin_operation().is_err());
-        assert_eq!(manager.remaining_seconds().await, None);
     }
 
     /// Otherwise work for the vault that was open before could start in the new one.
     #[tokio::test(start_paused = true)]
     async fn test_operations_start_only_when_the_new_vault_id_is_known() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
-        let id_in_use = manager.vault_id.read().await;
+        let id_in_use = manager.open_vault.read().await;
         let manager_for_unlock = Arc::clone(&manager);
         let unlock = tokio::spawn(async move { authenticate_tier1(&manager_for_unlock).await });
         sleep(Duration::from_millis(400)).await;
@@ -1732,7 +1712,7 @@ mod tests {
         manager
             .install_session(
                 keys,
-                "test-vault".to_owned(),
+                test_vault(),
                 std::path::Path::new("/tmp/test-vault.db"),
             )
             .await
@@ -1752,13 +1732,7 @@ mod tests {
             let manager_for_auth = Arc::clone(&manager);
             tokio::spawn(async move {
                 manager_for_auth
-                    .authenticate(
-                        b"password",
-                        None,
-                        &TEST_SALT,
-                        &TEST_PARAMS,
-                        "test-vault".to_owned(),
-                    )
+                    .authenticate(b"password", None, &TEST_SALT, &TEST_PARAMS, test_vault())
                     .await
             })
         };
@@ -1787,7 +1761,7 @@ mod tests {
         manager
             .install_session(
                 first,
-                "test-vault".to_owned(),
+                test_vault(),
                 std::path::Path::new("/tmp/test-vault.db"),
             )
             .await
@@ -1795,7 +1769,7 @@ mod tests {
         let error = manager
             .install_session(
                 second,
-                "test-vault".to_owned(),
+                test_vault(),
                 std::path::Path::new("/tmp/test-vault.db"),
             )
             .await
@@ -1812,7 +1786,7 @@ mod tests {
         manager
             .install_session(
                 keys,
-                "test-vault".to_owned(),
+                test_vault(),
                 std::path::Path::new("/tmp/test-vault.db"),
             )
             .await
@@ -1824,7 +1798,7 @@ mod tests {
         manager
             .install_session(
                 fresh_keys,
-                "test-vault".to_owned(),
+                test_vault(),
                 std::path::Path::new("/tmp/test-vault.db"),
             )
             .await
@@ -1840,7 +1814,7 @@ mod tests {
         manager
             .install_session(
                 first,
-                "test-vault".to_owned(),
+                test_vault(),
                 std::path::Path::new("/tmp/test-vault.db"),
             )
             .await
@@ -1860,7 +1834,7 @@ mod tests {
         let new_kek_copy = *new_keys.key_encryption_key.expose();
 
         manager
-            .swap_active_session(new_keys, "test-vault".to_owned())
+            .swap_active_session(new_keys, test_vault())
             .await
             .expect("swap must succeed while Active");
 
@@ -1878,7 +1852,7 @@ mod tests {
         let keys = derive_test_session_keys().await;
 
         let error = manager
-            .swap_active_session(keys, "test-vault".to_owned())
+            .swap_active_session(keys, test_vault())
             .await
             .expect_err("swap from NoSession must fail");
 
@@ -1916,7 +1890,7 @@ mod tests {
                 Some(&source),
                 &TEST_SALT,
                 &TEST_PARAMS,
-                "test-vault".to_owned(),
+                test_vault(),
             )
             .await;
 
@@ -1938,7 +1912,7 @@ mod tests {
                 Some(&source),
                 &TEST_SALT,
                 &TEST_PARAMS,
-                "test-vault".to_owned(),
+                test_vault(),
             )
             .await;
 
@@ -1951,7 +1925,7 @@ mod tests {
                     Some(&source2),
                     &TEST_SALT,
                     &TEST_PARAMS,
-                    "test-vault".to_owned(),
+                    test_vault(),
                 )
                 .await;
         });
@@ -1976,7 +1950,7 @@ mod tests {
                 Some(&source),
                 &TEST_SALT,
                 &TEST_PARAMS,
-                "test-vault".to_owned(),
+                test_vault(),
             )
             .await;
         let manager2 = Arc::clone(&manager);
@@ -1988,7 +1962,7 @@ mod tests {
                     Some(&s),
                     &TEST_SALT,
                     &TEST_PARAMS,
-                    "test-vault".to_owned(),
+                    test_vault(),
                 )
                 .await;
         });
@@ -2008,7 +1982,7 @@ mod tests {
                     Some(&s),
                     &TEST_SALT,
                     &TEST_PARAMS,
-                    "test-vault".to_owned(),
+                    test_vault(),
                 )
                 .await;
         });
@@ -2038,7 +2012,7 @@ mod tests {
                         Some(&s),
                         &TEST_SALT,
                         &TEST_PARAMS,
-                        "test-vault".to_owned(),
+                        test_vault(),
                     )
                     .await;
             });
@@ -2067,7 +2041,7 @@ mod tests {
                     Some(&s),
                     &TEST_SALT,
                     &TEST_PARAMS,
-                    "test-vault".to_owned(),
+                    test_vault(),
                 )
                 .await;
         });
@@ -2091,7 +2065,7 @@ mod tests {
                 Some(&fail_source),
                 &TEST_SALT,
                 &TEST_PARAMS,
-                "test-vault".to_owned(),
+                test_vault(),
             )
             .await;
 
@@ -2103,15 +2077,9 @@ mod tests {
 
         let mgr = Arc::clone(&manager);
         let success_task = tokio::spawn(async move {
-            mgr.authenticate(
-                b"password",
-                None,
-                &TEST_SALT,
-                &TEST_PARAMS,
-                "test-vault".to_owned(),
-            )
-            .await
-            .expect("tier1 auth after backoff advance must succeed")
+            mgr.authenticate(b"password", None, &TEST_SALT, &TEST_PARAMS, test_vault())
+                .await
+                .expect("tier1 auth after backoff advance must succeed")
         });
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -2143,7 +2111,7 @@ mod tests {
                 Some(&source),
                 &TEST_SALT,
                 &TEST_PARAMS,
-                "test-vault".to_owned(),
+                test_vault(),
             )
             .await;
 
@@ -2160,13 +2128,7 @@ mod tests {
         set_force_lock_failure(true);
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
         let _ = manager
-            .authenticate(
-                b"password",
-                None,
-                &TEST_SALT,
-                &TEST_PARAMS,
-                "test-vault".to_owned(),
-            )
+            .authenticate(b"password", None, &TEST_SALT, &TEST_PARAMS, test_vault())
             .await;
         set_force_lock_failure(false);
         assert_eq!(
@@ -2177,52 +2139,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_active_vault_id_populated_on_authenticate_and_cleared_on_lock() {
+    async fn test_open_vault_is_known_from_authenticate_until_lock() {
         let manager =
             SessionManager::with_timeout_and_warning(Duration::from_secs(10), Duration::ZERO);
         let salt = [0x01u8; 32];
         manager
-            .authenticate(
-                b"password",
-                None,
-                &salt,
-                &TEST_PARAMS,
-                "vault-abc".to_owned(),
-            )
+            .authenticate(b"password", None, &salt, &TEST_PARAMS, test_vault())
             .await
             .expect("authenticate must succeed");
         assert_eq!(
             manager.active_vault_id().await,
-            Some("vault-abc".to_owned())
+            Some("test-vault".to_owned())
+        );
+        assert_eq!(
+            manager.unlock_methods().await,
+            Some(test_vault().unlock_methods)
         );
         manager.lock().await;
         assert_eq!(manager.active_vault_id().await, None);
-    }
-
-    #[tokio::test]
-    async fn test_remaining_seconds_returns_none_when_not_active() {
-        let manager = SessionManager::with_timeout(Duration::from_secs(900));
-        assert!(manager.remaining_seconds().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_remaining_seconds_returns_some_when_active() {
-        let manager = SessionManager::with_timeout(Duration::from_secs(900));
-        let salt = [0x02u8; 32];
-        manager
-            .authenticate(
-                b"password",
-                None,
-                &salt,
-                &TEST_PARAMS,
-                "vault-xyz".to_owned(),
-            )
-            .await
-            .expect("authenticate must succeed");
-        let remaining = manager.remaining_seconds().await;
-        assert!(remaining.is_some());
-        assert!(remaining.unwrap() <= 900);
-        manager.lock().await;
+        assert_eq!(manager.unlock_methods().await, None);
+        manager.update_open_vault(test_vault()).await;
+        assert_eq!(manager.active_vault_id().await, None, "it is locked");
     }
 
     #[tokio::test]
@@ -2315,13 +2252,7 @@ mod tests {
         let manager = SessionManager::with_timeout(Duration::from_secs(10));
         let salt = [0x03u8; 32];
         manager
-            .authenticate(
-                b"password",
-                None,
-                &salt,
-                &TEST_PARAMS,
-                "test-vault".to_owned(),
-            )
+            .authenticate(b"password", None, &salt, &TEST_PARAMS, test_vault())
             .await
             .expect("authenticate must succeed");
         let key_bytes = manager
@@ -2392,13 +2323,7 @@ mod tests {
         // but that's okay - we're testing the structure and error handling.
         // For unit tests without actual DB files, we just verify the accessor works.
         let _ = manager
-            .authenticate(
-                b"password",
-                None,
-                &TEST_SALT,
-                &TEST_PARAMS,
-                "test-vault".to_owned(),
-            )
+            .authenticate(b"password", None, &TEST_SALT, &TEST_PARAMS, test_vault())
             .await;
 
         // Even if auth failed, after lock no store should be accessible

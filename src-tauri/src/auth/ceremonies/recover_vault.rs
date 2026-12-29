@@ -66,11 +66,11 @@ pub async fn recover_vault(
     };
 
     let header_path = local_header::header_path_for(&request.vault_db_path)?;
-    let open_session = |session_keys| {
+    let open_session = |session_keys, header: &VaultHeader| {
         session_manager.finalize_session_install(
             install_reservation,
             session_keys,
-            vault_id.to_uuid().to_string(),
+            header.into(),
             &request.vault_db_path,
         )
     };
@@ -78,12 +78,16 @@ pub async fn recover_vault(
         match find_fitting_header(&request.vault_db_path, &header, open).await? {
             FittingHeader::Given(session_keys) => {
                 local_header::replace_header(&header_path, &header).await?;
-                open_session(session_keys).await.map_err(after_recovery)?;
+                open_session(session_keys, &header)
+                    .await
+                    .map_err(after_recovery)?;
                 (header, CopyOnThisComputer::Used)
             }
             FittingHeader::Other(other, session_keys) => {
                 local_header::adopt_header(&header_path, &other).await?;
-                open_session(session_keys).await.map_err(after_recovery)?;
+                open_session(session_keys, &other.header)
+                    .await
+                    .map_err(after_recovery)?;
                 (other.header, CopyOnThisComputer::Used)
             }
             FittingHeader::None(session_keys) => {
@@ -104,7 +108,9 @@ pub async fn recover_vault(
                     &request.vault_db_path,
                 )
                 .await?;
-                let copy = fetched.put_in_place(open_session(session_keys)).await?;
+                let copy = fetched
+                    .put_in_place(open_session(session_keys, &header))
+                    .await?;
                 (header, copy)
             }
         };

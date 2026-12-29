@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::auth::LifecycleState;
+use crate::auth::UnlockMethods;
 use crate::auth::ceremonies::{
     Argon2MigrationIntent, ChangePasswordRequest, CreateVaultRequest, RecoverVaultRequest,
     RecoverWithPhraseRequest, RecoveredVault, RotateKeyFileRequest, SetupRecoveryRequest, Tier,
@@ -54,7 +55,7 @@ use crate::ui::commands_common::{
     require_active_session, sanitise_password,
 };
 use crate::ui::error::IpcError;
-use crate::ui::state::{AppState, SessionVaultInfo};
+use crate::ui::state::AppState;
 use crate::ui::sync_commands::push_active_vault;
 use crate::ui::types::{
     AuthResponse, ProgressUpdate, RecoverFromCloudResponse, SessionStatus, VaultSummary,
@@ -205,7 +206,6 @@ pub async fn authenticate(
     }
 
     *state.active_vault_id.write().await = Some(vault_id.clone());
-    cache_session_vault_info(&state, &header_path).await;
 
     Ok(AuthResponse {
         vault_id: vault_id.clone(),
@@ -313,9 +313,6 @@ pub async fn create_vault(
     }
 
     *state.active_vault_id.write().await = Some(vault_id_str.clone());
-    if let Ok((_, _, header_path)) = resolve_vault_by_id(&vault_id_str) {
-        cache_session_vault_info(&state, &header_path).await;
-    }
 
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 100,
@@ -509,7 +506,7 @@ pub async fn setup_recovery(
         vault_db_path: db_path,
     };
 
-    let phrase = ceremony_setup_recovery(
+    ceremony_setup_recovery(
         request,
         &state.session_manager,
         cloud_transport_arc.as_ref(),
@@ -517,12 +514,8 @@ pub async fn setup_recovery(
         &vault_id_crypto,
     )
     .await
-    .map_err(IpcError::from)?;
-
-    // has_recovery_slot changed — invalidate and repopulate the session cache.
-    cache_session_vault_info(&state, &header_path).await;
-
-    Ok(phrase.to_string())
+    .map(|phrase| phrase.to_string())
+    .map_err(IpcError::from)
 }
 
 /// Recover vault access using a BIP-39 phrase, re-keying to new credentials.
@@ -640,9 +633,6 @@ pub async fn recover_vault_with_phrase(
     }
 
     *state.active_vault_id.write().await = Some(vault_id_str.clone());
-    if let Ok((_, _, header_path)) = resolve_vault_by_id(&vault_id_str) {
-        cache_session_vault_info(&state, &header_path).await;
-    }
 
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 100,
@@ -702,7 +692,6 @@ pub async fn delete_vault(
     }
 
     *state.active_vault_id.write().await = None;
-    *state.session_vault_info.write().await = None;
 
     Ok(())
 }
@@ -771,7 +760,6 @@ pub async fn lock_session(state: State<'_, AppState>) -> Result<(), IpcError> {
     state.reset_cloud_transport().await;
 
     *state.active_vault_id.write().await = None;
-    *state.session_vault_info.write().await = None;
     state.allowed_reveal_paths.lock().await.clear();
 
     if let Some(ref id) = vault_id {
@@ -786,20 +774,6 @@ pub async fn lock_session(state: State<'_, AppState>) -> Result<(), IpcError> {
     Ok(())
 }
 
-/// Reads `vault-header.json` at `header_path` and caches the immutable session
-/// fields in `AppState`.  Called once at session-open (authenticate, create_vault,
-/// recover) so `get_session_status` never needs to touch disk.
-async fn cache_session_vault_info(state: &AppState, header_path: &std::path::Path) {
-    if let Ok(json) = tokio::fs::read_to_string(header_path).await
-        && let Ok(header) = serde_json::from_str::<VaultHeader>(&json)
-    {
-        *state.session_vault_info.write().await = Some(SessionVaultInfo {
-            vault_tier: header.tier,
-            has_recovery_slot: !header.recovery_slots.is_empty(),
-        });
-    }
-}
-
 /// Check if the vault is unlocked.
 ///
 /// Returns status only — no key material is included.
@@ -809,30 +783,19 @@ pub async fn get_session_status(state: State<'_, AppState>) -> Result<SessionSta
     let lifecycle = state.session_manager.state().await;
     let is_unlocked = lifecycle == LifecycleState::Active;
     let vault_id = state.session_manager.active_vault_id().await;
-    let timeout_seconds = state.session_manager.remaining_seconds().await;
-
-    // vault_tier and has_recovery_slot are immutable for the lifetime of a
-    // session — read from the cache set at authenticate/create_vault time so
-    // no disk I/O is needed on every 5-second poll.
-    let (vault_tier, has_recovery_slot) = if is_unlocked {
-        state
-            .session_vault_info
-            .read()
-            .await
-            .as_ref()
-            .map(|info| (Some(info.vault_tier), Some(info.has_recovery_slot)))
-            .unwrap_or((None, None))
-    } else {
-        (None, None)
-    };
 
     Ok(SessionStatus {
         is_unlocked,
         vault_id,
-        timeout_seconds,
-        vault_tier,
-        has_recovery_slot,
     })
+}
+
+/// Returns what opens the vault that is open now, apart from its password.
+#[tauri::command]
+pub async fn get_unlock_methods(state: State<'_, AppState>) -> Result<UnlockMethods, IpcError> {
+    state.session_manager.reset_timer().await;
+    let unlock_methods = state.session_manager.unlock_methods().await;
+    unlock_methods.ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))
 }
 
 /// Returns `true` if a primary cloud endpoint has been saved to `cloud-config.json`.
@@ -939,9 +902,6 @@ async fn open_recovered_vault(
     post_recovery_setup(state, dest_session, &vault_id).await;
 
     *state.active_vault_id.write().await = Some(vault_id.clone());
-    if let Ok((_, _, header_path)) = resolve_vault_by_id(&vault_id) {
-        cache_session_vault_info(state, &header_path).await;
-    }
 
     let _ = progress.try_send_if_open(ProgressUpdate {
         percent: 100,
@@ -1154,7 +1114,6 @@ mod tests {
     use super::*;
     use crate::storage::cloud::VAULT_HEADER_BLOB_NAME;
     use crate::storage::cloud::mock::MockCloudTransport;
-    use crate::ui::types::SessionStatus;
 
     /// Returns a storage folder with the header of a vault.
     async fn cloud_with_header(vault_id: &str, memory_cost: u32) -> MockCloudTransport {
@@ -1267,17 +1226,6 @@ mod tests {
         );
 
         assert_eq!([first, second].map(|header| header.unwrap().vault_id), ids);
-    }
-
-    #[test]
-    fn test_session_status_fields_populated() {
-        let _status = SessionStatus {
-            is_unlocked: true,
-            vault_id: Some("test-vault-id".into()),
-            timeout_seconds: Some(900),
-            vault_tier: Some(1),
-            has_recovery_slot: Some(false),
-        };
     }
 
     #[test]

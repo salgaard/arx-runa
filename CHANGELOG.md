@@ -10,6 +10,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - If you use Google Drive, change its login. Until now, vaults used a login that is shared between many people, and Google is shutting it down. Follow [the guide](https://salgaard.github.io/arx-runa/guides/google-drive.html), and click "Change Google login" under Cloud Destinations. Your files stay where they are.
 - On a Mac, you need macOS 13 or newer. On macOS 12, the app still opens, but it can't reach the cloud any more.
 - If the path of a storage folder or a backup has wide characters such as `：` or `？`, look next to it before you sync. If there is a folder with an extra `‛` in its name, your files are in that one. Move everything from there to the folder that you chose.
+- If you have a recovery phrase and changed your password or key file without typing the 24 words, the phrase no longer works. You can see it on the device where you made that change: if "Recovery Phrase" under "Change Password" in Settings says "optional", set up a new one there. If you use the vault on more devices, sync that device last.
 - Check the JPEG photos that you uploaded with an older version, while you still have the originals. A few kinds were destroyed by the upload (see below), and Arx Runa can't repair them.
 
 **New**
@@ -24,6 +25,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 **Fixed: problems that could lose files or lock you out**
 
 - If the upload failed while you changed the password or key file, you could be locked out of the vault, and the copy in the cloud could end up so that nobody could open it.
+- Settings didn't warn you that a change of the password or key file deletes your recovery phrase if you don't type the 24 words, and could say afterwards that the vault still had one.
 - After a password change, a device that still had the old password replaced the vault in the cloud with its own copy. It is now stopped, and tells you what to do.
 - Two devices that synced at the same moment could overwrite each other's list of files.
 - Two vaults in the same storage folder could overwrite each other. Arx Runa now refuses a folder that already holds another vault.
@@ -37,6 +39,8 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 **Fixed: other problems**
 
 - A vault could be created without choosing where to store it, and then nothing could be synced. The form now says what is missing. If you have such a vault, a sync tells you how to add a storage.
+- In a vault with a key file, you couldn't change the password or the key file, or set up a recovery phrase, because Settings didn't ask for the key file.
+- The clock at the bottom of the window is gone. It should have shown when the vault locks, but it stood still. You still get a message a minute before the vault locks.
 - If you chose OneDrive or Google Drive for a new vault, but didn't sign in, the vault was created in the storage that you had selected before.
 - Network shares, such as `\\server\share`, can be used as storage on Windows. They could be chosen before, but nothing was saved there.
 - A new vault can't be made directly on a drive such as `E:\`, in your home folder or in a folder that OneDrive syncs, because its files would be mixed with others. Choose a folder there, such as `E:\arx-runa`. Backups already had this rule.

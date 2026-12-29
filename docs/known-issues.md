@@ -28,7 +28,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 **The order of the steps:** first what a later step needs, and what can still change a later step, such as a trial or a design review. So nothing is built twice. After that, the most important first.
 
-**A new issue** gets the next number, which is **122**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
+**A new issue** gets the next number, which is **127**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
 
 **When an issue is fixed**, delete its text and its place in the overview in the same pull request. Leave the other numbers as they are. If something is left, change the text to describe that. When a step is done, do the same for the issues in its third column: the ones that aren't solved get a place of their own.
 
@@ -40,12 +40,11 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 6` | Key file vaults can't be managed from Settings after unlocking |  | Small |
 | `/fix-issue 91` | Trial: sync without overwriting files, on real clouds. If it fails, stop and choose again |  | Medium |
 | `/fix-issue 99` | Files in a backup that keeps deleted files can't be opened |  | Medium |
-| `/design-review 119` | The open vault | 41, 58, 59, 66, 70, 73, 111, 113 | Review |
+| `/design-review 119` | The open vault | 41, 58, 59, 66, 70, 73, 111, 113, 125 | Review |
 | `/design-review 120` | The cloud connections | 18, 57, 60, 88, part of 15 | Review |
-| `/fix-issue 94` | A vault key of its own, in keyrings that are never overwritten | 4, 22, 38, 45, 49, 67, 72, 80, 105, 107, 112, 118 | Large |
+| `/fix-issue 94` | A vault key of its own, in keyrings that are never overwritten | 4, 22, 38, 45, 49, 67, 72, 80, 105, 107, 112, 118, 123 | Large |
 | `/design-review 121` | Sharing, and if Backblaze B2 stays | 19, 20, 64, 65, 98, 109, 114, part of 15 | Review |
 | `/fix-issue 95` | Lists of files that are never overwritten, and one way to merge them. In three parts | 2, 5, 23, 52, 54, 71, 84, 85, 87 | Large |
 
@@ -58,6 +57,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
+| 122 | A password change refuses a second recovery phrase | Tested | Small |
 | 101 | A vault with a damaged database can't be fetched again | Read | Small |
 | 15 | Some points that aren't described here | Read | Large |
 
@@ -84,6 +84,8 @@ This list is also the plan, and there is no other one. So it must be right after
 | 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
 | 8 | Key files aren't detected on macOS | Read | Medium |
 | 50 | Key files aren't detected on a new device | Read | Small |
+| 124 | A new recovery phrase is never shown if you leave Settings too early | Read | Small |
+| 126 | Passwords and the recovery phrase aren't always wiped from memory | Read | Small |
 | 68 | The upload window can stay open after an upload | Read | Small |
 | 63 | The "click here to authorize" link does nothing | Partly tested | Small |
 | 69 | Data after the picture in a photo is kept | Read | Small |
@@ -115,7 +117,7 @@ Each one is done with `/design-review` and its number. It changes nothing before
 
 ### 119. The open vault
 
-**Why:** no part of the app owns the open vault: what exists from unlocking until locking. There are three ways to lock (the button, the timer and closing the window), and each one cleans up different things. Issues 41, 58, 59, 66, 70 and 73 have that cause. Issues 111 and 113 are about its keys in memory. Fixed one at a time, that would be eight patches.
+**Why:** no part of the app owns the open vault: what exists from unlocking until locking. There are three ways to lock (the button, the timer and closing the window), and each one cleans up different things. Issues 41, 58, 59, 66, 70, 73 and 125 have that cause. Issues 111 and 113 are about its keys in memory. Fixed one at a time, that would be nine patches.
 
 **It must fit** the rules for keys in [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). Issue 94 replaces the keys after that, so it waits for this review.
 
@@ -208,18 +210,6 @@ People who already have a share package from you aren't affected.
 **Suggested fix:** as a first step, say in the dialog what will be lost. The full fix is to let `complete_pulled_database` merge the other tables too. It works on the downloaded database before the swap, so a failure changes nothing. The list has the IDs of all deleted files and folders (`src-tauri/src/storage/list_history.rs`), so the pull can add empty files and folders, and delete here what was deleted there.
 
 **How to test:** make one change of each kind on device B, sync from A, then use "Pull & Sync" on B and check that each change is still there.
-
-### 6. Key file vaults can't be managed from Settings after unlocking
-
-**Why it comes first:** without it, nobody can try a password change with a key file by hand, and issue 94 needs that.
-
-**What happens** (tested): if your vault uses a password and a key file, Settings doesn't show the key file fields or "Rotate Key File" after you unlock or create it. You can't change the password, change the key file or set up recovery, because the app doesn't ask for the key file it needs.
-
-**Why:** the window learns the vault type from `get_session_status`, which it only calls once at start, before the vault is open. `complete_success` (`src/state/session_context.rs:63`) runs after an unlock and doesn't set `vault_tier` or `has_recovery_slot`. `src/settings.rs:55, 178, 341, 495, 599` then hide the fields, and `:213, 230, 428, 445` use the recovery setting.
-
-**Suggested fix:** call `get_session_status` after every unlock and use the answer, as `src/settings.rs:87` already does after a password change. `complete_success` is called from seven places in `src/auth.rs`, so put it in one shared function.
-
-**How to test:** open the app with a key file vault, unlock and check Settings. A unit test can check that the vault type is set after an unlock.
 
 ### 8. Key files aren't detected on macOS
 
@@ -1071,6 +1061,61 @@ It also happens to vaults from version 0.1.10 and older with a wide character su
 
 **How to test:** sync a file, then sync with an empty storage. Nothing may be written there.
 
+### 122. A password change refuses a second recovery phrase
+
+**What happens** (tested): you set up a recovery phrase, and later a new one. Then you change the password or the key file, and type the new phrase to keep it. The app says "Invalid credentials", and nothing is changed.
+
+**Until it's fixed:** if you have set up a phrase twice, change the password or the key file without typing a phrase, and set up a new one after that.
+
+**Why, the fix and the test** are in `.claude/reviews/recovery-phrase-20261229.md`, because it belongs together with a part of issue 15.
+
+It doesn't wait for issue 94, because it is small, and somebody can lose their only way in.
+
+### 123. A sync from another device removes a new recovery phrase from the cloud
+
+**Don't fix this on its own:** issue 94 will solve it. Its rule K13 ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)) makes a new vault key for a new phrase, so other devices take over the keyring that has it.
+
+**What happens** (tested): you use the vault on two devices, and set up a recovery phrase on device A. The next sync on device B says that it worked, but it removes the phrase from the cloud. The phrase still works on A, and A's next sync puts it back. But if A is lost before that, the 24 words don't open the vault anywhere. On B, Settings says that there is no phrase, so a password change there makes the 24 words useless without a warning.
+
+**Until it's fixed:** set up the phrase on the device that you use most, and sync that one last.
+
+**Why:** each sync uploads the header of its own device, and the check before it (`check_folder_before_writing` in `src-tauri/src/storage/cloud/folder_check.rs`) only compares the keys, not the recovery slots.
+
+**How to test:** set up a phrase on one device and sync another one. The header in the cloud must still have the phrase.
+
+### 124. A new recovery phrase is never shown if you leave Settings too early
+
+**What happens:** you click "Set Up Recovery", and open another page before the 24 words appear. That can take a few seconds, because the vault header is uploaded first. The words are then never shown, but the vault has a recovery phrase, and Settings says so. The result of a password or key file change is lost in the same way.
+
+**Why:** the answer goes to the form in `src/settings.rs`, which is gone by then.
+
+**Suggested fix:** keep the user on the page while the keys change, for example with the window that shows the progress of an upload (`ProgressModal`). Issue 94 adds more messages after a password change, so they need a place that stays too.
+
+**How to test:** an e2e test that delays the answer of `setup_recovery`, as `vault_settings.spec.js` does for `change_password`. The words must be shown.
+
+### 125. A new vault that has locked itself is shown as open
+
+**Don't fix this on its own:** the review of the open vault (issue 119) decides how.
+
+**What happens:** after creating a vault, the app shows one or two messages, about the key file and the recovery phrase. If you leave them there for 15 minutes, the vault locks. A click on "Remind Me Later" or "Set Up Now" then shows the pages of an open vault, but everything in them fails with an error. The "Lock" button brings you back.
+
+**Why:** the window only takes over the new vault after that click (`complete_success` in `src/auth.rs`), and doesn't ask the backend if it is still open. When the vault locked, the window had nothing to close.
+
+**Suggested fix:** let the window ask `get_session_status` before it shows the vault, or show the vault right away and put the messages on top of it.
+
+**How to test:** create a vault with a short time limit, wait until it has locked, and click. The list of vaults must be shown.
+
+### 126. Passwords and the recovery phrase aren't always wiped from memory
+
+**What happens:** the app wipes passwords and the recovery phrase from memory after use, but it forgets some copies. They stay there until something else uses that memory, so they could end up in the system's swap file.
+
+**Why:**
+
+- `ChangePasswordForm` and `RotateKeyFileForm` (`src/settings.rs`) copy what you typed before they check it. If something is missing, such as the key file, they stop without wiping the copies.
+- `setup_recovery` (`src-tauri/src/ui/auth_commands.rs`) copies the 24 words into a normal `String` for the answer to the window.
+
+**Suggested fix:** keep the copies in `Zeroizing<String>`, which is wiped when it is dropped. The answer to the window then needs a small type around it. What Tauri and the browser part of the window copy themselves can't be wiped from here. Issue 16 is the same for decrypted files.
+
 ## Ideas for later
 
 | No. | Idea | Note |
@@ -1086,7 +1131,7 @@ It also happens to vaults from version 0.1.10 and older with a wide character su
 | 34 | Shares that update | Today a share is a copy from the moment it was made. |
 | 35 | Sharing from OneDrive | Not possible today without an account for the receiver. See `docs/notes/gdrive-onedrive-sharing-feasibility.md`. |
 | 117 | Connect the storage first, then name the vault | A form in steps. Errors with the storage come before you type a password, and when you fetch a vault, the app can see whether it needs a key file. The app must keep the login between the steps. `ChosenStorage` was made with this in mind. |
-| 36 | A written manual test | Creating a key file vault, recovery and picking files can't be tested automatically, and no scan replaces trying the app. |
+| 36 | A written manual test | Picking files in the real file window, a real USB drive and signing in to a cloud can't be tested automatically, and no scan replaces trying the app. |
 | 37 | A security test by someone else | Nobody outside the project has tested the app. Until then, we check the keyring of issue 94 ourselves, see Decision-013. |
 | 86 | One list of files for each device | Decided: not this, but lists that are never overwritten. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). |
 | 96 | Encrypt everything again | For when somebody else knows the password and may have copied the old lists. New keys for all files, and every file is uploaded again. Builds on idea 29 and issue 94. |

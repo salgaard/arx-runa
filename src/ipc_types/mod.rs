@@ -22,6 +22,7 @@ mod sync_conflict;
 mod sync_progress_update;
 mod sync_result;
 mod sync_status;
+mod unlock_methods;
 mod upload_file_response;
 mod vault_summary;
 
@@ -63,5 +64,6 @@ pub use sync_conflict::SyncConflict;
 pub use sync_progress_update::SyncProgressUpdate;
 pub use sync_result::SyncResult;
 pub use sync_status::SyncStatus;
+pub use unlock_methods::UnlockMethods;
 pub use upload_file_response::UploadFileResponse;
 pub use vault_summary::VaultSummary;

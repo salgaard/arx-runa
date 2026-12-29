@@ -21,10 +21,10 @@ pub mod video_stream;
 pub use error::IpcError;
 pub use state::AppState;
 
-// Auth commands (9)
+// Auth commands (10)
 pub use auth_commands::{
-    authenticate, change_password, create_vault, delete_vault, get_session_status, lock_session,
-    recover_vault_with_phrase, rotate_key_file, setup_recovery,
+    authenticate, change_password, create_vault, delete_vault, get_session_status,
+    get_unlock_methods, lock_session, recover_vault_with_phrase, rotate_key_file, setup_recovery,
 };
 
 // File commands (6)

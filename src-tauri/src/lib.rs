@@ -132,7 +132,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(crate::ui::AppState::construct_default())
         .invoke_handler(tauri::generate_handler![
-            // Auth (18)
+            // Auth (17)
             ui::auth_commands::authenticate,
             ui::auth_commands::check_cloud_configured,
             ui::auth_commands::configure_cloud,
@@ -145,6 +145,7 @@ pub fn run() {
             ui::auth_commands::delete_vault,
             ui::auth_commands::lock_session,
             ui::auth_commands::get_session_status,
+            ui::auth_commands::get_unlock_methods,
             ui::auth_commands::recover_vault_from_cloud,
             ui::auth_commands::recover_vault_from_cloud_with_phrase,
             ui::auth_commands::scan_for_key_file,

@@ -7,9 +7,7 @@ use leptos_router::hooks::use_location;
 
 use crate::components::{Spinner, StaleManifestBanner, SyncConflictDialog, use_toast};
 use crate::invoke::invoke_command;
-use crate::state::{
-    use_session, use_session_actions, use_sync, use_sync_actions, use_vault_actions,
-};
+use crate::state::{use_session_actions, use_sync, use_sync_actions, use_vault_actions};
 use crate::utils::format_relative_time;
 
 // ─── Header ───────────────────────────────────────────────────────────────────
@@ -127,33 +125,18 @@ pub fn Header() -> impl IntoView {
     }
 }
 
-// ─── format_countdown_seconds ────────────────────────────────────────────────
-
-/// Formats a remaining-seconds countdown into `MM:SS` or `HH:MM:SS`.
-pub fn format_countdown_seconds(remaining: u64) -> String {
-    let h = remaining / 3600;
-    let m = (remaining % 3600) / 60;
-    let s = remaining % 60;
-    if h > 0 {
-        format!("{h:02}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
 // ─── SessionStatusBar ────────────────────────────────────────────────────────
 
-/// Footer status bar showing the session countdown, last-synced timestamp, and a lock button.
+/// Footer status bar showing the last-synced timestamp and a lock button.
 ///
 /// The lock button clears Vault and Sync state and the file names in messages immediately
 /// (those hold sensitive file-list data) then awaits `lock_session` IPC before clearing Session state. This ordering
 /// ensures the backend session is fully locked before the VaultPicker re-renders,
 /// preventing a race where `authenticate` arrives at the backend while a session is
-/// still active. Session state (`vault_id`, `timeout_seconds`) contains no key material,
+/// still active. Session state (`vault_id`) contains no key material,
 /// so deferring its clear until after IPC does not weaken Zero-Trace.
 #[component]
 pub fn SessionStatusBar() -> impl IntoView {
-    let session = use_session();
     let sync = use_sync();
     let session_actions = use_session_actions();
     let vault_actions = use_vault_actions();
@@ -171,22 +154,15 @@ pub fn SessionStatusBar() -> impl IntoView {
 
     view! {
         <footer class="flex justify-between items-center p-4 bg-stone border-t border-steel text-sm">
-            <div class="flex items-center gap-4">
-                <span class="text-text-secondary font-mono">
-                    {move || session.read().timeout_seconds
-                        .map(format_countdown_seconds)
-                        .unwrap_or_default()}
-                </span>
-                <span class="text-text-secondary">
-                    {move || {
-                        let state = sync.read();
-                        match &state.last_synced_at {
-                            Some(ts) => format!("Last synced: {}", format_relative_time(ts)),
-                            None => "Never synced".to_string(),
-                        }
-                    }}
-                </span>
-            </div>
+            <span class="text-text-secondary">
+                {move || {
+                    let state = sync.read();
+                    match &state.last_synced_at {
+                        Some(ts) => format!("Last synced: {}", format_relative_time(ts)),
+                        None => "Never synced".to_string(),
+                    }
+                }}
+            </span>
             <button class="text-rune hover:text-bone cursor-pointer transition-colors" data-testid="lock-button" on:click=on_lock>
                 "Lock"
             </button>
@@ -207,28 +183,5 @@ pub fn AppShell(children: Children) -> impl IntoView {
             <StaleManifestBanner />
             <SyncConflictDialog />
         </div>
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_format_countdown_seconds_zero_returns_zero_zero() {
-        assert_eq!(format_countdown_seconds(0), "00:00");
-    }
-
-    #[test]
-    fn test_format_countdown_seconds_sub_minute_returns_mm_ss() {
-        assert_eq!(format_countdown_seconds(45), "00:45");
-        assert_eq!(format_countdown_seconds(59), "00:59");
-    }
-
-    #[test]
-    fn test_format_countdown_seconds_over_hour_returns_hhmmss() {
-        assert_eq!(format_countdown_seconds(3600), "01:00:00");
-        assert_eq!(format_countdown_seconds(3661), "01:01:01");
-        assert_eq!(format_countdown_seconds(7322), "02:02:02");
     }
 }

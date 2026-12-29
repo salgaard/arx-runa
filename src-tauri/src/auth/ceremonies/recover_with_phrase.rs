@@ -242,7 +242,7 @@ pub async fn recover_with_phrase(
     let open_session = session_manager.finalize_session_install(
         install_reservation,
         new_session_keys,
-        vault_id.to_uuid().to_string(),
+        (&header).into(),
         &request.vault_db_path,
     );
     let copy_on_this_computer = match fetched {
