@@ -7,6 +7,7 @@ use std::path::Path;
 
 mod b2_versions;
 pub(crate) mod backup;
+pub(crate) mod chosen_storage;
 pub(crate) mod cloud_config;
 pub(crate) mod destination_session;
 mod endpoint;
@@ -20,6 +21,7 @@ mod rclone;
 pub(crate) mod rclone_subprocess;
 pub(crate) mod remote_path;
 pub(crate) mod stderr_sanitiser;
+pub(crate) mod storage_folder;
 pub mod sync;
 mod sync_config;
 pub mod vault_header;
@@ -28,7 +30,6 @@ mod wizard;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod mock;
-pub(crate) use destination_session::validate_single_remote_stanza;
 pub use destination_session::{BackupSyncMode, DestinationSessionPublic, DestinationType};
 pub use endpoint::CloudEndpoint;
 pub use manifest_backup::{

@@ -1,7 +1,6 @@
 //! Destination session management commands.
 
 use tauri::State;
-use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use std::path::Path;
@@ -10,10 +9,11 @@ use std::sync::Arc;
 use crate::auth::local_header::read_current_header;
 use crate::auth::session::VaultOperation;
 use crate::storage::cloud::backup::count_files_missing_from_backup;
+use crate::storage::cloud::chosen_storage::{ChosenStorage, StorageUse};
 use crate::storage::cloud::destination_session::{
-    BackupSyncMode, DestinationSession, DestinationType, TemporaryRcloneConfig,
-    create_session_rclone_dir, delete_destination_session, destroy_session_rclone_conf,
-    get_primary_destination, insert_destination_session, list_destination_sessions,
+    BackupSyncMode, DestinationSession, TemporaryRcloneConfig, create_session_rclone_dir,
+    delete_destination_session, destroy_session_rclone_conf, get_primary_destination,
+    insert_destination_session, list_destination_sessions, rclone_type_of,
     set_primary_destination as set_primary_destination_in_db, update_destination_login,
 };
 use crate::storage::cloud::stderr_sanitiser::sanitise_stderr;
@@ -22,7 +22,6 @@ use crate::storage::cloud::{
     begin_oauth_setup, cancel_oauth_setup as cancel_oauth_setup_process,
     drive_config_after_browser, read_cloud_vault_id, resume_oauth_with_selected_drive,
 };
-use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::{MetadataStore, SyncError};
 
 use crate::ui::commands_common::{lock_out_sync, rclone_binary_path, require_active_session};
@@ -30,137 +29,9 @@ use crate::ui::error::IpcError;
 use crate::ui::state::{AppState, OAuthSetupHandle, PendingDriveSelection};
 use crate::ui::sync_commands::build_destination_transport;
 use crate::ui::types::{
-    BeginOauthSetupResponse, DestinationEntry, DestinationSessionConfig, DriveChoice,
-    OauthPollResponse, SetPrimaryResult,
+    BeginOauthSetupResponse, DestinationEntry, DriveChoice, OauthPollResponse, SetPrimaryResult,
 };
 use crate::ui::vault_paths::{resolve_vault_by_id, vault_staging_dir};
-
-/// Validate a local `path_prefix` before creating a destination session.
-///
-/// Rejects paths that are:
-/// - Empty
-/// - A filesystem root (e.g. `C:\` or `/`)
-/// - The user's home directory itself
-/// - Inside a OneDrive-managed directory (users should use the OneDrive destination instead)
-fn validate_local_path(path_prefix: &str) -> Result<(), IpcError> {
-    if path_prefix.is_empty() {
-        return Err(IpcError::InvalidInput("Path must not be empty".into()));
-    }
-
-    let path = Path::new(path_prefix);
-
-    // Reject drive roots and filesystem roots.
-    let is_root = path.parent().is_none()
-        || path
-            .to_str()
-            .map(|s| {
-                let s = s.trim_end_matches(['/', '\\']);
-                // Windows drive root: exactly "C:" after trimming
-                (s.len() == 2 && s.as_bytes().get(1) == Some(&b':')) || s == "/" || s.is_empty()
-            })
-            .unwrap_or(false);
-    if is_root {
-        return Err(IpcError::InvalidInput(
-            "Path must be a specific folder, not a drive root or filesystem root".into(),
-        ));
-    }
-
-    if path_prefix.chars().any(char::is_control) {
-        return Err(IpcError::InvalidInput(
-            "Path must not contain control characters".into(),
-        ));
-    }
-
-    if path
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        return Err(IpcError::InvalidInput(
-            "Path must not contain '..' components".into(),
-        ));
-    }
-
-    // Reject the home directory itself.
-    if let Some(home) = dirs::home_dir()
-        && path == home
-    {
-        return Err(IpcError::InvalidInput(
-            "Path must not be your home folder. Choose a dedicated subfolder instead.".into(),
-        ));
-    }
-
-    // Reject paths inside OneDrive-managed directories.
-    // Windows: ~/OneDrive* and ~/OneDrive - *
-    // macOS:   ~/Library/CloudStorage/OneDrive*
-    let is_inside_onedrive = dirs::home_dir().is_some_and(|home| {
-        let components: Vec<_> = path.components().collect();
-        let home_components: Vec<_> = home.components().collect();
-
-        // Path must start with home
-        if components.len() <= home_components.len() {
-            return false;
-        }
-        if !components.starts_with(&home_components) {
-            return false;
-        }
-
-        // Next component after home must match OneDrive folder patterns
-        #[cfg(target_os = "windows")]
-        {
-            let next = components[home_components.len()];
-            let next_str = next.as_os_str().to_string_lossy();
-            next_str.to_lowercase().starts_with("onedrive")
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let next = components[home_components.len()];
-            let next_str = next.as_os_str().to_string_lossy();
-            // macOS: ~/Library/CloudStorage/OneDrive*
-            if next_str != "Library" {
-                return false;
-            }
-            let cloud_storage_idx = home_components.len() + 1;
-            if let Some(cs) = components.get(cloud_storage_idx) {
-                if cs.as_os_str().to_string_lossy() != "CloudStorage" {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-            components
-                .get(home_components.len() + 2)
-                .map(|c| {
-                    c.as_os_str()
-                        .to_string_lossy()
-                        .to_lowercase()
-                        .starts_with("onedrive")
-                })
-                .unwrap_or(false)
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            false
-        }
-    });
-
-    if is_inside_onedrive {
-        return Err(IpcError::InvalidInput(
-            "This path is inside a OneDrive-managed folder. \
-            Add an OneDrive destination instead, or choose a folder outside of OneDrive."
-                .into(),
-        ));
-    }
-
-    Ok(())
-}
-
-/// Extracts the rclone backend type (e.g. `"drive"`, `"b2"`) from a config blob.
-fn rclone_type_from_blob(blob: &str) -> Option<String> {
-    blob.lines()
-        .filter_map(|l| l.split_once('='))
-        .find(|(k, _)| k.trim() == "type")
-        .map(|(_, v)| v.trim().to_owned())
-}
 
 /// Returns `true` when the given rclone backend type supports file sharing.
 ///
@@ -179,7 +50,7 @@ fn uses_shared_google_login(blob: &str) -> bool {
             .filter_map(|line| line.split_once('='))
             .any(|(key, value)| key.trim() == name && !value.trim().is_empty())
     };
-    rclone_type_from_blob(blob).as_deref() == Some("drive")
+    rclone_type_of(blob).as_deref() == Some("drive")
         && ![
             "client_id",
             "service_account_file",
@@ -189,70 +60,41 @@ fn uses_shared_google_login(blob: &str) -> bool {
         .any(has_value)
 }
 
-/// Add a new destination session (primary or backup) to the vault.
+/// What the window shows of a destination. It never has the login.
+fn destination_entry(session: &DestinationSession) -> DestinationEntry {
+    let rclone_type = session.rclone_type();
+    DestinationEntry {
+        destination_id: session.destination_id.clone(),
+        label: session.label.clone(),
+        storage_name: session.storage_name(),
+        sharing_supported: sharing_supported_for_type(rclone_type.as_deref()),
+        rclone_type,
+        bucket: session.bucket.clone(),
+        is_primary: session.is_primary,
+        backup_mode: session.backup_mode.clone(),
+        uses_shared_google_login: uses_shared_google_login(&session.rclone_config_blob),
+    }
+}
+
+/// Adds a backup destination to the vault. The user can make it the primary storage after that.
 ///
-/// Credentials are encrypted and stored in SQLCipher — `rclone_config_blob` is
-/// never logged.
+/// The login is saved in the encrypted database and never logged.
 #[tauri::command]
 pub async fn add_destination(
-    config: DestinationSessionConfig,
+    name: String,
+    backup_mode: BackupSyncMode,
+    storage: ChosenStorage,
     state: State<'_, AppState>,
 ) -> Result<DestinationEntry, IpcError> {
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
 
-    if config.label.is_empty() {
-        return Err(IpcError::InvalidInput(
-            "Destination label must not be empty".into(),
-        ));
-    }
-
-    let destination_type = match config.destination_type.as_str() {
-        "cloud" => DestinationType::Cloud,
-        "external_drive" => DestinationType::ExternalDrive,
-        "local_path" => DestinationType::LocalPath,
-        _ => {
-            return Err(IpcError::InvalidInput("Unknown destination type".into()));
-        }
-    };
-
-    let backup_mode = match config.backup_mode.as_deref() {
-        Some("mirror") => Some(BackupSyncMode::Mirror),
-        Some("accumulating") => Some(BackupSyncMode::Accumulating),
-        None => None,
-        _ => {
-            return Err(IpcError::InvalidInput("Unknown backup mode".into()));
-        }
-    };
-
-    let destination_id = Uuid::new_v4().hyphenated().to_string();
-    // Derive a collision-resistant rclone remote name from the UUID prefix.
-    let rclone_remote_name = format!("arx_{}", &destination_id[..8]);
-
-    let (rclone_config_blob, device_id) = match destination_type {
-        DestinationType::LocalPath | DestinationType::ExternalDrive => {
-            validate_local_path(&config.path_prefix)?;
-            let id = get_or_create_device_id().await.map_err(IpcError::from)?;
-            (
-                format!("[{}]\ntype = local\nnounc = true\n", rclone_remote_name),
-                Some(id),
-            )
-        }
-        DestinationType::Cloud => (config.rclone_config_blob.clone(), None),
-    };
-
-    let session = DestinationSession {
-        destination_id: destination_id.clone(),
-        label: config.label.clone(),
-        destination_type,
-        rclone_remote_name,
-        rclone_config_blob,
-        bucket: config.bucket.clone(),
-        path_prefix: config.path_prefix.clone(),
-        is_primary: config.is_primary,
-        backup_mode,
-        device_id,
-    };
+    let session = storage
+        .into_destination(StorageUse::NewBackup {
+            name,
+            mode: backup_mode,
+        })
+        .await?;
 
     let db_store = state
         .session_manager
@@ -265,31 +107,16 @@ pub async fn add_destination(
         .await
         .map_err(IpcError::from)?;
 
-    // Seed the pending-backup queue so the new mirror receives all existing vault blobs.
-    if session.backup_mode.is_some() {
-        let chunks = db.list_sync_chunks().await.map_err(IpcError::from)?;
-        let blob_names: Vec<String> = chunks.into_iter().map(|c| c.blob_name).collect();
-        if !blob_names.is_empty() {
-            let _ = db
-                .bulk_insert_pending_backup(&blob_names, &session.destination_id)
-                .await;
-        }
+    // Seed the pending-backup queue so the new backup receives all existing vault blobs.
+    let chunks = db.list_sync_chunks().await.map_err(IpcError::from)?;
+    let blob_names: Vec<String> = chunks.into_iter().map(|c| c.blob_name).collect();
+    if !blob_names.is_empty() {
+        let _ = db
+            .bulk_insert_pending_backup(&blob_names, &session.destination_id)
+            .await;
     }
 
-    let rclone_type = rclone_type_from_blob(&config.rclone_config_blob);
-    let sharing_supported = sharing_supported_for_type(rclone_type.as_deref());
-    Ok(DestinationEntry {
-        destination_id: session.destination_id,
-        label: session.label,
-        destination_type: config.destination_type,
-        provider: config.provider,
-        rclone_type,
-        bucket: session.bucket,
-        is_primary: session.is_primary,
-        backup_mode: config.backup_mode,
-        sharing_supported,
-        uses_shared_google_login: uses_shared_google_login(&config.rclone_config_blob),
-    })
+    Ok(destination_entry(&session))
 }
 
 /// List all configured destination sessions for the current vault.
@@ -313,39 +140,7 @@ pub async fn list_destinations(
         .await
         .map_err(IpcError::from)?;
 
-    let entries = sessions
-        .into_iter()
-        .map(|session| {
-            let destination_type_str = match session.destination_type {
-                DestinationType::Cloud => "cloud",
-                DestinationType::ExternalDrive => "external_drive",
-                DestinationType::LocalPath => "local_path",
-            }
-            .to_owned();
-
-            let backup_mode_str = session.backup_mode.map(|mode| match mode {
-                BackupSyncMode::Mirror => "mirror".to_owned(),
-                BackupSyncMode::Accumulating => "accumulating".to_owned(),
-            });
-
-            let rclone_type = rclone_type_from_blob(&session.rclone_config_blob);
-            let sharing_supported = sharing_supported_for_type(rclone_type.as_deref());
-            DestinationEntry {
-                destination_id: session.destination_id,
-                label: session.label,
-                destination_type: destination_type_str,
-                provider: session.rclone_remote_name,
-                rclone_type,
-                bucket: session.bucket,
-                is_primary: session.is_primary,
-                backup_mode: backup_mode_str,
-                sharing_supported,
-                uses_shared_google_login: uses_shared_google_login(&session.rclone_config_blob),
-            }
-        })
-        .collect();
-
-    Ok(entries)
+    Ok(sessions.iter().map(destination_entry).collect())
 }
 
 /// Delete a destination session from the vault.
@@ -542,7 +337,7 @@ fn with_new_google_login(current: &str, new: &str) -> Result<String, IpcError> {
 
     if [current, new]
         .into_iter()
-        .any(|blob| rclone_type_from_blob(blob).as_deref() != Some("drive"))
+        .any(|blob| rclone_type_of(blob).as_deref() != Some("drive"))
     {
         return Err(IpcError::InvalidInput(
             "Only a Google Drive destination can get a new Google login".into(),
@@ -1077,87 +872,8 @@ mod tests {
     }
 
     #[test]
-    fn test_destination_type_cloud_parsing() {
-        let destination_type_str = "cloud";
-        let destination_type = match destination_type_str {
-            "cloud" => DestinationType::Cloud,
-            "external_drive" => DestinationType::ExternalDrive,
-            "local_path" => DestinationType::LocalPath,
-            _ => unreachable!(),
-        };
-        assert!(matches!(destination_type, DestinationType::Cloud));
-    }
-
-    #[test]
-    fn test_destination_type_external_drive_parsing() {
-        let destination_type_str = "external_drive";
-        let destination_type = match destination_type_str {
-            "cloud" => DestinationType::Cloud,
-            "external_drive" => DestinationType::ExternalDrive,
-            "local_path" => DestinationType::LocalPath,
-            _ => unreachable!(),
-        };
-        assert!(matches!(destination_type, DestinationType::ExternalDrive));
-    }
-
-    #[test]
-    fn test_backup_mode_mirror_parsing() {
-        let backup_mode_str = Some("mirror");
-        let backup_mode = match backup_mode_str {
-            Some("mirror") => Some(BackupSyncMode::Mirror),
-            Some("accumulating") => Some(BackupSyncMode::Accumulating),
-            None => None,
-            _ => unreachable!(),
-        };
-        assert!(matches!(backup_mode, Some(BackupSyncMode::Mirror)));
-    }
-
-    #[test]
-    fn test_backup_mode_accumulating_parsing() {
-        let backup_mode_str = Some("accumulating");
-        let backup_mode = match backup_mode_str {
-            Some("mirror") => Some(BackupSyncMode::Mirror),
-            Some("accumulating") => Some(BackupSyncMode::Accumulating),
-            None => None,
-            _ => unreachable!(),
-        };
-        assert!(matches!(backup_mode, Some(BackupSyncMode::Accumulating)));
-    }
-
-    #[test]
-    fn test_rclone_remote_name_derived_from_uuid() {
-        let destination_id = "550e8400-e29b-41d4-a716-446655440000";
-        let rclone_remote_name = format!("arx_{}", &destination_id[..8]);
-        assert_eq!(rclone_remote_name, "arx_550e8400");
-    }
-
-    #[test]
     fn test_empty_destination_id_rejected() {
         let destination_id = "";
         assert!(destination_id.is_empty());
-    }
-
-    #[test]
-    fn test_validate_local_path_rejects_parent_dir_component() {
-        let result = validate_local_path("/tmp/foo/../bar");
-        assert!(matches!(result, Err(IpcError::InvalidInput(_))));
-    }
-
-    #[test]
-    fn test_validate_local_path_rejects_double_dot_only_segment() {
-        let result = validate_local_path("/tmp/..");
-        assert!(matches!(result, Err(IpcError::InvalidInput(_))));
-    }
-
-    #[test]
-    fn test_validate_local_path_rejects_control_character() {
-        let result = validate_local_path("/tmp/foo\x01bar");
-        assert!(matches!(result, Err(IpcError::InvalidInput(_))));
-    }
-
-    #[test]
-    fn test_validate_local_path_rejects_nul_byte() {
-        let result = validate_local_path("/tmp/foo\x00bar");
-        assert!(matches!(result, Err(IpcError::InvalidInput(_))));
     }
 }

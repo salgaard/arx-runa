@@ -11,11 +11,9 @@ pub struct DestinationEntry {
     pub destination_id: String,
     /// Human-readable label.
     pub label: String,
-    /// Destination type: `"cloud"`, `"external_drive"`, or `"local_path"`.
-    pub destination_type: String,
-    /// Cloud provider identifier.
-    pub provider: String,
-    /// rclone backend type (e.g. `"drive"`, `"b2"`, `"onedrive"`). `None` for local destinations.
+    /// What kind of storage this is, in words for the user, such as "Google Drive".
+    pub storage_name: String,
+    /// rclone backend type (e.g. `"drive"`, `"b2"`, `"onedrive"`). `None` for a folder.
     pub rclone_type: Option<String>,
     /// Cloud bucket name.
     pub bucket: String,

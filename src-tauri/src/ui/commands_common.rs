@@ -11,8 +11,10 @@ use zeroize::Zeroizing;
 
 use crate::auth::LifecycleState;
 use crate::crypto::KeyEncryptionKey;
+use crate::storage::cloud::destination_session::{DestinationType, get_primary_destination};
 use crate::storage::cloud::pull::discard_pulled_database;
-use crate::storage::{SqlCipherMetadataStore, prepare_vault_storage};
+use crate::storage::cloud::storage_folder::{StorageFolder, StorageFolderError};
+use crate::storage::{CloudTransport, SqlCipherMetadataStore, prepare_vault_storage};
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
 use crate::ui::vault_paths::vault_staging_dir;
@@ -69,6 +71,42 @@ pub(crate) fn lock_out_sync(state: &AppState) -> Result<tokio::sync::MutexGuard<
         .sync_mutex
         .try_lock()
         .map_err(|_| IpcError::InvalidInput("A sync is running. Try again when it is done.".into()))
+}
+
+/// Returns the connection to the vault's storage. Fails if there is none, and says how to get one.
+///
+/// For a command that is useless without it. A key change works without it, for example.
+pub(crate) async fn connected_storage(
+    state: &AppState,
+) -> Result<Arc<dyn CloudTransport>, IpcError> {
+    let transport = state.cloud_transport.read().await.clone();
+    if transport.is_configured() {
+        return Ok(transport);
+    }
+    if let Some((folder, error)) = refused_storage_folder(state).await {
+        return Err(IpcError::InvalidInput(format!(
+            "The storage folder of this vault can't be used: \"{folder}\". {error} Your files are still \
+             there. Add the folder again on the Destinations page, and click \"Set as Primary\"."
+        )));
+    }
+    Err(IpcError::InvalidInput(
+        "This vault isn't connected to a storage, so nothing was changed. If it doesn't have one yet, \
+         add a folder or a cloud on the Destinations page and click \"Set as Primary\"."
+            .into(),
+    ))
+}
+
+/// Returns the saved storage folder if it can't be used, with the reason. Versions up to 0.1.10 accepted
+/// folders that this one refuses, and the folder of another system isn't a full path here.
+async fn refused_storage_folder(state: &AppState) -> Option<(String, StorageFolderError)> {
+    let store = state.session_manager.get_metadata_store().await?;
+    let primary = get_primary_destination(&store).await.ok()??;
+    if primary.destination_type != DestinationType::LocalPath {
+        return None;
+    }
+    let error = StorageFolder::parse(&primary.path_prefix).err()?;
+    // Without any folder, there is nothing to name.
+    (error != StorageFolderError::Missing).then_some((primary.path_prefix, error))
 }
 
 /// Prepares the folder of a vault that was just opened. A failure is only logged, because the vault works

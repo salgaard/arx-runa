@@ -36,7 +36,7 @@ node src-tauri/tests/e2e/run-app.js <scratchpad>/screenshots <scratchpad>/steps.
 
 ## Files, syncing and the log
 
-The test vault has no storage folder (known issue 39), so every sync fails with "Manifest backup error". Add a folder and make it the primary first, before you upload anything. Run this from the root of the repo:
+The storage of the test vault is an empty folder in `target/e2e-data`, so it can sync. Run this from the root of the repo:
 
 ```js
 const fs = require("node:fs");
@@ -48,16 +48,6 @@ const { clearMessages } = require(path.join(helpers, "vault"));
 module.exports = async ({ browser, screenshot, openPage, answerFileDialog }) => {
   const click = async (selector) => (await browser.$(selector)).click();
   const waitFor = async (selector, options) => (await browser.$(selector)).waitForExist({ timeout: 10000, ...options });
-
-  // Add a destination and make it the primary.
-  await openPage("/destinations");
-  await (await browser.$('input[placeholder="My backup"]')).setValue("Main storage");
-  await (await browser.$('input[placeholder="Default app data directory"]')).setValue(path.join(testDataDirectory, "main"));
-  await click("button=Add Destination");
-  await waitFor("button=Set as Primary");
-  await clearMessages(browser);
-  await click("button=Set as Primary");
-  await waitFor('//*[contains(text(),"Primary destination updated.")]');
 
   // Upload a file.
   const file = path.join(testDataDirectory, "one.txt");
@@ -84,6 +74,8 @@ module.exports = async ({ browser, screenshot, openPage, answerFileDialog }) => 
 ```
 
 To see the log of a step that fails, put the steps in `try` and print the log in `finally`. `RUST_LOG=debug` in front of the command gives more details.
+
+In a form that asks for a storage, `chooseStorageFolder(browser)` from `helpers/vault` chooses a new, empty folder.
 
 ## Look at the result
 

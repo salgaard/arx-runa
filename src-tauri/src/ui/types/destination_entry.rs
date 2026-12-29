@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::storage::BackupSyncMode;
+
 /// Destination metadata returned by `list_destinations` or `add_destination`.
 ///
 /// Never includes credential material.
@@ -12,19 +14,17 @@ pub struct DestinationEntry {
     pub destination_id: String,
     /// Human-readable label.
     pub label: String,
-    /// Destination type: `"cloud"`, `"external_drive"`, or `"local_path"`.
-    pub destination_type: String,
-    /// Cloud provider identifier.
-    pub provider: String,
-    /// rclone backend type extracted from the config blob (e.g. `"drive"`, `"b2"`, `"onedrive"`).
-    /// `None` for local / external-drive destinations that have no rclone config.
+    /// What kind of storage this is, in words for the user, such as "Google Drive".
+    pub storage_name: String,
+    /// rclone backend type taken from the config (e.g. `"drive"`, `"b2"`, `"onedrive"`).
+    /// `None` for a folder, which has no login.
     pub rclone_type: Option<String>,
     /// Cloud bucket name.
     pub bucket: String,
     /// Whether this is the primary destination.
     pub is_primary: bool,
     /// Backup sync mode, `None` for primary destinations.
-    pub backup_mode: Option<String>,
+    pub backup_mode: Option<BackupSyncMode>,
     /// Whether this destination supports file sharing.
     ///
     /// Only Backblaze B2 (`rclone_type = "b2"`) and Google Drive

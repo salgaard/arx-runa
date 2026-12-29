@@ -13,10 +13,10 @@ use crate::auth::kdf::derive_master_key_into;
 use crate::auth::session::{SessionKeys, SessionManager};
 use crate::crypto::{SqlcipherKey, VaultId};
 use crate::platform::test_directory::directory_of_this_test;
-use crate::storage::cloud::CloudTransport;
 use crate::storage::cloud::manifest_backup::encrypt_manifest_backup;
 use crate::storage::cloud::mock::MockCloudTransport;
 use crate::storage::cloud::vault_header::VaultHeader;
+use crate::storage::cloud::{CloudTransport, CloudTransportError};
 use crate::storage::cloud::{MANIFEST_BACKUP_BLOB_NAME, upload_manifest_backup};
 use crate::storage::metadata_store::MetadataStore;
 
@@ -581,5 +581,47 @@ pub(crate) fn link_folder(link: &std::path::Path, target: &std::path::Path) {
         let mut make_link = std::process::Command::new("cmd");
         make_link.args(["/C", "mklink", "/J"]).arg(link).arg(target);
         assert!(make_link.output().unwrap().status.success());
+    }
+}
+
+/// What the app has instead of a connection when a vault has no storage: `is_configured()` is
+/// `false`, and every upload fails.
+#[derive(Debug, Default)]
+pub(crate) struct LocalOnlyCloudTransport;
+
+#[async_trait::async_trait]
+impl CloudTransport for LocalOnlyCloudTransport {
+    async fn upload_blob(
+        &self,
+        _local_path: &std::path::Path,
+        _remote_path: &str,
+    ) -> Result<(), CloudTransportError> {
+        Err(CloudTransportError::Other(
+            "local-only: no transport".to_string(),
+        ))
+    }
+
+    async fn download_blob(
+        &self,
+        _remote_path: &str,
+        _local_path: &std::path::Path,
+    ) -> Result<(), CloudTransportError> {
+        Err(CloudTransportError::NotFound)
+    }
+
+    async fn delete_for_good(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+        Ok(())
+    }
+
+    async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
+        Ok(())
+    }
+
+    async fn list_blobs(&self, _remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
+        Ok(Vec::new())
+    }
+
+    fn is_configured(&self) -> bool {
+        false
     }
 }

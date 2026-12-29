@@ -1,8 +1,8 @@
 mod auth_response;
+mod chosen_storage;
 mod contact_entry;
 mod destination_entry;
 mod destination_health;
-mod destination_session_config;
 mod download_received_share_response;
 mod file_content_response;
 mod file_entry;
@@ -26,10 +26,10 @@ mod upload_file_response;
 mod vault_summary;
 
 pub use auth_response::AuthResponse;
+pub use chosen_storage::ChosenStorage;
 pub use contact_entry::ContactEntry;
 pub use destination_entry::DestinationEntry;
 pub use destination_health::DestinationHealth;
-pub use destination_session_config::DestinationSessionConfig;
 pub use download_received_share_response::DownloadReceivedShareResponse;
 pub use file_content_response::FileContentResponse;
 pub use file_entry::FileEntry;

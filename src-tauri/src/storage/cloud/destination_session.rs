@@ -18,7 +18,7 @@ use crate::storage::staging;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DestinationType {
     Cloud,
-    ExternalDrive,
+    /// A folder on this computer, on a drive or on a network share.
     LocalPath,
 }
 
@@ -26,7 +26,6 @@ impl DestinationType {
     fn as_sql_tag(&self) -> &'static str {
         match self {
             Self::Cloud => "cloud",
-            Self::ExternalDrive => "external_drive",
             Self::LocalPath => "local_path",
         }
     }
@@ -35,8 +34,8 @@ impl DestinationType {
     fn from_sql_tag(tag: &str) -> Result<Self, StorageError> {
         match tag {
             "cloud" => Ok(Self::Cloud),
-            "external_drive" => Ok(Self::ExternalDrive),
-            "local_path" => Ok(Self::LocalPath),
+            // Versions up to 0.1.10 had an option of its own for drives, which did the same.
+            "local_path" | "external_drive" => Ok(Self::LocalPath),
             _ => Err(StorageError::Database(format!(
                 "invalid destination_type tag: {tag}"
             ))),
@@ -46,6 +45,7 @@ impl DestinationType {
 
 /// Backup policy persisted in `destination_sessions.backup_mode`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub enum BackupSyncMode {
     Mirror,
     Accumulating,
@@ -84,10 +84,38 @@ pub struct DestinationSession {
     pub path_prefix: String,
     pub is_primary: bool,
     pub backup_mode: Option<BackupSyncMode>,
-    /// Device that created this destination; `None` for cloud destinations and
-    /// pre-v7 rows.  `LocalPath`/`ExternalDrive` destinations are only used on
-    /// the device whose ID matches this field.
+    /// The device that has this folder, because backups to it only run there. `None` for a cloud, and
+    /// for the primary folder of a vault from version 0.1.10 or older.
     pub device_id: Option<String>,
+}
+
+impl DestinationSession {
+    /// Returns rclone's name for the kind of cloud, such as `drive`. `None` for a folder.
+    pub(crate) fn rclone_type(&self) -> Option<String> {
+        rclone_type_of(&self.rclone_config_blob)
+    }
+
+    /// Returns what kind of storage this is, in words for the user.
+    pub(crate) fn storage_name(&self) -> String {
+        match (&self.destination_type, self.rclone_type().as_deref()) {
+            (DestinationType::LocalPath, _) => "Folder or drive".to_owned(),
+            (DestinationType::Cloud, Some("b2")) => "Backblaze B2".to_owned(),
+            (DestinationType::Cloud, Some("drive")) => "Google Drive".to_owned(),
+            (DestinationType::Cloud, Some("onedrive")) => "OneDrive".to_owned(),
+            (DestinationType::Cloud, Some(other)) => format!("Rclone ({other})"),
+            (DestinationType::Cloud, None) => "Rclone".to_owned(),
+        }
+    }
+}
+
+/// Returns the type in a section of an rclone config, such as `drive` or `b2`.
+pub(crate) fn rclone_type_of(rclone_config: &str) -> Option<String> {
+    rclone_config
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "type")
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|rclone_type| !rclone_type.is_empty())
 }
 
 impl std::fmt::Debug for DestinationSession {
@@ -239,16 +267,7 @@ pub async fn build_session_rclone_conf(
         if !concatenated.is_empty() && !concatenated.ends_with('\n') {
             concatenated.push('\n');
         }
-        let stanza = Zeroizing::new(match session.destination_type {
-            DestinationType::Cloud => validate_single_remote_stanza(
-                &session.rclone_config_blob,
-                &session.rclone_remote_name,
-            )
-            .map_err(map_storage_error)?,
-            DestinationType::LocalPath | DestinationType::ExternalDrive => {
-                format!("[{}]\ntype = local\n", session.rclone_remote_name)
-            }
-        });
+        let stanza = Zeroizing::new(connection_config(session).map_err(map_storage_error)?);
         concatenated.push_str(&stanza);
         if !concatenated.ends_with('\n') {
             concatenated.push('\n');
@@ -406,10 +425,12 @@ fn stanza_header_regex() -> &'static Regex {
 pub(crate) fn connection_config(destination: &DestinationSession) -> Result<String, StorageError> {
     let remote_name = &destination.rclone_remote_name;
     match destination.destination_type {
-        DestinationType::LocalPath | DestinationType::ExternalDrive => {
+        DestinationType::LocalPath => {
             validate_remote_name(remote_name)
                 .map_err(|error| StorageError::ConstraintViolation(error.to_string()))?;
-            Ok(format!("[{remote_name}]\ntype = local\n"))
+            // Otherwise rclone puts other characters in the place of some, also in the path of the folder,
+            // and saves the files in another folder than the one that was chosen and checked.
+            Ok(format!("[{remote_name}]\ntype = local\nencoding = Raw\n"))
         }
         DestinationType::Cloud => {
             validate_single_remote_stanza(&destination.rclone_config_blob, remote_name)
@@ -551,15 +572,39 @@ mod tests {
     async fn test_destination_session_type_and_backup_mode_tags_round_trip() {
         let (_directory, _db_path, store) = create_store().await;
         let mut session = sample_session("two", false);
-        session.destination_type = DestinationType::ExternalDrive;
+        session.destination_type = DestinationType::LocalPath;
         session.backup_mode = Some(BackupSyncMode::Accumulating);
         insert_destination_session(&store, &session)
             .await
             .expect("insert should succeed");
 
         let sessions = list_destination_sessions(&store).await.unwrap();
-        assert_eq!(sessions[0].destination_type, DestinationType::ExternalDrive);
+        assert_eq!(sessions[0].destination_type, DestinationType::LocalPath);
         assert_eq!(sessions[0].backup_mode, Some(BackupSyncMode::Accumulating));
+    }
+
+    #[test]
+    fn test_external_drive_of_an_older_version_is_a_folder() {
+        let destination_type = DestinationType::from_sql_tag("external_drive").unwrap();
+        assert_eq!(destination_type, DestinationType::LocalPath);
+        assert!(DestinationType::from_sql_tag("floppy").is_err());
+    }
+
+    #[test]
+    fn test_storage_name_says_what_kind_of_storage_it_is() {
+        let mut session = sample_session("one", true);
+        for (rclone_config, expected) in [
+            ("[a]\ntype = b2\n", "Backblaze B2"),
+            ("[a]\nclient_id = x\ntype=drive\n", "Google Drive"),
+            ("[a]\ntype = onedrive\n", "OneDrive"),
+            ("[a]\ntype = s3\n", "Rclone (s3)"),
+            ("[a]\ntype = \n", "Rclone"),
+        ] {
+            session.rclone_config_blob = rclone_config.to_owned();
+            assert_eq!(session.storage_name(), expected);
+        }
+        session.destination_type = DestinationType::LocalPath;
+        assert_eq!(session.storage_name(), "Folder or drive");
     }
 
     #[tokio::test]

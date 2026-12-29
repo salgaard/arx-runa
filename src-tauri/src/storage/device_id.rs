@@ -1,7 +1,7 @@
 //! Device identity: a UUID v4 stored locally, never synced to cloud.
 //!
-//! Used to scope `LocalPath` and `ExternalDrive` backup destinations to the
-//! device that created them, preventing cross-device sync errors when the
+//! Used to scope backup destinations that are a folder to the device that
+//! created them, preventing cross-device sync errors when the
 //! shared manifest is restored on a different machine.
 
 use uuid::Uuid;

@@ -444,6 +444,8 @@ mod security_audit {
             "storage/cloud/rclone.rs",
             // The database, which is encrypted, next to the place where it belongs.
             "storage/cloud/manifest_backup.rs",
+            // An empty file in the storage folder of a new vault, to see if files can be saved there.
+            "storage/cloud/chosen_storage.rs",
         ];
         let temporary_folder =
             regex::Regex::new(r"tempfile|temp_dir\(").expect("pattern must be valid");

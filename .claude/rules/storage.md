@@ -24,6 +24,11 @@ paths:
 - Hybrid routing decision: `storage::vault_ops::routing::decide`
 - Storage must never depend on `tauri::`: it reports progress through a callback, and the command in `ui` sends it on with a `Channel<T>`
 
+## Choosing a storage
+- `ChosenStorage` (`storage/cloud/chosen_storage.rs`) is what the window sends for a new vault, a backup or a vault to fetch. `into_destination` is the only way to use it and does all checks, so don't make a `DestinationSession` by hand or check parts of it in a command. Its error texts are for the user
+- `StorageFolder` (`storage/cloud/storage_folder.rs`) is the only check of a storage folder's path, also when a saved one is connected. There were two before, and a folder that only one of them accepted gave a vault that couldn't sync. The app and rclone must always mean the same folder: `parse` refuses names that Windows changes, such as `name.`, and `connection_config` sets `encoding = Raw`, because rclone would rename others. So get the config of a folder only from there
+- A new vault or a fetch connects with `TemporaryConnection`, which removes the login from the disk when it is dropped. Backups don't use it yet: a second start of the app deletes its folder (issue 41 in `docs/known-issues.md`), and that would stop a running backup
+
 ## Cloud backup
 - Manifest encrypted with `manifest_key`; singleton blob; AAD = `vault_id.as_bytes()` (16 bytes); vault header stays plaintext JSON at cloud root
 - Backup blob path: `manifest/manifest-backup.blob` (constant `storage::cloud::manifest_backup::MANIFEST_BACKUP_BLOB_NAME`)

@@ -9,6 +9,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Update Arx Runa on all your devices at the same time. Version 0.1.10 and older can't read the list of files that a newer version has synced, and replace it without asking.
 - If you use Google Drive, change its login. Until now, vaults used a login that is shared between many people, and Google is shutting it down. Follow [the guide](https://salgaard.github.io/arx-runa/guides/google-drive.html), and click "Change Google login" under Cloud Destinations. Your files stay where they are.
 - On a Mac, you need macOS 13 or newer. On macOS 12, the app still opens, but it can't reach the cloud any more.
+- If the path of a storage folder or a backup has wide characters such as `：` or `？`, look next to it before you sync. If there is a folder with an extra `‛` in its name, your files are in that one. Move everything from there to the folder that you chose.
 - Check the JPEG photos that you uploaded with an older version, while you still have the originals. A few kinds were destroyed by the upload (see below), and Arx Runa can't repair them.
 
 **New**
@@ -16,6 +17,9 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Google Drive is connected with a client ID that you make with your own Google account, so nobody else's account can cut off your access.
 - A vault can be fetched from a folder or an external drive with the password. Before, that only worked with the recovery phrase.
 - Before a backup becomes the primary storage, Arx Runa checks that no files are missing from it.
+- "Local Filesystem" and "External Drive" are now one choice, "Folder or drive", because they did the same. Vaults that use one of them keep working. Only if the folder was saved in a way that the app can't use reliably, such as without its full path, a sync asks you to add it again. If it was saved as a whole drive, such as `E:`, first move the vault's files to a folder on that drive.
+- "Custom (Rclone)" has fields for a bucket and a folder. Without them, storages such as Amazon S3 couldn't be used.
+- You can still change the folder name after you have signed in to OneDrive or Google Drive.
 
 **Fixed: problems that could lose files or lock you out**
 
@@ -32,6 +36,12 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 
 **Fixed: other problems**
 
+- A vault could be created without choosing where to store it, and then nothing could be synced. The form now says what is missing. If you have such a vault, a sync tells you how to add a storage.
+- If you chose OneDrive or Google Drive for a new vault, but didn't sign in, the vault was created in the storage that you had selected before.
+- Network shares, such as `\\server\share`, can be used as storage on Windows. They could be chosen before, but nothing was saved there.
+- A new vault can't be made directly on a drive such as `E:\`, in your home folder or in a folder that OneDrive syncs, because its files would be mixed with others. Choose a folder there, such as `E:\arx-runa`. Backups already had this rule.
+- If the path of a storage folder had certain wide characters, such as `：` or `？`, the files went to another folder next to it. Arx Runa now uses exactly the folder that you choose.
+- When another storage became the primary, the first folder of the vault was no longer backed up. For vaults that you already have, delete that folder on the Destinations page and add it again.
 - Photos keep their rotation and colour profile, and thermal photos keep their temperatures. Photos that are already uploaded don't get them back.
 - A backup that only worked partly is now shown as failed, and one that can't be reached no longer stops the others.
 - Files can be saved to network drives that can't confirm that a file was written. Before, saving a file from the vault there failed.
@@ -47,6 +57,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - After a change of the password or key file, the extra list of files that is uploaded for it is deleted for good from Google Drive, OneDrive and Backblaze B2. Before, it stayed in the trash.
 - While a vault is open, its keys are protected against being written to the system's swap file on the disk. After a change of the password or key file, that protection was gone. It now lasts until the vault is locked. Hibernation, crash dumps and copies that the app makes while it works aren't covered yet, see [issues 66, 111 and 113](https://salgaard.github.io/arx-runa/known-issues.html).
 - More copies of the vault's keys are wiped from memory after use.
+- If you cancelled signing in to OneDrive or Google Drive, the login could stay in a temporary file until the next start of the app. It is now removed right away.
 - The app's window no longer has permission to start rclone, the program that talks to the cloud. It never needed it.
 
 ## 0.1.10 (25 December 2026)
