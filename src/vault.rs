@@ -10,6 +10,7 @@ use leptos::task::spawn_local;
 use crate::components::{Button, Modal, Spinner, use_toast};
 use crate::dialog::{open_file_dialog, open_save_dialog};
 use crate::drag_drop::on_file_drop;
+use crate::error::IpcError;
 use crate::invoke::{invoke_command, invoke_command_with_channel};
 use crate::ipc_channel::IpcChannel;
 use crate::ipc_types::{
@@ -20,7 +21,7 @@ use crate::ipc_types::{
     UploadFileRequest, UploadFileResponse,
 };
 use crate::shares::ShareModal;
-use crate::state::{SessionState, use_session, use_vault, use_vault_actions};
+use crate::state::{SessionState, VaultActions, use_session, use_vault, use_vault_actions};
 use crate::transfer::ProgressModal;
 
 // ─── Preview type detection ──────────────────────────────────────────────────
@@ -891,16 +892,29 @@ fn warn_about_kept_metadata(
     }
 }
 
+/// The message when a lock has stopped an upload. It is shown while the vault is locked, so it names no files.
+const UPLOAD_STOPPED_BY_LOCK: &str =
+    "The vault was locked, so the upload was stopped. Add the missing files again.";
+
+/// Tells the user why an upload has ended early.
+fn show_upload_error(vault_actions: VaultActions, error: IpcError) {
+    if error.kind == "vaultLocked" {
+        // The page with the files is gone, so its own message would never be seen.
+        use_toast().error(UPLOAD_STOPPED_BY_LOCK);
+    } else {
+        vault_actions.set_error(error.message);
+    }
+}
+
 /// Uploads a single file to the vault and streams progress via `set_upload_channel`.
 ///
 /// Adds the file's name to `photos_with_metadata` if its metadata couldn't be removed.
-/// Returns `Ok(())` on success or the error message on failure.
 async fn upload_one_file(
     source_path: String,
     vault_path: String,
     set_upload_channel: WriteSignal<Option<IpcChannel<ProgressUpdate>>>,
     photos_with_metadata: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     let file_name = local_file_name(&source_path).to_owned();
     let req = UploadFileRequest {
         source_path,
@@ -914,8 +928,7 @@ async fn upload_one_file(
         "progress",
         channel.inner(),
     )
-    .await
-    .map_err(|e| e.message)?;
+    .await?;
     if response.metadata_kept {
         photos_with_metadata.push(file_name);
     }
@@ -933,7 +946,7 @@ async fn upload_directory(
     vault_parent_path: String,
     set_upload_channel: WriteSignal<Option<IpcChannel<ProgressUpdate>>>,
     photos_with_metadata: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     // Build the vault path for the new directory node.
     let vault_dir_path = if vault_parent_path.is_empty() {
         dir_name.clone()
@@ -949,8 +962,7 @@ async fn upload_directory(
         "create_vault_directory",
         &create_req,
     )
-    .await
-    .map_err(|e| e.message)?;
+    .await?;
 
     // Use the newly created directory's UUID as the vault parent for children.
     let child_parent = dir_entry.id.clone();
@@ -963,8 +975,7 @@ async fn upload_directory(
         "list_local_directory",
         &list_req,
     )
-    .await
-    .map_err(|e| e.message)?;
+    .await?;
 
     for child in children {
         if child.is_dir {
@@ -998,14 +1009,13 @@ async fn upload_dropped_paths(
     current_path: &str,
     set_upload_channel: WriteSignal<Option<IpcChannel<ProgressUpdate>>>,
     photos_with_metadata: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     for source_path in paths {
         let stat_req = StatLocalPathRequest {
             path: source_path.clone(),
         };
-        let is_dir = invoke_command::<StatLocalPathRequest, bool>("stat_local_path", &stat_req)
-            .await
-            .map_err(|e| e.message)?;
+        let is_dir =
+            invoke_command::<StatLocalPathRequest, bool>("stat_local_path", &stat_req).await?;
 
         if is_dir {
             let dir_name = local_file_name(&source_path).to_owned();
@@ -1083,7 +1093,7 @@ pub fn DropZone(children: Children) -> impl IntoView {
             warn_about_kept_metadata(session, vault_id, &photos_with_metadata);
             match result {
                 Ok(()) => va.navigate(current_path),
-                Err(message) => va.set_error(message),
+                Err(error) => show_upload_error(va, error),
             }
         });
     });
@@ -1147,7 +1157,7 @@ pub fn UploadButton() -> impl IntoView {
             .await
             {
                 Ok(()) => vault_actions.navigate(current_path),
-                Err(message) => vault_actions.set_error(message),
+                Err(error) => show_upload_error(vault_actions, error),
             }
             warn_about_kept_metadata(session, vault_id, &photos_with_metadata);
             set_loading.set(false);

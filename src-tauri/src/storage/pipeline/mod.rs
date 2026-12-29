@@ -7,6 +7,7 @@ mod destination_file;
 mod encrypt_file;
 mod encrypted_file;
 pub(crate) mod exif;
+pub(crate) mod source_file;
 #[cfg(test)]
 pub(crate) mod test_images;
 

@@ -38,8 +38,7 @@ use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::metadata_store::MetadataStore;
 use crate::storage::staging::write_owner_only;
 use crate::ui::commands_common::{
-    ProgressChannel, connected_storage, extract_kek, lock_out_sync, rclone_binary_path,
-    require_active_session,
+    ProgressChannel, connected_storage, lock_out_sync, rclone_binary_path, require_active_session,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
@@ -80,7 +79,7 @@ pub(crate) async fn push_active_vault(
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let manifest_key = extract_manifest_key(&state.session_manager).await?;
 
-    pack_small_files(state, db, &staging_dir).await?;
+    state.session_manager.pack_small_files().await?;
 
     push_vault(
         db_path,
@@ -95,29 +94,6 @@ pub(crate) async fn push_active_vault(
     )
     .await
     .map_err(IpcError::from)
-}
-
-/// Packs the small files that are only in the database so far into blobs, so that they can be uploaded.
-async fn pack_small_files(
-    state: &AppState,
-    db: &SqlCipherMetadataStore,
-    staging_dir: &std::path::Path,
-) -> Result<(), IpcError> {
-    let kek = extract_kek(state).await?;
-    let chunk_size_bytes = crate::storage::pipeline::read_chunk_size_bytes(db)
-        .await
-        .map_err(IpcError::from)?;
-    let _flush_guard = state.flush_mutex.lock().await;
-    crate::storage::vault_ops::flush_epoch_buffer(
-        db,
-        &kek,
-        &staging_dir.join("pending"),
-        chunk_size_bytes,
-        None,
-    )
-    .await
-    .map_err(IpcError::from)?;
-    Ok(())
 }
 
 /// Formats the current instant as an ISO 8601 UTC timestamp string.
@@ -416,7 +392,7 @@ async fn complete_pull(
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let sqlcipher_key = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
     // A pull only brings along files that have blobs.
-    pack_small_files(state, operation.store(), staging_dir).await?;
+    state.session_manager.pack_small_files().await?;
     let conflicts_renamed =
         complete_pulled_database(fetched, operation.store(), &sqlcipher_key, staging_dir).await?;
     Ok((conflicts_renamed, operation.close_store()))
@@ -870,7 +846,7 @@ pub async fn sync_backup(
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
     let db = &*db_store;
 
-    pack_small_files(&state, db, &staging_dir).await?;
+    state.session_manager.pack_small_files().await?;
 
     // Collect backup destinations, optionally filtered by ID.
     let all_sessions = list_destination_sessions(db)

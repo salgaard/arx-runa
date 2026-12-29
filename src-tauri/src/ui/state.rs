@@ -69,17 +69,15 @@ pub struct PendingDriveSelection {
 /// them in this order to prevent deadlock:
 ///
 /// 1. `sync_mutex`
-/// 2. `flush_mutex`
-/// 3. `oauth_setups`
-/// 4. `oauth_pending_drives`
-/// 5. `allowed_reveal_paths`
-/// 6. `cloud_transport` (RwLock)
-/// 7. `sync_status` (RwLock)
-/// 8. `active_vault_id` (RwLock)
+/// 2. `oauth_setups`
+/// 3. `oauth_pending_drives`
+/// 4. `allowed_reveal_paths`
+/// 5. `cloud_transport` (RwLock)
+/// 6. `sync_status` (RwLock)
+/// 7. `active_vault_id` (RwLock)
 ///
-/// In practice `flush_mutex` is always released before `cloud_transport` is
-/// acquired (e.g. `sync_backup`), so concurrent holding of multiple locks is
-/// rare. Respect this order in any new multi-lock code path.
+/// Holding multiple locks at the same time is rare. Respect this order in any new
+/// multi-lock code path.
 pub struct AppState {
     /// Cloud transport implementation; swappable post-authenticate.
     ///
@@ -97,8 +95,6 @@ pub struct AppState {
     pub(crate) app_handle: OnceLock<tauri::AppHandle>,
     /// Active vault identifier, mirrors SessionManager for quick IPC reads.
     pub(crate) active_vault_id: Arc<RwLock<Option<String>>>,
-    /// Mutex ensuring at most one epoch-buffer flush runs at a time.
-    pub(crate) flush_mutex: Arc<tokio::sync::Mutex<()>>,
     /// Mutex preventing concurrent `sync_to_cloud` / `sync_backup` invocations.
     ///
     /// Guards the shared rclone config files and mirror-temp directory from
@@ -212,7 +208,6 @@ impl AppState {
             sync_status: Arc::new(RwLock::new(SyncStatus::default())),
             app_handle: OnceLock::new(),
             active_vault_id: Arc::new(RwLock::new(None)),
-            flush_mutex: Arc::new(tokio::sync::Mutex::new(())),
             sync_mutex: Arc::new(tokio::sync::Mutex::new(())),
             oauth_setups: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             oauth_pending_drives: Arc::new(tokio::sync::Mutex::new(HashMap::new())),

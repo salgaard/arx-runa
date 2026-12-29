@@ -159,7 +159,6 @@ pub fn run() {
             ui::file_commands::get_file_content,
             ui::file_commands::prefetch_video,
             ui::file_commands::list_remote,
-            ui::file_commands::flush_epoch_buffer,
             ui::file_commands::stat_local_path,
             ui::file_commands::list_local_directory,
             ui::file_commands::create_vault_directory,

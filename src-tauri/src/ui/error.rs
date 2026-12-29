@@ -176,6 +176,17 @@ impl From<crate::auth::AuthenticationError> for IpcError {
     }
 }
 
+impl From<crate::auth::session::VaultFilesError> for IpcError {
+    /// Maps the error inside, so that it reads the same as elsewhere.
+    fn from(error: crate::auth::session::VaultFilesError) -> Self {
+        use crate::auth::session::VaultFilesError as V;
+        match error {
+            V::Session(error) => error.into(),
+            V::Storage(error) => error.into(),
+        }
+    }
+}
+
 impl From<crate::storage::StorageError> for IpcError {
     /// Maps storage errors to sanitised IPC error variants without leaking internal details.
     fn from(error: crate::storage::StorageError) -> Self {

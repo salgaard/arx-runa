@@ -201,7 +201,7 @@ pub(crate) async fn take_over_newer_list(
         // A pull only brings along files that have blobs.
         let chunk_size_bytes = read_chunk_size_bytes(&store).await?;
         let pending = staging_dir.join("pending");
-        flush_epoch_buffer(&store, key_encryption_key, &pending, chunk_size_bytes, None).await?;
+        flush_epoch_buffer(&store, key_encryption_key, &pending, chunk_size_bytes).await?;
         let vault_id = Uuid::parse_str(&vault_header.vault_id)
             .map(VaultId::from_uuid)
             .map_err(|_| StorageError::Database("invalid vault_id in vault header".to_owned()))?;
@@ -405,7 +405,7 @@ mod tests {
 
         async fn pack(&self, store: &SqlCipherMetadataStore) {
             let pending = self.directory.path().join("pending");
-            flush_epoch_buffer(store, &Self::key(), &pending, CHUNK_SIZE, None)
+            flush_epoch_buffer(store, &Self::key(), &pending, CHUNK_SIZE)
                 .await
                 .unwrap();
         }

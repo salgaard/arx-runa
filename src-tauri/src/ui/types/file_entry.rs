@@ -20,7 +20,7 @@ pub struct FileEntry {
     pub parent_id: Option<String>,
     /// Whether this file is staged in the epoch buffer and not yet encrypted.
     ///
-    /// Downloads are not possible until the epoch buffer is flushed.
+    /// It can only be opened once it is packed, by a sync or when the vault is locked.
     /// Always `false` for directory entries.
     pub pending_flush: bool,
 }

@@ -29,6 +29,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Settings didn't warn you that a change of the password or key file deletes your recovery phrase if you don't type the 24 words, and could say afterwards that the vault still had one.
 - After a password change, a device that still had the old password replaced the vault in the cloud with its own copy. It is now stopped, and tells you what to do.
 - Two devices that synced at the same moment could overwrite each other's list of files.
+- If the vault was locked while a file was being added, and then opened again, the file could be on the list without its contents. The automatic lock now waits until the file is added. If you lock the vault yourself, the upload stops, and a message says so.
 - Two vaults in the same storage folder could overwrite each other. Arx Runa now refuses a folder that already holds another vault.
 - Some JPEG photos were destroyed by the upload, although it said that it worked.
 - Recovering a vault with a new key file deleted the vault's database on the computer, if the chosen folder already had a key file.
@@ -42,6 +43,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 
 - A vault could be created without choosing where to store it, and then nothing could be synced. The form now says what is missing. If you have such a vault, a sync tells you how to add a storage.
 - In a vault with a key file, you couldn't change the password or the key file, or set up a recovery phrase, because Settings didn't ask for the key file.
+- A locked vault could still say that it would lock in a minute.
 - The clock at the bottom of the window is gone. It should have shown when the vault locks, but it stood still. You still get a message a minute before the vault locks.
 - If you chose OneDrive or Google Drive for a new vault, but didn't sign in, the vault was created in the storage that you had selected before.
 - Network shares, such as `\\server\share`, can be used as storage on Windows. They could be chosen before, but nothing was saved there.

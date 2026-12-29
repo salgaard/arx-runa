@@ -82,6 +82,8 @@ pub struct SessionManager {
     gate_and_counter: Arc<AtomicU32>,
     /// Tells the work in `run_until_locked` to stop. Each has a receiver until it is dropped.
     stoppable_work: watch::Sender<()>,
+    /// Small files are only packed by one at a time, so that none ends up in two blobs.
+    pub(super) packing: tokio::sync::Mutex<()>,
     failed_attempts: Arc<AtomicU32>,
     backoff_deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
     event_sender: broadcast::Sender<SessionEvent>,
@@ -162,6 +164,7 @@ impl SessionManager {
             operation_counter_receiver,
             gate_and_counter: Arc::new(AtomicU32::new(GATE_CLOSED_FLAG)),
             stoppable_work: watch::Sender::new(()),
+            packing: tokio::sync::Mutex::new(()),
             failed_attempts: Arc::new(AtomicU32::new(0)),
             backoff_deadline: Arc::new(Mutex::new(None)),
             event_sender,
@@ -187,6 +190,7 @@ impl SessionManager {
             operation_counter_receiver,
             gate_and_counter: Arc::new(AtomicU32::new(GATE_CLOSED_FLAG)),
             stoppable_work: watch::Sender::new(()),
+            packing: tokio::sync::Mutex::new(()),
             failed_attempts: Arc::new(AtomicU32::new(0)),
             backoff_deadline: Arc::new(Mutex::new(None)),
             event_sender,
@@ -462,6 +466,12 @@ impl SessionManager {
                 }
             }
         }
+    }
+
+    /// Returns whether a lock has begun that the user asked for. It waits for all operations, so a long one must
+    /// stop. A timeout only waits, and doesn't count here.
+    pub(super) fn is_locking(&self) -> bool {
+        self.gate_and_counter.load(Ordering::SeqCst) & GATE_CLOSED_FLAG != 0
     }
 
     /// Starts short work that must not run in a locked vault, such as saving a login.
@@ -887,20 +897,17 @@ impl SessionManager {
     }
 
     /// Cancels the currently active timeout task, if present.
-    ///
-    /// If the timeout has already begun to lock the vault, this waits until that is done.
     async fn cancel_timer(&self) {
-        let mut timer_slot = self.timer.lock().await;
-        if let Some(handle) = timer_slot.take() {
-            let _ = handle.cancel.send(());
-            let _ = handle.join.await;
-        }
+        stop_timer(&mut *self.timer.lock().await).await;
     }
 
     /// Cancels and respawns the timeout task.
     async fn restart_timer(&self) {
-        self.cancel_timer().await;
-        if self.state().await != LifecycleState::Active {
+        // Kept until the end. A lock first closes the gate and then takes this, so it stops the new timer or
+        // there is none.
+        let mut timer_slot = self.timer.lock().await;
+        stop_timer(&mut timer_slot).await;
+        if self.state().await != LifecycleState::Active || self.is_locking() {
             return;
         }
         self.gate_and_counter
@@ -928,7 +935,6 @@ impl SessionManager {
             context,
         ));
 
-        let mut timer_slot = self.timer.lock().await;
         *timer_slot = Some(TimerHandle {
             cancel: cancel_tx,
             join,
@@ -1022,6 +1028,14 @@ impl SessionManager {
         *context.vault_db_path.write().await = None;
 
         let _ = context.event_sender.send(SessionEvent::Locked);
+    }
+}
+
+/// Stops the timer, if there is one. If it has already begun to lock the vault, this waits until that is done.
+async fn stop_timer(timer: &mut Option<TimerHandle>) {
+    if let Some(handle) = timer.take() {
+        let _ = handle.cancel.send(());
+        let _ = handle.join.await;
     }
 }
 
@@ -1422,6 +1436,11 @@ mod tests {
             .expect("the lock must finish")
             .expect("the lock must not panic");
         assert_eq!(manager.state().await, LifecycleState::Expired);
+        let timer = manager.timer.lock().await;
+        assert!(
+            timer.is_none(),
+            "it would warn that a locked vault locks soon"
+        );
     }
 
     /// Stopping halfway would leave an open vault without its cloud login or its keys.

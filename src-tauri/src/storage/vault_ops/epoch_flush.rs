@@ -11,88 +11,55 @@ use crate::crypto::{
 };
 use crate::storage::MetadataStore;
 use crate::storage::error::StorageError;
-use crate::storage::types::EpochBlobRecord;
+use crate::storage::types::{EpochBlobRecord, EpochBufferEntry};
 
 /// Flushes all staged entries in the epoch buffer into one or more encrypted epoch blobs.
 ///
-/// Each blob is at most `chunk_size_bytes` bytes of plaintext (zero-padded to exactly
-/// `chunk_size_bytes`).  After encryption the blob is written to `staging_dir` and the
-/// `epoch_blobs` / `chunks` rows are committed atomically.  The files in the blob leave the
-/// buffer in the same commit, so the others keep their contents if a later blob fails.
-///
-/// The optional `progress` callback is invoked after each blob is flushed with
-/// `(bytes_flushed, bytes_total)`.  Pass `None` to suppress progress reporting.
-/// The callback MUST NOT import or depend on `tauri::`.
-///
-/// Returns `Ok(())` immediately when the buffer is empty.
+/// Returns `Ok(())` immediately when the buffer is empty. While a vault is open, use
+/// `SessionManager::pack_small_files`, which a lock can stop.
 pub async fn flush_epoch_buffer(
     metadata_store: &dyn MetadataStore,
     kek: &KeyEncryptionKey,
     staging_dir: &Path,
     chunk_size_bytes: u64,
-    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<(), StorageError> {
-    let entries = metadata_store.get_epoch_buffer_entries().await?;
-    if entries.is_empty() {
-        return Ok(());
+    for files in group_small_files(metadata_store, chunk_size_bytes).await? {
+        pack_into_blob(files, kek, staging_dir, chunk_size_bytes, metadata_store).await?;
     }
-
-    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
-    let mut flushed_bytes: u64 = 0;
-
-    let mut current_blob_entries: Vec<(Uuid, Zeroizing<Vec<u8>>)> = Vec::new();
-    let mut current_size: u64 = 0;
-
-    for entry in &entries {
-        if current_size + entry.size_bytes > chunk_size_bytes && !current_blob_entries.is_empty() {
-            let blob_bytes: u64 = current_blob_entries
-                .iter()
-                .map(|(_, p)| p.len() as u64)
-                .sum();
-            flush_one_blob(
-                &current_blob_entries,
-                kek,
-                staging_dir,
-                chunk_size_bytes,
-                metadata_store,
-            )
-            .await?;
-            flushed_bytes += blob_bytes;
-            if let Some(p) = progress {
-                p(flushed_bytes, total_bytes);
-            }
-            current_blob_entries.clear();
-            current_size = 0;
-        }
-        current_blob_entries.push((entry.node_id, entry.plaintext.clone()));
-        current_size += entry.size_bytes;
-    }
-
-    if !current_blob_entries.is_empty() {
-        let blob_bytes: u64 = current_blob_entries
-            .iter()
-            .map(|(_, p)| p.len() as u64)
-            .sum();
-        flush_one_blob(
-            &current_blob_entries,
-            kek,
-            staging_dir,
-            chunk_size_bytes,
-            metadata_store,
-        )
-        .await?;
-        flushed_bytes += blob_bytes;
-        if let Some(p) = progress {
-            p(flushed_bytes, total_bytes);
-        }
-    }
-
     Ok(())
 }
 
-/// Encrypts one batch of entries into a single epoch blob and commits the result.
-async fn flush_one_blob(
-    entries: &[(Uuid, Zeroizing<Vec<u8>>)],
+/// Returns the small files that wait in the database, in groups that each fit in one blob.
+pub(crate) async fn group_small_files(
+    metadata_store: &dyn MetadataStore,
+    chunk_size_bytes: u64,
+) -> Result<Vec<Vec<EpochBufferEntry>>, StorageError> {
+    let mut groups = Vec::new();
+    let mut group: Vec<EpochBufferEntry> = Vec::new();
+    let mut group_size = 0;
+    for entry in metadata_store.get_epoch_buffer_entries().await? {
+        if group_size + entry.size_bytes > chunk_size_bytes && !group.is_empty() {
+            groups.push(std::mem::take(&mut group));
+            group_size = 0;
+        }
+        group_size += entry.size_bytes;
+        group.push(entry);
+    }
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    Ok(groups)
+}
+
+/// Encrypts one group of small files into a blob and commits the result.
+///
+/// The blob is zero-padded to exactly `chunk_size_bytes` of plaintext. After encryption it is written to
+/// `staging_dir`, and the `epoch_blobs` / `chunks` rows are committed atomically. The files in the blob leave
+/// the buffer in the same commit, so the others keep their contents if a later blob fails.
+///
+/// The vault may not be locked and opened again before this is done: that would remove the blob.
+pub(crate) async fn pack_into_blob(
+    files: Vec<EpochBufferEntry>,
     kek: &KeyEncryptionKey,
     staging_dir: &Path,
     chunk_size_bytes: u64,
@@ -101,11 +68,11 @@ async fn flush_one_blob(
     let mut packed: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     let mut extents: Vec<(Uuid, u32, u64, u64)> = Vec::new();
 
-    for (node_id, plaintext) in entries {
+    for file in &files {
         let byte_offset = packed.len() as u64;
-        let byte_length = plaintext.len() as u64;
-        packed.extend_from_slice(plaintext);
-        extents.push((*node_id, 0u32, byte_offset, byte_length));
+        let byte_length = file.plaintext.len() as u64;
+        packed.extend_from_slice(&file.plaintext);
+        extents.push((file.node_id, 0u32, byte_offset, byte_length));
     }
 
     let chunk_size_usize = usize::try_from(chunk_size_bytes)
@@ -158,7 +125,7 @@ mod tests {
     use uuid::Uuid;
     use zeroize::Zeroizing;
 
-    use super::flush_epoch_buffer;
+    use super::{flush_epoch_buffer, group_small_files, pack_into_blob};
     use crate::crypto::KeyEncryptionKey;
     use crate::storage::mock::MockMetadataStore;
     use crate::storage::sqlcipher::SqlCipherMetadataStore;
@@ -205,24 +172,23 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let stop_after_one_blob = |_, _| {
-            let _ = std::fs::remove_dir_all(&pending);
-        };
 
         let key = test_kek();
-        flush_epoch_buffer(
-            &store,
-            &key,
-            &pending,
-            CHUNK_SIZE,
-            Some(&stop_after_one_blob),
-        )
-        .await
-        .expect_err("the second blob can't be written");
+        let mut groups = group_small_files(&store, CHUNK_SIZE).await.unwrap();
+        assert_eq!(groups.len(), 2);
+        let second = groups.pop().unwrap();
+        let first = groups.pop().unwrap();
+        pack_into_blob(first, &key, &pending, CHUNK_SIZE, &store)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&pending).unwrap();
+        pack_into_blob(second, &key, &pending, CHUNK_SIZE, &store)
+            .await
+            .expect_err("the second blob can't be written");
 
         assert_eq!(store.get_epoch_buffer_node_ids().await.unwrap().len(), 1);
         std::fs::create_dir(&pending).unwrap();
-        flush_epoch_buffer(&store, &key, &pending, CHUNK_SIZE, None)
+        flush_epoch_buffer(&store, &key, &pending, CHUNK_SIZE)
             .await
             .unwrap();
         for file in files {
@@ -237,7 +203,7 @@ mod tests {
         let store = epoch_store();
         let kek = test_kek();
 
-        let result = flush_epoch_buffer(&store, &kek, temp.path(), 4_194_304, None).await;
+        let result = flush_epoch_buffer(&store, &kek, temp.path(), 4_194_304).await;
 
         assert!(result.is_ok());
         let entries = store.get_epoch_buffer_entries().await.expect("should list");
@@ -258,7 +224,7 @@ mod tests {
             .await
             .expect("stage should succeed");
 
-        flush_epoch_buffer(&store, &kek, temp.path(), 4_194_304, None)
+        flush_epoch_buffer(&store, &kek, temp.path(), 4_194_304)
             .await
             .expect("flush should succeed");
 
@@ -300,7 +266,7 @@ mod tests {
             .await
             .expect("stage should succeed");
 
-        flush_epoch_buffer(&store, &kek, temp.path(), chunk_size, None)
+        flush_epoch_buffer(&store, &kek, temp.path(), chunk_size)
             .await
             .expect("flush should succeed");
 
@@ -330,7 +296,7 @@ mod tests {
             .await
             .expect("stage b should succeed");
 
-        flush_epoch_buffer(&store, &kek, temp.path(), chunk_size, None)
+        flush_epoch_buffer(&store, &kek, temp.path(), chunk_size)
             .await
             .expect("flush should succeed");
 
