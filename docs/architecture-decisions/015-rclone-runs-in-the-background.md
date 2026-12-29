@@ -1,7 +1,7 @@
 # Decision-015: rclone runs in the background
 
 **Date**: 2026-12-29  
-**Status**: Accepted. One part still needs a trial (issue 138), see [Not tested](#not-tested)
+**Status**: Accepted. It passed a trial on 29 December 2026, see [the result](#result-of-the-trial)
 
 ## Context
 
@@ -21,16 +21,19 @@ Each step in a cloud started its own rclone, with its own file that held the log
 | C1 | **Every storage has its own rclone:** the vault's storage, each backup, and the cloud of somebody who shared a file. So a stranger's cloud never meets the user's own login. |
 | C2 | rclone listens on `127.0.0.1`, on a port that the system chooses. It has a random password for each start, which it gets through its environment, because other users can read a command line. The app reads the port from rclone's own output. |
 | C3 | A connection never starts rclone again by itself. If rclone is gone, the work fails, and the next work makes a new connection. Otherwise another program could wait on the old port. |
-| C4 | rclone ends with the app, also after a crash. On Windows with a job object. On macOS and Linux with a small shell that waits for the app and then stops rclone. |
+| C4 | rclone ends with the app, also after a crash. On Windows with a job object. On macOS and Linux with a small shell that waits for the app and then stops rclone. The app stops rclone in the same way: it closes the job object, or the input of the shell. It never kills the shell, because rclone would go on. |
 | C5 | **Whoever looks at the folder looks without memory.** `fscache/clear` comes before every listing and every lookup, inside the connection, so nobody can forget it. |
 | C6 | **The copy of a blob on this computer is only removed after such a look has seen the blob, with the right size.** This is rule L12 of [Decision-013](013-no-file-in-the-cloud-is-overwritten.md), but earlier. |
 | C7 | rclone only reads a download, and the app writes it. Every download has a largest size. |
-| C8 | There is no limit for the time that a transfer takes. rclone gives up when no data arrives, and waits when the provider asks for it. The window says so. |
+| C8 | There is no limit for the time that a transfer takes. rclone gives up when no data arrives, and waits when the provider asks for it. The window says so. rclone also has a limit of its own, an hour for each command, and it is turned off (`--rc-server-write-timeout 0`). |
 | C9 | A login that the provider has renewed is saved in the vault's database, but only if the saved one is still the one that this connection started with. |
 | C10 | rclone's log can have the login in it. The app only looks for lines that it knows, and never saves or shows the others. |
 | C11 | A sign-in belongs to the backend and has its own rclone. There is at most one. A lock, a new sign-in and the end of the app stop it. The window never gets the login, only the ID of the sign-in. |
+| C12 | **The connection makes a folder before the first upload into it, one at a time.** What it knows about folders is forgotten together with rclone's memory (C5). It does this itself, so nobody can forget it. |
 
 **Why C5 and C6:** a running rclone remembers the IDs of folders. In a test on Google Drive, another device put the vault's folder in the trash. The first one went on uploading into the trash, got no error, and still saw the files there. Nobody else did. With the local copies removed, those files would be gone when Google empties the trash.
+
+**Why C12:** the trial showed that uploads that start at the same moment each make the folder for themselves, if rclone doesn't have the storage in its memory. That is so after its start, and after each `fscache/clear`. Google Drive then has several folders with the same name, and only the files in one of them are seen. See [the result](#folders-that-are-made-twice).
 
 **A login has one form:** the type of the storage and its settings, saved as JSON. The app no longer reads or writes rclone's config format, except for a section that the user pastes.
 
@@ -54,7 +57,7 @@ Each step in a cloud started its own rclone, with its own file that held the log
 ## Consequences
 
 - Nothing changes in the cloud. In the database, only the form of the login does, so this can still be changed after version 1.0.
-- `ensure_folder` isn't needed any more. Within one rclone, uploads at the same moment make a folder only once (tested).
+- `ensure_folder` goes, because the connection does it now (C12).
 - **A program of the same user can read rclone's memory**, as it could read the file before. rclone's memory isn't locked, so the system can move it to the disk when memory runs low.
 - rclone uses 47 MB when it has nothing to do, and 99 MB after uploads, for as long as the vault is open.
 - Backblaze B2 still needs its own API to remove old versions. If B2 stays is up to issue 121, and changes nothing here.
@@ -77,7 +80,58 @@ With rclone 1.76.1 on Windows. The code was thrown away.
 - **An expired login:** rclone says `invalid_grant`. The app didn't recognise that before.
 - **A simulation of C6 and C9**, with every order of uploads, locks, crashes, a folder in the trash and a new sign-in. It found no mistake, and noticed each rule that was broken on purpose.
 
-## Not tested
+## Result of the trial
 
-- If rclone ends with the app on macOS and Linux (C4), uploads that take hours, and a computer that sleeps during a sync. Issue 138 tries these. If C4 can't be done on a system, that system needs another way to stop rclone, and this decision must be looked at again.
-- The real message of OneDrive when it wants the app to wait. An imitation of B2 was used, and rclone's code for OneDrive was only read.
+**Done on 29 December 2026 (issue 138). The design works on Windows, macOS and Linux**, with rclone 1.76.1. Two things had to be added: C12, and turning off rclone's own time limit (C8). The code is in the git history: `git show 8ab8bbc:trial/src/main.rs`.
+
+### Does rclone end with the app?
+
+A test program with the same library for processes as the app started eight rclones at once, each with a copy that was still running. Then it was ended in different ways. This ran on GitHub's computers: twice on Windows and Ubuntu 24.04, and once on macOS (Apple processor).
+
+| How the app ended | How long rclone went on, at most |
+|---|---|
+| Killed | 31 ms |
+| Ended by itself, without cleaning up | 39 ms |
+| Crashed | 276 ms |
+| Went on, but dropped four of its eight connections | 37 ms, and the other four still worked |
+| Killed 15 times while it started them | None was left after five seconds |
+| Killed, without a job object or a shell | All eight went on, so the test notices a failure |
+
+**A known limit on macOS and Linux:** if somebody kills only the shell and not the app, rclone goes on, also after the app has ended.
+
+### Uploads for more than an hour, with a sleep in between
+
+On Windows, with four uploads of small files at the same time, for 62 minutes. After ten minutes, the computer slept for twelve.
+
+| | Google Drive | OneDrive |
+|---|---|---|
+| Files sent | 6,494 | 4,982 |
+| Missing afterwards | 0 | 0 |
+| Login renewed on the way | Once | Once |
+| First upload after waking, through the same rclone | 14 s | 55 s |
+| Longest time for one file | 35 s | 253 s |
+
+- **After a sleep, the internet needs some time.** Here it was about 15 seconds. A file that was tried three times in the first two seconds failed.
+- **A transfer that is running when the computer goes to sleep can fail**, and then starts from the beginning. That happened to a large file on both clouds.
+- **OneDrive asked for a pause at least five times**, of 35 to 115 seconds. rclone waited and went on. Its log says `Too many requests. Trying again in 35 seconds.` One file can meet several pauses, so the five minutes that the app allows today are nearly reached.
+- **One upload can take longer than an hour.** A file that was sent slowly on purpose took 65 minutes on Google Drive and 81 on OneDrive, without a sleep. The login was renewed on the way, and the file had the right size. This needs C8: with rclone's own limit of an hour, the upload would have worked, but the app would have got an error.
+
+### Folders that are made twice
+
+Before, this decision said that uploads at the same moment make a folder only once. That is only true if rclone has the storage in its memory. Four uploads at once into a new folder:
+
+| | Google Drive | OneDrive |
+|---|---|---|
+| Right after the start of rclone | 4 folders, 1 of 4 files seen | 1 or 2 of 4 uploads failed |
+| The storage was used before | 1 folder, 4 files seen | 1 folder, 4 files seen |
+| The same, with `fscache/clear` in between (C5) | 4 folders, 1 of 4 files seen | 0 or 1 of 4 uploads failed |
+| The folder was made first (C12) | 1 folder, 4 files seen | 1 folder, 4 files seen |
+| The folder was made first, `fscache/clear` before every upload | 1 folder, 4 files seen | 1 folder, 4 files seen |
+
+C6 would have noticed the missing files, so nothing would have been lost. But they would have been sent again, and the extra folders stay. Making the folder four times at the same moment also gives four folders on Google Drive, so C12 says one at a time.
+
+### Not tested
+
+- A sleep of several hours, and a sleep on macOS and Linux.
+- Mac computers with an Intel processor.
+- Two devices that make the same new folder at the same moment. On Google Drive, two rclones did make it twice.
