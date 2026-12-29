@@ -121,6 +121,9 @@ pub async fn setup_recovery(
         vault_header.recovery_slots.pop();
         return Err(error);
     }
+    session_manager
+        .update_open_vault((&*vault_header).into())
+        .await;
 
     drop(recovery_salt);
     Ok(phrase_string)

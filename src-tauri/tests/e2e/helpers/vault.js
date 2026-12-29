@@ -1,6 +1,6 @@
 // Shared helpers for using the app through its window, for the e2e tests and run-app.js.
 //
-// The test vault is always Tier 1 (password only), so creating it needs no file dialog.
+// The test vault only has a password, unless a test asks for a key file.
 
 const fs = require("fs");
 const os = require("os");
@@ -10,6 +10,7 @@ const { testDataDirectory } = require("./app");
 const TEST_VAULT_PASSWORD = "e2e-test-password-arx-runa-2026";
 const TEST_VAULT_NAME = "e2e-test-vault";
 const LOADING_STATE_VAULT_NAME = "loading-state-test-vault";
+const KEY_FILE_VAULT_NAME = "key-file-test-vault";
 
 // The storage folders of the test vaults.
 const storageRoot = path.join(testDataDirectory ?? os.tmpdir(), "arx-runa-e2e-storage");
@@ -50,10 +51,11 @@ async function chooseStorageFolder(browser) {
 }
 
 /**
- * Creates a new vault via the UI (Tier 1, password only) and leaves the
- * session unlocked. Its storage is an empty folder. Expects the VaultPicker to be visible on entry.
+ * Creates a new vault via the UI and leaves the session unlocked. Its storage is an empty folder.
+ * With a `keyFileFolder`, the vault also needs the key file `arx-runa.key` that is saved there, and
+ * file dialogs are answered. Expects the VaultPicker to be visible on entry.
  */
-async function createAndUnlockVault(browser) {
+async function createAndUnlockVault(browser, { name = TEST_VAULT_NAME, keyFileFolder = null } = {}) {
   // Wait for the WebView to navigate away from about:blank to tauri://localhost.
   // tauri-driver connects immediately on process start, before WebView2 has
   // loaded the app page, so a fixed sleep is not reliable.
@@ -106,21 +108,31 @@ async function createAndUnlockVault(browser) {
   // Fill vault name.
   const nameInput = await browser.$('[data-testid="vault-name-input"]');
   await nameInput.waitForExist({ timeout: 5000 });
-  await nameInput.setValue(TEST_VAULT_NAME);
+  await nameInput.setValue(name);
 
   // Fill password.
   const passwordInput = await browser.$('[data-testid="create-password-input"]');
   await passwordInput.setValue(TEST_VAULT_PASSWORD);
 
-  // Switch to Tier 1 (password only) — Tier 2 requires a key file dialog.
   const tierSelect = await browser.$('[data-testid="tier-select"]');
-  await tierSelect.selectByAttribute("value", "1");
+  await tierSelect.selectByAttribute("value", keyFileFolder ? "2" : "1");
+  if (keyFileFolder) {
+    await answerFileDialog(browser, keyFileFolder);
+    await (await browser.$("button=Browse")).click();
+    await (await browser.$(`span=${keyFileFolder}`)).waitForExist({ timeout: 5000 });
+  }
 
   await chooseStorageFolder(browser);
 
   // Submit.
   const submitBtn = await browser.$('[data-testid="create-vault-submit"]');
   await submitBtn.click();
+
+  if (keyFileFolder) {
+    const understood = await browser.$("button=I understand");
+    await understood.waitForExist({ timeout: 15000 });
+    await understood.click();
+  }
 
   // After creation a "Set up recovery phrase?" modal appears for all tiers.
   // Dismiss it with "Remind Me Later" so the session can complete unlocking.
@@ -172,9 +184,9 @@ async function answerFileDialog(browser, chosenPath) {
 }
 
 /**
- * Clicks the test vault's card in the picker, which opens the password form.
+ * Clicks the card of the vault with this name in the picker, which opens the password form.
  */
-async function openTestVault(browser) {
+async function openTestVault(browser, name = TEST_VAULT_NAME) {
   // The picker may show several vault cards, from previous suites or the
   // developer's own vaults. Select by known test vault name so we don't submit
   // a password to the wrong vault.
@@ -186,27 +198,33 @@ async function openTestVault(browser) {
   let targetCard = null;
   for (const card of vaultCards) {
     const text = await card.getText();
-    if (text.includes(TEST_VAULT_NAME)) {
+    if (text.includes(name)) {
       targetCard = card;
       break;
     }
   }
   if (!targetCard) {
-    throw new Error(`Test vault card not found: ${TEST_VAULT_NAME}`);
+    throw new Error(`Test vault card not found: ${name}`);
   }
   await clearMessages(browser);
   await targetCard.click();
 }
 
 /**
- * Unlocks the test vault. Expects the vault picker to be visible on entry.
+ * Unlocks the vault with this name, with its key file if it needs one. Expects the vault picker to be
+ * visible on entry.
  */
-async function unlockExistingVault(browser) {
-  await openTestVault(browser);
+async function unlockExistingVault(browser, { name = TEST_VAULT_NAME, keyFile = null } = {}) {
+  await openTestVault(browser, name);
 
   const passwordInput = await browser.$('[data-testid="password-input"]');
   await passwordInput.waitForExist({ timeout: 10000 });
   await passwordInput.setValue(TEST_VAULT_PASSWORD);
+  if (keyFile) {
+    await answerFileDialog(browser, keyFile);
+    await (await browser.$("button=Browse")).click();
+    await (await browser.$(`span=${keyFile}`)).waitForExist({ timeout: 5000 });
+  }
 
   const submitBtn = await browser.$('[data-testid="login-submit"]');
   await submitBtn.click();
@@ -275,7 +293,7 @@ function cleanupTestVaults() {
     if (!fs.existsSync(headerPath)) continue;
     try {
       const header = JSON.parse(fs.readFileSync(headerPath, "utf8"));
-      if (header.name === TEST_VAULT_NAME || header.name === LOADING_STATE_VAULT_NAME) {
+      if ([TEST_VAULT_NAME, LOADING_STATE_VAULT_NAME, KEY_FILE_VAULT_NAME].includes(header.name)) {
         fs.rmSync(vaultDir, { recursive: true, force: true });
         console.log(`[e2e cleanup] Removed test vault: ${vaultDir}`);
         removed++;
@@ -294,7 +312,9 @@ function cleanupTestVaults() {
 module.exports = {
   cleanupTestVaults,
   TEST_VAULT_NAME,
+  TEST_VAULT_PASSWORD,
   LOADING_STATE_VAULT_NAME,
+  KEY_FILE_VAULT_NAME,
   chooseStorageFolder,
   createAndUnlockVault,
   unlockExistingVault,

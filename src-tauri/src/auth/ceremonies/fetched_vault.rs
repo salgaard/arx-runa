@@ -460,13 +460,17 @@ mod tests {
         let (vault, keys, fetched) = fetch_for_damaged_vault().await;
         let session = test_session_manager();
         let reservation = session.reserve_session_install().await.unwrap();
-        let vault_id = vault.vault_id.to_uuid().to_string();
 
         let result = fetched
             .put_in_place(async {
                 let _scanner = hold_open(&vault.vault_db_path, NOTHING);
                 session
-                    .finalize_session_install(reservation, keys, vault_id, &vault.vault_db_path)
+                    .finalize_session_install(
+                        reservation,
+                        keys,
+                        (&vault.saved_header()).into(),
+                        &vault.vault_db_path,
+                    )
                     .await
             })
             .await;

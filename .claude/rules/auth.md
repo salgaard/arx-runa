@@ -11,6 +11,7 @@ paths:
 - USB key file (Tier 2): 32 bytes random entropy, not device serial; mandatory factor — no password-only fallback; no TOTP (must be deterministic for KDF)
 - Salt in unencrypted vault header (cloud) — needed before derivation; HKDF-SHA256 derives vault keys from `master_key` — see crypto.md for Argon2id parameters
 - Session: read key file once at start; hold derived keys in mlocked memory; timeout = zeroize all keys then drop; never persist to disk
+- While a vault is open, the session remembers its ID and what opens it (`OpenVault`, made from its header), so the window never reads the header file. Installing or swapping keys needs one. A change of the header without new keys, such as a new recovery phrase, must call `update_open_vault`
 - Check session state before any session-scoped work; re-auth while `Active` returns `SessionAlreadyActive` — call `lock()` first
 - `reset_timer()` must be called by IPC dispatcher on every Tauri command invocation while session is `Active`
 - Long operations hold `let _guard = session_manager.begin_operation()?;`, so the automatic lock waits for them. It fails once a lock has begun. The lock button must not wait for a whole transfer: only key changes finish first, while sync, backup, upload and download stop between two blobs. The code can't stop them yet, so don't add the guard to a transfer without that: see issue 58 in `docs/known-issues.md`

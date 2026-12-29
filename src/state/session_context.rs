@@ -29,12 +29,9 @@ pub struct SessionState {
     pub is_unlocked: bool,
     /// Identifier of the open vault, or `None` when locked.
     pub vault_id: Option<String>,
-    /// Idle-timeout in seconds configured for this session, or `None` if no timeout is set.
-    pub timeout_seconds: Option<u64>,
-    /// Authentication tier (1 or 2) if unlocked, `None` if locked.
-    pub vault_tier: Option<u8>,
-    /// Whether a BIP-39 recovery slot is configured; `None` if locked.
-    pub has_recovery_slot: Option<bool>,
+    /// How often something may have changed what opens the vault. See
+    /// [`SessionActions::note_key_change`].
+    pub key_changes: u32,
     /// `true` while an unlock/login IPC call is in-flight.
     /// UI-owned: `apply_status` does not overwrite this field.
     pub authenticating: bool,
@@ -48,9 +45,6 @@ impl SessionState {
     pub fn apply_status(&mut self, status: SessionStatus) {
         self.is_unlocked = status.is_unlocked;
         self.vault_id = status.vault_id;
-        self.timeout_seconds = status.timeout_seconds;
-        self.vault_tier = status.vault_tier;
-        self.has_recovery_slot = status.has_recovery_slot;
     }
 
     /// Marks the beginning of an `authenticate` IPC round trip.
@@ -82,11 +76,6 @@ pub struct SessionActions {
 }
 
 impl SessionActions {
-    /// Delegates to [`SessionState::apply_status`] on the inner signal.
-    pub fn apply_status(self, status: SessionStatus) {
-        self.set_state.update(|s| s.apply_status(status));
-    }
-
     /// Delegates to [`SessionState::begin_authenticating`] on the inner signal.
     pub fn begin_authenticating(self) {
         self.set_state.update(|s| s.begin_authenticating());
@@ -100,6 +89,14 @@ impl SessionActions {
     /// Delegates to [`SessionState::complete_failure`] on the inner signal.
     pub fn complete_failure(self, message: String) {
         self.set_state.update(|s| s.complete_failure(message));
+    }
+
+    /// Lets the Settings page ask again what opens the vault. Call it after every attempt to change
+    /// the password, key file or recovery phrase, also one that failed.
+    ///
+    /// It is here and not on the page, because the user can leave the page and come back meanwhile.
+    pub fn note_key_change(self) {
+        self.set_state.update(|s| s.key_changes += 1);
     }
 
     /// Wipes all `SessionState` fields to defaults (Zero-Trace: called on vault lock).
@@ -154,9 +151,6 @@ pub fn SessionProvider(children: Children) -> impl IntoView {
                 s.apply_status(SessionStatus {
                     is_unlocked: false,
                     vault_id: None,
-                    timeout_seconds: None,
-                    vault_tier: None,
-                    has_recovery_slot: None,
                 });
             });
         }
@@ -182,7 +176,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_session_state_apply_status_updates_five_fields_only() {
+    fn test_session_state_apply_status_leaves_the_fields_of_the_window_alone() {
         let mut state = SessionState {
             authenticating: true,
             error: Some("err".to_string()),
@@ -192,17 +186,11 @@ mod tests {
         let status = SessionStatus {
             is_unlocked: true,
             vault_id: Some("vault-abc".to_string()),
-            timeout_seconds: Some(300),
-            vault_tier: Some(2),
-            has_recovery_slot: Some(true),
         };
         state.apply_status(status);
 
         assert!(state.is_unlocked);
         assert_eq!(state.vault_id, Some("vault-abc".to_string()));
-        assert_eq!(state.timeout_seconds, Some(300));
-        assert_eq!(state.vault_tier, Some(2));
-        assert_eq!(state.has_recovery_slot, Some(true));
         assert!(state.authenticating);
         assert_eq!(state.error, Some("err".to_string()));
     }
@@ -240,7 +228,6 @@ mod tests {
     fn test_session_state_complete_failure_records_message_and_clears_authenticating() {
         let mut state = SessionState {
             vault_id: Some("vault-abc".to_string()),
-            timeout_seconds: Some(600),
             authenticating: true,
             ..Default::default()
         };
@@ -251,7 +238,6 @@ mod tests {
         assert!(!state.is_unlocked);
         assert_eq!(state.error, Some("Authentication failed".to_string()));
         assert_eq!(state.vault_id, Some("vault-abc".to_string()));
-        assert_eq!(state.timeout_seconds, Some(600));
     }
 
     // --- Edge-case / boundary coverage ---
@@ -289,27 +275,17 @@ mod tests {
         let mut state = SessionState {
             is_unlocked: true,
             vault_id: Some("vault-was-open".to_string()),
-            timeout_seconds: Some(300),
-            vault_tier: Some(1),
-            has_recovery_slot: Some(true),
-            authenticating: false,
-            error: None,
+            ..Default::default()
         };
 
         let lock_status = SessionStatus {
             is_unlocked: false,
             vault_id: None,
-            timeout_seconds: None,
-            vault_tier: None,
-            has_recovery_slot: None,
         };
         state.apply_status(lock_status);
 
         assert!(!state.is_unlocked);
         assert_eq!(state.vault_id, None);
-        assert_eq!(state.timeout_seconds, None);
-        assert_eq!(state.vault_tier, None);
-        assert_eq!(state.has_recovery_slot, None);
         // UI-owned fields are untouched.
         assert!(!state.authenticating);
         assert_eq!(state.error, None);

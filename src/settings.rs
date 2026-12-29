@@ -9,6 +9,7 @@ use crate::components::{Button, Modal};
 use crate::invoke::invoke_command;
 use crate::ipc_types::{
     ChangePasswordRequest, DeleteVaultRequest, RotateKeyFileRequest, SetupRecoveryRequest,
+    UnlockMethods,
 };
 use crate::state::{
     use_session, use_session_actions, use_sync, use_sync_actions, use_vault_actions,
@@ -70,14 +71,17 @@ fn key_change_message(change: &str, cloud_updated: bool) -> String {
 /// Client-side validation ensures new == confirm before submission.
 /// Both password strings are zeroized immediately after the IPC call completes.
 #[component]
-fn ChangePasswordForm() -> impl IntoView {
-    let session = use_session();
+fn ChangePasswordForm(
+    needs_key_file: Signal<bool>,
+    /// The key file that the user has chosen on the page.
+    key_file_path: RwSignal<Option<String>>,
+    has_recovery_phrase: Signal<bool>,
+) -> impl IntoView {
     let session_actions = use_session_actions();
     let current_pw = RwSignal::new(String::new());
     let new_pw = RwSignal::new(String::new());
     let confirm_pw = RwSignal::new(String::new());
     let recovery_phrase = RwSignal::new(String::new());
-    let key_file_path = RwSignal::new(Option::<String>::None);
     let error = RwSignal::new(Option::<String>::None);
     let cloud_updated = RwSignal::new(Option::<bool>::None);
     let loading = RwSignal::new(false);
@@ -102,8 +106,7 @@ fn ChangePasswordForm() -> impl IntoView {
             return;
         }
 
-        let vault_tier = session.read().vault_tier;
-        if vault_tier == Some(2) && key_file_path.get().is_none() {
+        if needs_key_file.get() && key_file_path.get().is_none() {
             error.set(Some(
                 "Current key file is required for Tier 2 vaults".to_string(),
             ));
@@ -134,25 +137,18 @@ fn ChangePasswordForm() -> impl IntoView {
             match invoke_command::<ChangePasswordRequest, bool>("change_password", &request).await {
                 Ok(updated) => {
                     cloud_updated.set(Some(updated));
-                    session_actions.apply_status(
-                        invoke_command::<(), crate::ipc_types::SessionStatus>(
-                            "get_session_status",
-                            &(),
-                        )
-                        .await
-                        .unwrap_or_default(),
-                    );
                 }
                 Err(err) => {
                     error.set(Some(err.to_string()));
                 }
             }
+            session_actions.note_key_change();
             loading.set(false);
         });
     };
 
     view! {
-        <div class="p-6 bg-stone border border-steel rounded-lg shadow-sm">
+        <div class="p-6 bg-stone border border-steel rounded-lg shadow-sm" data-testid="change-password">
             <h3 class="text-lg font-semibold text-bone mb-4">"Change Password"</h3>
 
             <KeyChangeMessage change="Password changed" cloud_updated=cloud_updated />
@@ -214,7 +210,7 @@ fn ChangePasswordForm() -> impl IntoView {
                 </div>
 
                 {move || {
-                    if session.read().vault_tier == Some(2) {
+                    if needs_key_file.get() {
                         view! {
                             <div>
                                 <label class="block text-sm font-medium text-bone mb-2">
@@ -249,7 +245,7 @@ fn ChangePasswordForm() -> impl IntoView {
                 <div>
                     <label class="block text-sm font-medium text-bone mb-2">
                         {move || {
-                            if session.read().has_recovery_slot == Some(true) {
+                            if has_recovery_phrase.get() {
                                 "Recovery Phrase (required to keep slot)"
                             } else {
                                 "Recovery Phrase (optional)"
@@ -266,7 +262,7 @@ fn ChangePasswordForm() -> impl IntoView {
                         }
                     />
                     {move || {
-                        if session.read().has_recovery_slot == Some(true) {
+                        if has_recovery_phrase.get() {
                             view! {
                                 <p class="mt-1 text-xs text-amber-400">
                                     "Leaving this blank will permanently delete your recovery slot."
@@ -293,24 +289,25 @@ fn ChangePasswordForm() -> impl IntoView {
 
 // ─── RotateKeyFileForm ──────────────────────────────────────────────────────
 
-/// Form for rotating the key file (Tier 2 only).
-///
-/// Conditionally rendered based on `SessionState.vault_tier`.
+/// Form for rotating the key file. Only for a vault that has one.
 #[component]
-fn RotateKeyFileForm() -> impl IntoView {
-    let session = use_session();
+fn RotateKeyFileForm(
+    /// The key file that the user has chosen on the page. Cleared when it is replaced.
+    key_file_path: RwSignal<Option<String>>,
+    has_recovery_phrase: Signal<bool>,
+) -> impl IntoView {
+    let session_actions = use_session_actions();
     let error = RwSignal::new(Option::<String>::None);
     let cloud_updated = RwSignal::new(Option::<bool>::None);
     let loading = RwSignal::new(false);
     let current_password = RwSignal::new(String::new());
-    let current_key_file = RwSignal::new(Option::<String>::None);
     let selected_path = RwSignal::new(Option::<String>::None);
     let recovery_phrase = RwSignal::new(String::new());
 
     let on_choose_current_key_file = move |_| {
         spawn_local(async move {
             if let Some(path) = crate::dialog::open_file_dialog().await {
-                current_key_file.set(Some(path));
+                key_file_path.set(Some(path));
                 error.set(None);
             }
         });
@@ -332,7 +329,7 @@ fn RotateKeyFileForm() -> impl IntoView {
             return;
         }
 
-        let Some(current_kf) = current_key_file.get() else {
+        let Some(current_kf) = key_file_path.get() else {
             error.set(Some("Please select the current key file".to_string()));
             return;
         };
@@ -365,7 +362,7 @@ fn RotateKeyFileForm() -> impl IntoView {
 
             match invoke_command::<RotateKeyFileRequest, bool>("rotate_key_file", &request).await {
                 Ok(updated) => {
-                    current_key_file.set(None);
+                    key_file_path.set(None);
                     selected_path.set(None);
                     cloud_updated.set(Some(updated));
                 }
@@ -373,131 +370,121 @@ fn RotateKeyFileForm() -> impl IntoView {
                     error.set(Some(err.to_string()));
                 }
             }
+            session_actions.note_key_change();
             loading.set(false);
         });
     };
 
-    let is_tier_2 = move || session.read().vault_tier == Some(2);
-
     view! {
-        {move || {
-            if is_tier_2() {
-                view! {
-                    <div class="p-6 bg-stone border border-steel rounded-lg shadow-sm">
-                        <h3 class="text-lg font-semibold text-bone mb-4">"Rotate Key File"</h3>
+        <div class="p-6 bg-stone border border-steel rounded-lg shadow-sm" data-testid="rotate-key-file">
+            <h3 class="text-lg font-semibold text-bone mb-4">"Rotate Key File"</h3>
 
-                        <KeyChangeMessage change="Key file rotated" cloud_updated=cloud_updated />
+            <KeyChangeMessage change="Key file rotated" cloud_updated=cloud_updated />
 
-                        {move || {
-                            error.get().map(|e| {
-                                view! {
-                                    <div class="mb-4 p-3 bg-danger/20 text-danger rounded">
-                                        {e}
-                                    </div>
-                                }
-                            })
-                        }}
-
-                        <div class="space-y-4">
-                            <div>
-                                <label class="block text-sm font-medium text-bone mb-2">
-                                    "Current Password"
-                                </label>
-                                <input
-                                    type="password"
-                                    class="w-full px-3 py-2 bg-surface-overlay border border-border-default rounded text-bone focus:outline-none focus:ring-2 focus:ring-rune"
-                                    placeholder="Enter current password"
-                                    prop:value=move || current_password.get()
-                                    on:change=move |ev| {
-                                        current_password.set(event_target_value(&ev));
-                                    }
-                                />
-                            </div>
-
-                            <div>
-                                <label class="block text-sm font-medium text-bone mb-2">
-                                    "Current Key File"
-                                </label>
-                                <div class="flex items-center gap-3">
-                                    <button
-                                        type="button"
-                                        class="px-3 py-1.5 rounded border border-border-default text-sm text-bone cursor-pointer hover:bg-surface-overlay transition-colors"
-                                        on:click=on_choose_current_key_file
-                                    >
-                                        "Choose Key File"
-                                    </button>
-                                    {move || current_key_file.get().map(|p| view! {
-                                        <span class="text-sm text-text-secondary truncate">{p}</span>
-                                    })}
-                                </div>
-                            </div>
-
-                            <div>
-                                <label class="block text-sm font-medium text-bone mb-2">
-                                    "New Key File Destination"
-                                </label>
-                                <div class="flex items-center gap-3">
-                                    <button
-                                        type="button"
-                                        class="px-3 py-1.5 rounded border border-border-default text-sm text-bone cursor-pointer hover:bg-surface-overlay transition-colors"
-                                        on:click=on_choose_dest_dir
-                                    >
-                                        "Choose Directory"
-                                    </button>
-                                    {move || selected_path.get().map(|p| view! {
-                                        <span class="text-sm text-text-secondary truncate">{p}</span>
-                                    })}
-                                </div>
-                            </div>
-
-                            <div>
-                                <label class="block text-sm font-medium text-bone mb-2">
-                                    {move || {
-                                        if session.read().has_recovery_slot == Some(true) {
-                                            "Recovery Phrase (required to keep slot)"
-                                        } else {
-                                            "Recovery Phrase (optional)"
-                                        }
-                                    }}
-                                </label>
-                                <input
-                                    type="password"
-                                    class="w-full px-3 py-2 bg-surface-overlay border border-border-default rounded text-bone focus:outline-none focus:ring-2 focus:ring-rune"
-                                    placeholder="Enter your 24-word phrase to keep your recovery slot valid"
-                                    prop:value=move || recovery_phrase.get()
-                                    on:change=move |ev| {
-                                        recovery_phrase.set(event_target_value(&ev));
-                                    }
-                                />
-                                {move || {
-                                    if session.read().has_recovery_slot == Some(true) {
-                                        view! {
-                                            <p class="mt-1 text-xs text-amber-400">
-                                                "Leaving this blank will permanently delete your recovery slot."
-                                            </p>
-                                        }
-                                        .into_any()
-                                    } else {
-                                        ().into_any()
-                                    }
-                                }}
-                            </div>
-
-                            <Button
-                                on_click=on_submit
-                                loading=move || loading.get()
-                                variant="primary"
-                            >
-                                {move || if loading.get() { "Rotating…" } else { "Rotate Key File" }}
-                            </Button>
+            {move || {
+                error.get().map(|e| {
+                    view! {
+                        <div class="mb-4 p-3 bg-danger/20 text-danger rounded">
+                            {e}
                         </div>
+                    }
+                })
+            }}
+
+            <div class="space-y-4">
+                <div>
+                    <label class="block text-sm font-medium text-bone mb-2">
+                        "Current Password"
+                    </label>
+                    <input
+                        type="password"
+                        class="w-full px-3 py-2 bg-surface-overlay border border-border-default rounded text-bone focus:outline-none focus:ring-2 focus:ring-rune"
+                        placeholder="Enter current password"
+                        prop:value=move || current_password.get()
+                        on:change=move |ev| {
+                            current_password.set(event_target_value(&ev));
+                        }
+                    />
+                </div>
+
+                <div>
+                    <label class="block text-sm font-medium text-bone mb-2">
+                        "Current Key File"
+                    </label>
+                    <div class="flex items-center gap-3">
+                        <button
+                            type="button"
+                            class="px-3 py-1.5 rounded border border-border-default text-sm text-bone cursor-pointer hover:bg-surface-overlay transition-colors"
+                            on:click=on_choose_current_key_file
+                        >
+                            "Choose Key File"
+                        </button>
+                        {move || key_file_path.get().map(|p| view! {
+                            <span class="text-sm text-text-secondary truncate">{p}</span>
+                        })}
                     </div>
-                }
-                .into_any()
-            } else {
-                ().into_any()
-            }
-        }}
+                </div>
+
+                <div>
+                    <label class="block text-sm font-medium text-bone mb-2">
+                        "New Key File Destination"
+                    </label>
+                    <div class="flex items-center gap-3">
+                        <button
+                            type="button"
+                            class="px-3 py-1.5 rounded border border-border-default text-sm text-bone cursor-pointer hover:bg-surface-overlay transition-colors"
+                            on:click=on_choose_dest_dir
+                        >
+                            "Choose Directory"
+                        </button>
+                        {move || selected_path.get().map(|p| view! {
+                            <span class="text-sm text-text-secondary truncate">{p}</span>
+                        })}
+                    </div>
+                </div>
+
+                <div>
+                    <label class="block text-sm font-medium text-bone mb-2">
+                        {move || {
+                            if has_recovery_phrase.get() {
+                                "Recovery Phrase (required to keep slot)"
+                            } else {
+                                "Recovery Phrase (optional)"
+                            }
+                        }}
+                    </label>
+                    <input
+                        type="password"
+                        class="w-full px-3 py-2 bg-surface-overlay border border-border-default rounded text-bone focus:outline-none focus:ring-2 focus:ring-rune"
+                        placeholder="Enter your 24-word phrase to keep your recovery slot valid"
+                        prop:value=move || recovery_phrase.get()
+                        on:change=move |ev| {
+                            recovery_phrase.set(event_target_value(&ev));
+                        }
+                    />
+                    {move || {
+                        if has_recovery_phrase.get() {
+                            view! {
+                                <p class="mt-1 text-xs text-amber-400">
+                                    "Leaving this blank will permanently delete your recovery slot."
+                                </p>
+                            }
+                            .into_any()
+                        } else {
+                            ().into_any()
+                        }
+                    }}
+                </div>
+
+                <Button
+                    on_click=on_submit
+                    loading=move || loading.get()
+                    variant="primary"
+                >
+                    {move || if loading.get() { "Rotating…" } else { "Rotate Key File" }}
+                </Button>
+            </div>
+        </div>
     }
 }
 
@@ -508,10 +495,13 @@ fn RotateKeyFileForm() -> impl IntoView {
 /// On success the phrase is shown in a modal with an acknowledgement gate.
 /// The phrase is zeroized from the signal when the modal is dismissed.
 #[component]
-fn SetupRecoveryForm() -> impl IntoView {
-    let session = use_session();
+fn SetupRecoveryForm(
+    needs_key_file: Signal<bool>,
+    /// The key file that the user has chosen on the page.
+    key_file_path: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let session_actions = use_session_actions();
     let password = RwSignal::new(String::new());
-    let key_file_path = RwSignal::new(Option::<String>::None);
     let loading = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
     let success = RwSignal::new(false);
@@ -519,8 +509,6 @@ fn SetupRecoveryForm() -> impl IntoView {
     on_cleanup(move || phrase.update(|s| s.zeroize()));
     let show_modal = RwSignal::new(false);
     let acknowledged = RwSignal::new(false);
-
-    let is_tier_2 = move || session.read().vault_tier == Some(2);
 
     let on_choose_key_file = move |_| {
         spawn_local(async move {
@@ -534,6 +522,10 @@ fn SetupRecoveryForm() -> impl IntoView {
         error.set(None);
         success.set(false);
 
+        if needs_key_file.get() && key_file_path.read().is_none() {
+            error.set(Some("Please select the key file".to_string()));
+            return;
+        }
         let mut pw_value = password.get();
         if pw_value.is_empty() {
             error.set(Some("Password is required".to_string()));
@@ -563,6 +555,7 @@ fn SetupRecoveryForm() -> impl IntoView {
                     error.set(Some(err.to_string()));
                 }
             }
+            session_actions.note_key_change();
         });
     };
 
@@ -580,7 +573,7 @@ fn SetupRecoveryForm() -> impl IntoView {
     };
 
     view! {
-        <div class="p-6 bg-stone border border-steel rounded-lg shadow-sm">
+        <div class="p-6 bg-stone border border-steel rounded-lg shadow-sm" data-testid="set-up-recovery">
             <h3 class="text-lg font-semibold text-bone mb-2">"Set Up Recovery Phrase"</h3>
             <p class="text-sm text-text-secondary mb-4">
                 "Generate a 24-word recovery phrase. Store it securely — it can restore your vault if you lose your password or key file."
@@ -624,7 +617,7 @@ fn SetupRecoveryForm() -> impl IntoView {
                 </div>
 
                 {move || {
-                    if is_tier_2() {
+                    if needs_key_file.get() {
                         view! {
                             <div>
                                 <label class="block text-sm font-medium text-bone mb-2">"Key file"</label>
@@ -787,9 +780,24 @@ fn DeleteVaultForm() -> impl IntoView {
 
 /// Main settings page component.
 ///
-/// Renders three cards: Change Password, Rotate Key File (Tier 2 only), Delete Vault.
+/// The forms that change keys are only there when the page knows what opens the vault. Without that,
+/// they would leave out the key file, or not warn that a recovery phrase is deleted.
 #[component]
 pub fn SettingsPage() -> impl IntoView {
+    let session = use_session();
+    let key_changes = Memo::new(move |_| session.read().key_changes);
+    let answer = LocalResource::new(move || {
+        key_changes.track();
+        async { invoke_command::<(), UnlockMethods>("get_unlock_methods", &()).await }
+    });
+    let unlock_methods = move || answer.get().and_then(Result::ok);
+    let needs_key_file =
+        Signal::derive(move || unlock_methods().is_some_and(|methods| methods.key_file));
+    let has_recovery_phrase =
+        Signal::derive(move || unlock_methods().is_some_and(|methods| methods.recovery_phrase));
+    // One for all forms, so that none of them still has the old one after a rotation.
+    let key_file_path = RwSignal::new(Option::<String>::None);
+
     view! {
         <div class="flex flex-col gap-6 p-6 max-w-2xl mx-auto">
             <div class="flex items-center justify-between mb-4">
@@ -799,9 +807,23 @@ pub fn SettingsPage() -> impl IntoView {
                 </div>
             </div>
 
-            <SetupRecoveryForm />
-            <ChangePasswordForm />
-            <RotateKeyFileForm />
+            {move || answer.get().and_then(Result::err).map(|error| view! {
+                <div class="p-3 bg-danger/20 text-danger rounded">{error.to_string()}</div>
+            })}
+            <Show when=move || unlock_methods().is_some()>
+                <SetupRecoveryForm needs_key_file=needs_key_file key_file_path=key_file_path />
+                <ChangePasswordForm
+                    needs_key_file=needs_key_file
+                    key_file_path=key_file_path
+                    has_recovery_phrase=has_recovery_phrase
+                />
+                <Show when=move || needs_key_file.get()>
+                    <RotateKeyFileForm
+                        key_file_path=key_file_path
+                        has_recovery_phrase=has_recovery_phrase
+                    />
+                </Show>
+            </Show>
             <DeleteVaultForm />
         </div>
     }

@@ -5,6 +5,7 @@
 
 use async_trait::async_trait;
 
+use crate::auth::UnlockMethods;
 use crate::auth::ceremonies::test_support::*;
 use crate::auth::local_header::{replace_header, save_next_header};
 use crate::auth::{
@@ -200,6 +201,119 @@ async fn test_change_password_with_working_upload_reports_that_the_cloud_is_upda
 
     assert!(matches!(result, Ok(true)), "got: {result:?}");
     assert_eq!(cloud_needs_new_keys(&vault.session).await, Some(false));
+}
+
+/// Known issue 6: Settings said that a deleted recovery phrase still worked, and the other way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_open_vault_knows_what_opens_it_after_each_key_change() {
+    for (tier, key_file) in [(Tier::One, false), (Tier::Two, true)] {
+        let vault = create_vault_on_disk(tier).await;
+        let expect_phrase = async |recovery_phrase: bool, when: &str| {
+            let expected = UnlockMethods {
+                key_file,
+                recovery_phrase,
+            };
+            let methods = vault.session.unlock_methods().await;
+            assert_eq!(methods, Some(expected), "{when}");
+        };
+        expect_phrase(false, "a new vault").await;
+
+        set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
+        expect_phrase(true, "after setting up a phrase").await;
+
+        if key_file {
+            rotate_test_key_file(&vault, &vault.cloud).await.1.unwrap();
+        } else {
+            change_test_password(&vault, &vault.cloud, None)
+                .await
+                .unwrap();
+        }
+        expect_phrase(false, "after a key change without the phrase").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_open_vault_still_has_the_phrase_after_a_password_change_with_it() {
+    let vault = create_vault_on_disk(Tier::One).await;
+    let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
+
+    change_test_password(&vault, &vault.cloud, Some(phrase.as_bytes()))
+        .await
+        .unwrap();
+
+    let methods = vault.session.unlock_methods().await.unwrap();
+    assert!(methods.recovery_phrase);
+}
+
+/// The phrase is only shown if it was saved, so Settings may not say that there is one either.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_open_vault_has_no_phrase_after_a_setup_that_failed() {
+    let vault = create_vault_on_disk(Tier::One).await;
+    vault
+        .cloud
+        .inject_failure(
+            VAULT_HEADER_BLOB_NAME,
+            CloudTransportErrorKind::Other("the storage is full".to_owned()),
+        )
+        .await;
+
+    let result = set_up_test_recovery(&vault, TEST_PASSWORD).await;
+
+    assert!(result.is_err());
+    let methods = vault.session.unlock_methods().await.unwrap();
+    assert!(!methods.recovery_phrase);
+}
+
+/// The normal header is then the one from before the change, but another one opens the vault.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unlock_after_an_interrupted_change_knows_the_header_that_opened_the_vault() {
+    let vault = create_vault_on_disk(Tier::One).await;
+    set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
+    let old_header = vault.saved_header();
+    change_test_password(&vault, &vault.cloud, None)
+        .await
+        .unwrap();
+    vault.session.lock().await;
+    assert_eq!(vault.session.unlock_methods().await, None);
+    undo_the_last_step(&vault, &old_header).await;
+
+    let session = vault.unlock(TEST_NEW_PASSWORD, None).await.unwrap();
+
+    let methods = session.unlock_methods().await.unwrap();
+    assert!(!methods.recovery_phrase, "the change removed the phrase");
+}
+
+/// A vault that is fetched or recovered is opened in other ways than with the password form.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetched_and_recovered_vaults_know_what_opens_them() {
+    let vault = create_vault_on_disk(Tier::Two).await;
+    let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
+    vault.sync_with(&vault.cloud).await.unwrap();
+    let expected = Some(UnlockMethods {
+        key_file: true,
+        recovery_phrase: true,
+    });
+
+    let fetched = vault.fetch_on_second_device().await;
+    assert_eq!(fetched.session.unlock_methods().await, expected);
+
+    vault.session.lock().await;
+    recover_with_phrase(
+        RecoverWithPhraseRequest {
+            phrase: phrase.as_bytes(),
+            vault_db_path: vault.vault_db_path.clone(),
+            new_password_bytes: TEST_NEW_PASSWORD,
+            new_key_file_path: Some(vault.key_drive.join("second.key")),
+            argon2_params: test_parameters(),
+            argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
+            vault_location: VaultLocation::ThisComputer(vault.saved_header()),
+        },
+        &vault.session,
+        &vault.cloud,
+    )
+    .await
+    .unwrap();
+    assert_eq!(vault.session.unlock_methods().await, expected);
 }
 
 /// The lock waits for work that has already started. A password change that starts after it

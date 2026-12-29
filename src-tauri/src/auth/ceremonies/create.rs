@@ -255,7 +255,7 @@ pub async fn create_vault(
         .finalize_session_install(
             install_reservation,
             session_keys,
-            vault_id.to_uuid().to_string(),
+            (&header).into(),
             &request.vault_db_path,
         )
         .await;

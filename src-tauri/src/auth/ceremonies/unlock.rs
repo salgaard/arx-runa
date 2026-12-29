@@ -115,7 +115,7 @@ async fn authenticate_with_header(
             key_source.map(|source| source as &(dyn KeySource + Send + Sync)),
             &salt,
             &params,
-            header.vault_id.clone(),
+            header.into(),
         )
         .await
 }

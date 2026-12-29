@@ -6,7 +6,9 @@
 
 mod keys;
 mod manager;
+mod open_vault;
 
 pub(crate) use keys::SessionKeys;
 pub(crate) use manager::VaultOperation;
 pub use manager::{LifecycleState, OperationGuard, SessionEvent, SessionManager};
+pub use open_vault::{OpenVault, UnlockMethods};

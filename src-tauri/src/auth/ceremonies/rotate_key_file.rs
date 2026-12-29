@@ -142,7 +142,7 @@ pub async fn rotate_key_file(
     *vault_header = new_header;
 
     session_manager
-        .swap_active_session(new_session_keys, vault_id.to_uuid().to_string())
+        .swap_active_session(new_session_keys, (&*vault_header).into())
         .await?;
     let cloud_has_new_keys = upload_changed_keys(
         vault_header,

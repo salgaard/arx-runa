@@ -17,6 +17,7 @@
     "allow-delete-vault",
     "allow-lock-session",
     "allow-get-session-status",
+    "allow-get-unlock-methods",
     "allow-list-directory",
     "allow-upload-file",
     "allow-download-file",

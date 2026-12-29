@@ -21,6 +21,7 @@ fn main() {
             "get_session_status",
             "get_backup_health",
             "get_sync_status",
+            "get_unlock_methods",
             "pull_and_reconcile",
             "check_share_receipts",
             "download_received_share",
