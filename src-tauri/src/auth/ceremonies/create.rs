@@ -752,7 +752,6 @@ mod tests {
             bucket: String::new(),
             path_prefix: String::new(),
             is_primary: true,
-            backup_mode: None,
             device_id: None,
         };
         let request = CreateVaultRequest {

@@ -15,9 +15,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::cloud_config::save_primary_cloud_endpoint;
 use super::destination_session::{
-    BackupSyncMode, DestinationSession, DestinationSessionPublic, DestinationType,
-    create_session_rclone_dir, delete_destination_session, destroy_session_rclone_conf,
-    insert_destination_session,
+    DestinationSession, DestinationSessionPublic, DestinationType, create_session_rclone_dir,
+    delete_destination_session, destroy_session_rclone_conf, insert_destination_session,
 };
 use super::rclone_subprocess::run_rclone;
 use super::remote_path::compose_remote_root;
@@ -45,7 +44,6 @@ pub struct S3SetupRequest {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub is_primary: bool,
-    pub backup_mode: Option<BackupSyncMode>,
 }
 
 impl Drop for S3SetupRequest {
@@ -61,7 +59,6 @@ pub struct GoogleDriveSetupRequest {
     pub label: String,
     pub path_prefix: String,
     pub is_primary: bool,
-    pub backup_mode: Option<BackupSyncMode>,
     pub await_completion: bool,
 }
 
@@ -125,7 +122,6 @@ async fn setup_s3_provider_with_endpoint_saver(
         bucket: input.bucket.clone(),
         path_prefix: input.path_prefix.clone(),
         is_primary: input.is_primary,
-        backup_mode: input.backup_mode.clone(),
         device_id: None,
     };
 
@@ -235,7 +231,6 @@ async fn setup_google_drive_with_remote_name(
             bucket: String::new(),
             path_prefix: input.path_prefix.clone(),
             is_primary: input.is_primary,
-            backup_mode: input.backup_mode.clone(),
             device_id: None,
         };
 
@@ -1329,7 +1324,6 @@ mod tests {
             access_key_id: "AKIA...".to_owned(),
             secret_access_key: "secret".to_owned(),
             is_primary: false,
-            backup_mode: None,
         };
 
         let destination = setup_s3_provider(request, &store)
@@ -1356,7 +1350,6 @@ mod tests {
             access_key_id: "AKIA...".to_owned(),
             secret_access_key: "secret".to_owned(),
             is_primary: false,
-            backup_mode: None,
         };
 
         let result = setup_s3_provider(request, &store).await;
@@ -1376,7 +1369,6 @@ mod tests {
             access_key_id: "AKIA...".to_owned(),
             secret_access_key: "secret".to_owned(),
             is_primary: true,
-            backup_mode: None,
         };
         let result =
             setup_s3_provider_with_endpoint_saver(request, &store, &fail_save_endpoint).await;
@@ -1436,7 +1428,6 @@ mod tests {
             label: "gdrive".to_owned(),
             path_prefix: "vault".to_owned(),
             is_primary: true,
-            backup_mode: None,
             await_completion: false,
         };
         assert!(!request.label.is_empty());
@@ -1475,7 +1466,6 @@ mod tests {
                 label: "drive".to_owned(),
                 path_prefix: "vault".to_owned(),
                 is_primary: true,
-                backup_mode: None,
                 await_completion: false,
             },
             &runtime,
@@ -1514,7 +1504,6 @@ mod tests {
                 label: "drive".to_owned(),
                 path_prefix: "vault".to_owned(),
                 is_primary: false,
-                backup_mode: None,
                 await_completion: true,
             },
             &runtime,
@@ -1547,7 +1536,6 @@ mod tests {
                 label: "drive".to_owned(),
                 path_prefix: "vault".to_owned(),
                 is_primary: false,
-                backup_mode: None,
                 await_completion: true,
             },
             &runtime,
@@ -1580,7 +1568,6 @@ mod tests {
                 label: "drive".to_owned(),
                 path_prefix: "vault".to_owned(),
                 is_primary: false,
-                backup_mode: None,
                 await_completion: true,
             },
             &runtime,
@@ -1611,7 +1598,6 @@ mod tests {
                 label: "drive".to_owned(),
                 path_prefix: "vault".to_owned(),
                 is_primary: true,
-                backup_mode: None,
                 await_completion: true,
             },
             &runtime,

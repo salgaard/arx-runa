@@ -1,8 +1,8 @@
 //! Scenario test: a real rclone, with a local folder as the cloud. It needs no login.
 
 use crate::storage::{
-    BackupSyncMode, CloudEndpoint, CloudTransport, DestinationSessionPublic, DestinationType,
-    RcloneTransport, SyncConfig, delete_vault_from_cloud,
+    CloudEndpoint, CloudTransport, DestinationSessionPublic, DestinationType, RcloneTransport,
+    SyncConfig, delete_vault_from_cloud,
 };
 use crate::tests::bundled_rclone::bundled_rclone;
 
@@ -48,7 +48,6 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         bucket: "bucket".to_owned(),
         path_prefix: "vault".to_owned(),
         is_primary: true,
-        backup_mode: Some(BackupSyncMode::Mirror),
     };
     let transport = RcloneTransport::new(
         rclone,

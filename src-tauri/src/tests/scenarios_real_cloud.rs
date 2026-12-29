@@ -19,8 +19,8 @@ use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
 use crate::storage::{
-    BackupSyncMode, CloudEndpoint, DestinationSessionPublic, DestinationType, MetadataStore,
-    RcloneTransport, SqlCipherMetadataStore, SyncConfig, decrypt_file, push_vault, upload_file,
+    CloudEndpoint, DestinationSessionPublic, DestinationType, MetadataStore, RcloneTransport,
+    SqlCipherMetadataStore, SyncConfig, decrypt_file, push_vault, upload_file,
 };
 use crate::tests::bundled_rclone::bundled_rclone;
 use crate::tests::scenarios_key_change::change_test_password;
@@ -80,7 +80,6 @@ fn build_b2_transport(
         bucket: bucket.to_owned(),
         path_prefix: path_prefix.to_owned(),
         is_primary: true,
-        backup_mode: Some(BackupSyncMode::Mirror),
     };
 
     let endpoint = CloudEndpoint {
@@ -240,7 +239,6 @@ fn build_gdrive_transport(
         bucket: String::new(),
         path_prefix: path_prefix.to_owned(),
         is_primary: true,
-        backup_mode: Some(BackupSyncMode::Mirror),
     };
 
     let endpoint = CloudEndpoint {
@@ -306,7 +304,6 @@ fn build_onedrive_transport(
         bucket: String::new(),
         path_prefix: path_prefix.to_owned(),
         is_primary: true,
-        backup_mode: Some(BackupSyncMode::Mirror),
     };
 
     let endpoint = CloudEndpoint {

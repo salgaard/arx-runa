@@ -180,7 +180,7 @@ async fn delete_removed_blobs(
 }
 
 /// Brings one backup destination up to date: the blobs, the manifest backup and the vault
-/// header. A mirror also loses the blobs that the vault no longer has.
+/// header, and removes the blobs that the vault no longer has.
 ///
 /// Copies what is in the backup's queue and what the backup turns out to miss. Everything that
 /// fails is counted and saved as a backup failure, and the rest goes on.
@@ -207,12 +207,11 @@ pub(crate) async fn sync_to_destination(
     vault_header: &VaultHeader,
     staging_dir: &Path,
     download_dir: &Path,
-    mirror_mode: bool,
     progress: &(dyn Fn(u32, u32, Option<&str>) + Send + Sync),
 ) -> Result<BackupCounts, SyncError> {
     let mut counts = BackupCounts::default();
 
-    // Everything below writes to the folder, and a mirror also deletes what isn't in this
+    // Everything below writes to the folder, and also deletes what isn't in this
     // vault. So stop if the folder holds another vault, or newer keys from another device.
     let folder_contents = match check_backup_before_writing(
         destination_transport,
@@ -395,16 +394,17 @@ pub(crate) async fn sync_to_destination(
     )
     .await?;
 
-    if mirror_mode && is_this_vault {
-        counts.deleted = delete_removed_blobs(
-            destination_id,
-            destination_transport,
-            paths_in_backup.as_deref().unwrap_or_default(),
-            all_blob_names,
-        )
-        .await;
-    }
     if is_this_vault {
+        // An old list still needs them, and it stays if the new one couldn't be sent.
+        if has_manifest {
+            counts.deleted = delete_removed_blobs(
+                destination_id,
+                destination_transport,
+                paths_in_backup.as_deref().unwrap_or_default(),
+                all_blob_names,
+            )
+            .await;
+        }
         empty_trash_once_a_day(destination_transport, metadata_store).await;
     }
     Ok(counts)

@@ -71,8 +71,8 @@ impl SyncActions {
     /// Calls `sync_to_cloud` then `sync_backup`, updating `SyncState` on completion.
     ///
     /// Primary sync runs first so that newly staged blobs are uploaded and recorded
-    /// in `pending_backup` before the mirror pass reads the queue. This ensures new
-    /// files reach mirror destinations in the same sync run they are uploaded to the
+    /// in `pending_backup` before the backup pass reads the queue. This ensures new
+    /// files reach the backups in the same sync run they are uploaded to the
     /// primary.
     pub fn sync(self) {
         self.set_state.update(|s| {

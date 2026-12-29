@@ -15,9 +15,9 @@ use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::backup::{blob_remote_path, sync_to_destination};
 use crate::storage::cloud::destination_session::{
-    BackupSyncMode, DestinationSession, DestinationType, build_session_rclone_conf,
-    connection_config, destroy_session_rclone_conf, get_primary_destination,
-    list_destination_sessions, set_primary_destination,
+    DestinationSession, DestinationType, build_session_rclone_conf, connection_config,
+    destroy_session_rclone_conf, get_primary_destination, list_destination_sessions,
+    set_primary_destination,
 };
 use crate::storage::cloud::folder_check::{
     check_backup_before_writing, check_folder_before_writing, note_fetched_copy,
@@ -912,7 +912,7 @@ pub async fn sync_backup(
         });
     }
 
-    // All blob names currently referenced in the DB — used by mirror deletion and
+    // All blob names currently referenced in the DB — used to find what to delete and for
     // failure-record cleanup.
     let chunks = db.list_sync_chunks().await.map_err(IpcError::from)?;
     let all_blob_names: std::collections::HashSet<String> =
@@ -920,7 +920,7 @@ pub async fn sync_backup(
 
     // Per-invocation temp directory — unique UUID prevents races with any concurrent call
     // that somehow bypasses the sync_mutex (belt-and-suspenders), and also lets downloaded
-    // blobs be reused across multiple mirror destinations without re-downloading from primary.
+    // blobs be reused across multiple backups without re-downloading from primary.
     let mirror_temp_dir = staging_dir
         .join("mirror-temp")
         .join(uuid::Uuid::new_v4().to_string());
@@ -967,7 +967,6 @@ pub async fn sync_backup(
             }
         };
 
-        let mirror_mode = dest.backup_mode == Some(BackupSyncMode::Mirror);
         let result = sync_to_destination(
             &dest.destination_id,
             &all_blob_names,
@@ -981,7 +980,6 @@ pub async fn sync_backup(
             &vault_header,
             &staging_dir,
             &mirror_temp_dir,
-            mirror_mode,
             &report_progress,
         )
         .await;

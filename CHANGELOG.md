@@ -11,6 +11,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - On a Mac, you need macOS 13 or newer. On macOS 12, the app still opens, but it can't reach the cloud any more.
 - If the path of a storage folder or a backup has wide characters such as `：` or `？`, look next to it before you sync. If there is a folder with an extra `‛` in its name, your files are in that one. Move everything from there to the folder that you chose.
 - If you have a recovery phrase and changed your password or key file without typing the 24 words, the phrase no longer works. You can see it on the device where you made that change: if "Recovery Phrase" under "Change Password" in Settings says "optional", set up a new one there. If you use the vault on more devices, sync that device last.
+- If you have a backup with the mode "Accumulating", the next sync removes the contents of deleted files from it. They couldn't be opened, because their keys are deleted together with the files. If there are thousands of them, that can take hours. You can close Arx Runa in the meantime, and the next sync goes on where it stopped.
 - Check the JPEG photos that you uploaded with an older version, while you still have the originals. A few kinds were destroyed by the upload (see below), and Arx Runa can't repair them.
 
 **New**
@@ -33,6 +34,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Recovering a vault with a new key file deleted the vault's database on the computer, if the chosen folder already had a key file.
 - Fetching a vault from the cloud could delete files on the computer that weren't synced yet.
 - Files from an interrupted sync never reached the backups. The next sync now copies what is missing.
+- If the new list of files couldn't be copied to a backup, the contents of deleted files were still removed from it. The old list there then had files that couldn't be opened.
 - "Pull latest" could run during a sync, and lose what the sync had just saved.
 - Saving a file that somebody shared with you, for example as `photo.jpg`, deleted a file `photo.tmp` in the same folder.
 
@@ -51,6 +53,8 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Files can be saved to network drives that can't confirm that a file was written. Before, saving a file from the vault there failed.
 - When you save a file whose name has characters that Windows doesn't allow, such as `10:30.txt`, the window now suggests a name that works.
 - Errors from the cloud are short and readable. If the Google Drive API is turned off, the message links to the page where you turn it on.
+
+- The backup mode "Accumulating — retain deleted files" is gone, because it didn't do what it promised: the contents of deleted files were kept, but nobody could open them. All backups now work like "Mirror" did, and the form says that files you delete are also deleted there.
 
 **Security**
 

@@ -71,13 +71,13 @@ _Step 5 (video streaming) is not yet implemented._
 **Trigger**: User wants to switch to a different cloud provider (e.g., from Google Drive to Backblaze B2)
 
 **Steps**:
-1. User adds the new provider as a destination with backup mode "Mirror" (Destinations page)
+1. User adds the new provider as a destination (Destinations page)
 2. Arx Runa syncs all encrypted blobs to the new destination (UUID names and content unchanged)
 3. User switches the new destination to "primary" on the Destinations page
 4. User verifies sync and removes the old destination
 5. No re-encryption required — data remains opaque to both providers
 
-See [use-case-5](use-case-5-multi-destination-backup.md) for full multi-destination flows including mirror mode, accumulating mode, and backup failure recovery.
+See [use-case-5](use-case-5-multi-destination-backup.md) for full multi-destination flows, including what happens to deleted files and backup failure recovery.
 
 ### File Already Exists
 

@@ -1,7 +1,6 @@
 //! Scenario tests: multi-destination backup (Use Case 5).
 //!
-//! Tests mirror vs accumulating destination semantics at the storage layer,
-//! using two independent MockCloudTransport instances driven in sequence.
+//! Tests the storage layer with two independent MockCloudTransport instances driven in sequence.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,15 +16,17 @@ use crate::storage::cloud::backup::{
 };
 use crate::storage::cloud::destination_session::{
     DestinationSession, TemporaryRcloneConfig, create_session_rclone_dir,
-    insert_destination_session,
+    insert_destination_session, list_destination_sessions,
 };
 use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport, OLD_LISTS};
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
+use crate::storage::error::StorageError;
+use crate::storage::schema::BACK_TO_SCHEMA_V10;
 use crate::storage::{
-    BackupSyncMode, DestinationType, MetadataStore, SqlCipherMetadataStore, SyncConfig, SyncError,
-    push_vault, upload_file,
+    DestinationType, MetadataStore, SqlCipherMetadataStore, SyncConfig, SyncError, push_vault,
+    upload_file,
 };
 
 // ---------------------------------------------------------------------------
@@ -67,16 +68,16 @@ pub(super) async fn stage_one_file(
 }
 
 // ---------------------------------------------------------------------------
-// UC5: mirror destinations receive identical blob sets
+// UC5: destinations receive identical blob sets
 // ---------------------------------------------------------------------------
 
-/// Both mirror destinations are pushed in sequence; their cloud blob-name sets are identical.
+/// Both destinations are pushed in sequence; their cloud blob-name sets are identical.
 ///
 /// A file is staged for transport A only (its pending blob is deleted after upload). Transport B
 /// receives an independent push of the same vault metadata — both should have the same manifest
-/// and vault-header blobs, confirming that mirror semantics produce identical vault structure.
+/// and vault-header blobs, confirming that both get an identical vault structure.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_mirror_destinations_receive_identical_blob_sets_after_sync() {
+async fn test_destinations_receive_identical_blob_sets_after_sync() {
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -139,18 +140,18 @@ async fn test_mirror_destinations_receive_identical_blob_sets_after_sync() {
 
     assert_eq!(
         blobs_a, blobs_b,
-        "both mirror destinations must carry the same blob names"
+        "both destinations must carry the same blob names"
     );
 }
 
 // ---------------------------------------------------------------------------
-// UC5: mirror — blob absent after delete + sync
+// UC5: blob absent after delete + sync
 // ---------------------------------------------------------------------------
 
 /// After a file is deleted from the manifest and the vault is pushed, the chunk blob is absent
 /// from the cloud transport (pending_deletions drained).
 #[tokio::test(flavor = "multi_thread")]
-async fn test_mirror_destination_blob_absent_after_delete_and_sync() {
+async fn test_destination_blob_absent_after_delete_and_sync() {
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
@@ -222,65 +223,6 @@ async fn test_mirror_destination_blob_absent_after_delete_and_sync() {
     assert!(
         blobs_after.is_empty(),
         "chunk blob must be absent from cloud after delete + push"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// UC5: accumulating — blob retained when deletions are not pushed
-// ---------------------------------------------------------------------------
-
-/// Deleting a file from the manifest creates a pending deletion but does NOT remove the blob
-/// from cloud if no subsequent push is made — the cloud acts as an accumulating destination.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_accumulating_destination_retains_blob_after_file_deleted() {
-    let vault = create_tier_one_vault().await;
-    let derived = derive_vault_keys_tier_one(&vault);
-    let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
-    let manifest_key = ManifestKey::from_bytes(derived.manifest_key);
-    let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
-    let sync_config = SyncConfig::default();
-
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
-    let staging = temp_dir();
-    let staging_pending = staging.path().join("pending");
-    tokio::fs::create_dir_all(&staging_pending)
-        .await
-        .expect("staging/pending must be created");
-
-    let transport = vault.cloud.clone();
-    let (node_id, _) = stage_one_file(&store, &kek, &staging_pending).await;
-
-    // Push once — chunk blob lands in cloud.
-    push_vault(
-        &vault.vault_db_path,
-        &sqlcipher_key,
-        &manifest_key,
-        &store,
-        &transport,
-        &vault.header,
-        staging.path(),
-        &sync_config,
-        None,
-    )
-    .await
-    .expect("push must succeed");
-
-    // Delete node locally — pending deletion enqueued but NOT pushed.
-    store
-        .delete_node(node_id)
-        .await
-        .expect("delete_node must succeed");
-
-    // Cloud blob must still be present (no push since deletion).
-    let blobs = transport
-        .list_blobs("vault/")
-        .await
-        .expect("list_blobs must succeed");
-    assert!(
-        !blobs.is_empty(),
-        "chunk blob must remain in cloud when pending deletion is not pushed"
     );
 }
 
@@ -370,12 +312,11 @@ pub(super) fn destination(destination_id: &str, is_primary: bool) -> Destination
         bucket: "bucket".to_owned(),
         path_prefix: "vault".to_owned(),
         is_primary,
-        backup_mode: (!is_primary).then_some(BackupSyncMode::Mirror),
         device_id: None,
     }
 }
 
-/// A vault with a primary storage and one mirror backup.
+/// A vault with a primary storage and one backup.
 struct VaultWithBackup {
     vault: TierOneVault,
     store: SqlCipherMetadataStore,
@@ -478,7 +419,6 @@ impl VaultWithBackup {
             &self.vault.header,
             self.staging.path(),
             downloads.path(),
-            true,
             &|_, _, _| {},
         )
         .await
@@ -664,6 +604,84 @@ async fn test_deleted_files_go_to_the_trash_in_the_storage_and_the_backup() {
         assert!(storage.list_blobs("vault/").await.unwrap().is_empty());
         assert_eq!(storage.trash().await, paths_of(&[&blob_name]));
     }
+}
+
+/// Up to version 0.1.10, a backup could keep the contents of deleted files, but nobody could open them.
+/// Such a backup now works like every other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backup_that_kept_deleted_files_loses_them_at_the_next_sync() {
+    let mut vault = VaultWithBackup::create().await;
+    let pending = vault.staging.path().join("pending");
+    let (node_id, _) = stage_one_file(&vault.store, &vault.key_encryption_key, &pending).await;
+    let kept = vault.add_file().await.remove(0);
+    vault.push().await.unwrap();
+    vault.back_up().await;
+    vault.store.delete_node(node_id).await.unwrap();
+    vault.push().await.unwrap();
+    assert_eq!(vault.blobs_in_backup().await.len(), 2);
+    vault
+        .store
+        .with_connection_blocking(|conn| {
+            conn.execute_batch(BACK_TO_SCHEMA_V10)
+                .and_then(|()| {
+                    conn.execute_batch(
+                        "UPDATE destination_sessions SET backup_mode = 'accumulating'
+                         WHERE is_primary = 0",
+                    )
+                })
+                .map_err(StorageError::from_rusqlite)
+        })
+        .await
+        .unwrap();
+
+    let keys = derive_vault_keys_tier_one(&vault.vault);
+    vault.store = SqlCipherMetadataStore::open(&vault.vault.vault_db_path, &keys.sqlcipher_key)
+        .await
+        .expect("the vault must still open");
+
+    let mode_columns = vault.store.with_connection_blocking(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('destination_sessions')
+             WHERE name = 'backup_mode'",
+            [],
+            |row| row.get::<_, u32>(0),
+        )
+        .map_err(StorageError::from_rusqlite)
+    });
+    assert_eq!(mode_columns.await.unwrap(), 0);
+    let destinations = list_destination_sessions(&vault.store).await.unwrap();
+    assert!(
+        destinations
+            .iter()
+            .any(|found| found.destination_id == BACKUP_ID && !found.is_primary)
+    );
+    let counts = vault.back_up().await;
+    assert_eq!((counts.deleted, counts.failed), (1, 0));
+    assert_eq!(vault.blobs_in_backup().await, paths_of(&[&kept]));
+}
+
+/// Whoever recovers the vault from the backup gets the list that is there, so its files must open.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backup_keeps_deleted_files_until_it_has_the_new_list() {
+    let vault = VaultWithBackup::create().await;
+    let pending = vault.staging.path().join("pending");
+    let (node_id, _) = stage_one_file(&vault.store, &vault.key_encryption_key, &pending).await;
+    vault.push().await.unwrap();
+    vault.back_up().await;
+    let before = vault.blobs_in_backup().await;
+    vault.store.delete_node(node_id).await.unwrap();
+    vault.push().await.unwrap();
+
+    vault
+        .backup
+        .inject_failure(MANIFEST_BACKUP_BLOB_NAME, CloudTransportErrorKind::Timeout)
+        .await;
+    let counts = vault.back_up().await;
+    assert_eq!((counts.deleted, counts.failed), (0, 1));
+    assert_eq!(vault.blobs_in_backup().await, before);
+
+    assert_eq!(vault.back_up().await.deleted, 1);
+    assert!(vault.blobs_in_backup().await.is_empty());
 }
 
 /// Old lists must not stay in a backup either. But a backup that has everything has worked, also if they
