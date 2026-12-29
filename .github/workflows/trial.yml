@@ -30,5 +30,6 @@ jobs:
       - name: End the app in different ways
         shell: bash
         run: |
-          cargo build --locked --manifest-path trial/Cargo.toml
-          cargo run --locked --manifest-path trial/Cargo.toml -- "$PWD"/src-tauri/bin/rclone-*
+          # On macOS, there is one for each type of processor.
+          system=$(rustc -vV | sed -n 's/^host: //p')
+          cargo run --locked --manifest-path trial/Cargo.toml -- "$PWD/src-tauri/bin/rclone-$system"
