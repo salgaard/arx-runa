@@ -7,6 +7,9 @@
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::storage::cloud::CloudTransportError;
+use crate::storage::cloud::chosen_storage::ChosenStorageError;
+
 /// Errors returned to the frontend over the Tauri IPC boundary.
 ///
 /// Every variant carries a user-safe message string. Internal details are logged
@@ -334,9 +337,79 @@ impl From<crate::storage::CloudTransportError> for IpcError {
     }
 }
 
+impl From<ChosenStorageError> for IpcError {
+    /// The texts of these errors are written for the user.
+    fn from(error: ChosenStorageError) -> Self {
+        use ChosenStorageError as E;
+        tracing::warn!(?error, "the chosen storage can't be used");
+        match error {
+            E::HasAVault => IpcError::AlreadyExists(error.to_string()),
+            E::Unreachable {
+                storage_name,
+                source,
+            } => IpcError::InvalidInput(describe_unreachable_storage(&storage_name, &source)),
+            E::DeviceId(source) => IpcError::from(source),
+            _ => IpcError::InvalidInput(error.to_string()),
+        }
+    }
+}
+
+/// Shortens rclone's output to something that fits in a message. The log has all of it.
+///
+/// rclone can add pages of technical details after the actual error.
+fn short_rclone_error(stderr: &str) -> String {
+    const MAX_CHARACTERS: usize = 200;
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("no details");
+    let line = line.split(" Details:").next().unwrap_or(line);
+    match line.char_indices().nth(MAX_CHARACTERS) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
+}
+
+/// Says why a storage that the user has just chosen can't be reached.
+fn describe_unreachable_storage(storage_name: &str, error: &CloudTransportError) -> String {
+    use CloudTransportError as C;
+    match error {
+        C::AuthenticationFailed => format!(
+            "Cloud storage authentication failed for '{storage_name}'. Please check your credentials."
+        ),
+        C::NotFound => format!(
+            "Cloud storage path not found for '{storage_name}'. Please check the bucket name and path prefix."
+        ),
+        C::Timeout => format!(
+            "Cloud storage connection timed out for '{storage_name}'. Please check your network and try again."
+        ),
+        C::RcloneProcessFailed {
+            exit_code,
+            stderr_sanitised,
+        } => format!(
+            "Failed to connect to {storage_name} (rclone exit code {exit_code}): {}",
+            short_rclone_error(stderr_sanitised)
+        ),
+        C::GoogleDriveApiDisabled { .. } => error.to_string(),
+        _ => format!("Failed to validate cloud storage '{storage_name}'"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rclone_errors_are_shortened_for_the_user() {
+        assert_eq!(
+            short_rclone_error("\n  CRITICAL: no access Details: [ { \"@type\": 1 } ]\nmore"),
+            "CRITICAL: no access"
+        );
+        assert_eq!(short_rclone_error(""), "no details");
+        let long = short_rclone_error(&"æ".repeat(500));
+        assert_eq!(long, format!("{}…", "æ".repeat(200)));
+    }
 
     /// Verifies the IpcError serde shape produces `{"kind": "...", "message": "..."}`.
     #[test]

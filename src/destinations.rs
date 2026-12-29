@@ -3,12 +3,14 @@
 use leptos::prelude::*;
 use std::sync::Arc;
 
-use crate::components::{DestinationKind, DestinationSelector, Modal, use_toast};
+use crate::components::{
+    DestinationKind, DestinationSelector, Modal, StorageChoice, nothing_chosen, use_toast,
+};
 use crate::dialog::open_file_dialog;
 use crate::invoke::invoke_command;
 use crate::ipc_types::{
-    AddDestinationRequest, DeleteDestinationRequest, DestinationEntry, DestinationHealth,
-    DestinationSessionConfig, OpenUrlRequest, ReplaceGoogleDriveLoginRequest,
+    AddDestinationRequest, ChosenStorage, DeleteDestinationRequest, DestinationEntry,
+    DestinationHealth, OpenUrlRequest, ReplaceGoogleDriveLoginRequest,
     SetGdriveServiceAccountRequest, SetPrimaryDestinationRequest, SetPrimaryResult,
 };
 use crate::state::use_sync;
@@ -313,11 +315,15 @@ fn GoogleLoginModal(
     let is_saving = RwSignal::new(false);
     let on_close_button = on_close.clone();
 
-    let save_login = move |config: DestinationSessionConfig| {
+    let save_login = move |choice: StorageChoice| {
+        // Until the user has signed in, there is nothing to save.
+        let Ok(ChosenStorage::Cloud { login, .. }) = choice else {
+            return;
+        };
         is_saving.set(true);
         let request = ReplaceGoogleDriveLoginRequest {
             destination_id: destination_id.clone(),
-            rclone_config_blob: config.rclone_config_blob,
+            rclone_config_blob: login,
         };
         let on_close = on_close.clone();
         leptos::task::spawn_local(async move {
@@ -522,7 +528,7 @@ fn DestinationItem(
                         }}
                     </div>
                     <p class="text-sm text-text-secondary">
-                        {format!("{} ({})", entry.destination_type, entry.provider)}
+                        {entry.storage_name.clone()}
                         {if !is_primary && !backup_mode_label.is_empty() {
                             format!(" · {backup_mode_label}")
                         } else {
@@ -680,46 +686,20 @@ fn AddDestinationForm(on_added: Arc<dyn Fn() + Send + Sync>) -> impl IntoView {
     let label = RwSignal::new(String::new());
     let backup_mode = RwSignal::new("mirror".to_string());
     let is_adding = RwSignal::new(false);
-    let validation_error = RwSignal::new(String::new());
     let show_gdrive_sharing_modal = RwSignal::new(false);
 
-    let config: RwSignal<DestinationSessionConfig> = RwSignal::new(DestinationSessionConfig {
-        label: String::new(),
-        destination_type: "local_path".to_string(),
-        provider: "local".to_string(),
-        bucket: String::new(),
-        region: String::new(),
-        endpoint: String::new(),
-        path_prefix: String::new(),
-        rclone_config_blob: String::new(),
-        is_primary: false,
-        backup_mode: None,
-    });
+    let storage = RwSignal::new(nothing_chosen());
 
     // Derived: true when the currently selected kind supports sharing.
-    let (selected_kind, set_selected_kind) = signal(DestinationKind::Local);
-    let is_gdrive_selected = move || selected_kind.get() == DestinationKind::GoogleDrive;
-    let is_b2_selected = move || selected_kind.get() == DestinationKind::BackblazeB2;
-    let is_sharing_supported = move || is_gdrive_selected() || is_b2_selected();
+    let (selected_kind, set_selected_kind) = signal::<Option<DestinationKind>>(None);
+    let is_gdrive_selected = move || selected_kind.get() == Some(DestinationKind::GoogleDrive);
+    let is_b2_selected = move || selected_kind.get() == Some(DestinationKind::BackblazeB2);
 
     let field_class = "w-full px-3 py-2 bg-stone border border-steel rounded text-bone placeholder-text-secondary focus:outline-none focus:border-bone";
 
     view! {
         <div class="border border-steel rounded bg-iron p-4">
             <h3 class="text-lg font-semibold text-bone mb-3">"Add Destination"</h3>
-
-            {move || {
-                if !validation_error.get().is_empty() {
-                    view! {
-                        <div class="mb-3 p-2 bg-danger/20 text-danger text-sm rounded">
-                            {validation_error.get()}
-                        </div>
-                    }
-                    .into_any()
-                } else {
-                    ().into_any()
-                }
-            }}
 
             <div class="space-y-4">
                 <div>
@@ -729,10 +709,7 @@ fn AddDestinationForm(on_added: Arc<dyn Fn() + Send + Sync>) -> impl IntoView {
                         placeholder="My backup"
                         class=field_class
                         prop:value=move || label.get()
-                        on:input=move |ev| {
-                            label.set(event_target_value(&ev));
-                            validation_error.set(String::new());
-                        }
+                        on:input=move |ev| label.set(event_target_value(&ev))
                         disabled=move || is_adding.get()
                     />
                 </div>
@@ -751,8 +728,8 @@ fn AddDestinationForm(on_added: Arc<dyn Fn() + Send + Sync>) -> impl IntoView {
                 </div>
 
                 <DestinationSelector
-                    on_change=move |c| config.set(c)
-                    on_kind_change=Box::new(move |k| set_selected_kind.set(k))
+                    on_change=move |choice| storage.set(choice)
+                    on_kind_change=Box::new(move |kind| set_selected_kind.set(Some(kind)))
                 />
 
                 // Sharing status — shown for all destination types.
@@ -784,8 +761,7 @@ fn AddDestinationForm(on_added: Arc<dyn Fn() + Send + Sync>) -> impl IntoView {
                             </div>
                         }
                         .into_any()
-                    } else if is_sharing_supported() {
-                        // Future-proofing: another supported type not covered above.
+                    } else if selected_kind.get().is_none() {
                         ().into_any()
                     } else {
                         view! {
@@ -806,19 +782,24 @@ fn AddDestinationForm(on_added: Arc<dyn Fn() + Send + Sync>) -> impl IntoView {
                     on:click=move |_| {
                         let lbl = label.get();
                         if lbl.trim().is_empty() {
-                            validation_error.set("Destination name is required".to_string());
+                            use_toast().warning("Destination name is required");
                             return;
                         }
+                        let chosen_storage = match storage.get() {
+                            Ok(chosen_storage) => chosen_storage,
+                            Err(message) => {
+                                use_toast().warning(message);
+                                return;
+                            }
+                        };
 
                         is_adding.set(true);
-                        validation_error.set(String::new());
 
-                        let mut final_config = config.get();
-                        final_config.label = lbl.clone();
-                        final_config.is_primary = false;
-                        final_config.backup_mode = Some(backup_mode.get());
-
-                        let req = AddDestinationRequest { config: final_config };
+                        let req = AddDestinationRequest {
+                            name: lbl.clone(),
+                            backup_mode: backup_mode.get(),
+                            storage: chosen_storage,
+                        };
                         let on_added_ref = on_added.clone();
                         leptos::task::spawn_local(async move {
                             match invoke_command::<AddDestinationRequest, DestinationEntry>(

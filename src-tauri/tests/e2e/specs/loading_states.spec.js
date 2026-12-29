@@ -6,7 +6,7 @@
 // exercising the WebView2 layer directly.
 
 const assert = require("assert");
-const { LOADING_STATE_VAULT_NAME, createAndUnlockVault, lockVault, dismissDemoWarning, clearMessages } = require("../helpers/vault");
+const { LOADING_STATE_VAULT_NAME, chooseStorageFolder, createAndUnlockVault, lockVault, dismissDemoWarning, clearMessages } = require("../helpers/vault");
 
 describe("Loading states: vault creation", function () {
   // Each test in this suite operates on a fresh vault creation flow, so we
@@ -57,6 +57,8 @@ describe("Loading states: vault creation", function () {
 
     const tierSelect = await browser.$('[data-testid="tier-select"]');
     await tierSelect.selectByAttribute("value", "1");
+
+    await chooseStorageFolder(browser);
 
     const submitBtn = await browser.$('[data-testid="create-vault-submit"]');
     await submitBtn.click();

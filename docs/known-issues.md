@@ -6,7 +6,7 @@ Every point was checked against `master` with pull request #51 included. Line nu
 
 **How to use it:** each point has a number, so "fix issue 3" is enough to start on it. When an issue is fixed, delete it here in the same pull request and leave the other numbers as they are. That is why some numbers are missing.
 
-**Next number: 116.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
+**Next number: 119.** A new issue gets this number, and then the number here goes up by one. It never goes down, also when issues are fixed, so no number is used twice. Put the new issue in the overview by importance, and its description below in number order.
 
 **How sure is it?**
 
@@ -31,6 +31,7 @@ The most important issues are first, both the groups and the issues in each grou
 | 2 | After a password change, other devices must fetch the vault again (94 and 95 will solve it) | Read | Large |
 | 15 | Some points that aren't described here | Read | Large |
 | 64 | Revoked and expired shares can stay open | Read | Medium |
+| 118 | A sync into an emptied main storage leaves out the older files | Tested | Medium |
 | 6 | Key file vaults can't be managed from Settings after unlocking | Tested | Small |
 | 4 | Shared files stop working after a new password, new key file or recovery (94 will solve it) | Tested | Medium |
 | 49 | Backup copies keep the old password until the next sync (94 will solve it) | Read | Medium |
@@ -44,7 +45,6 @@ The most important issues are first, both the groups and the issues in each grou
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
 | 58 | The automatic lock stops a long sync (waits for its review) | Read | Medium |
-| 39 | A vault can be created without choosing a folder | Tested | Small |
 | 78 | A new backup says "In sync" before anything was copied to it | Partly tested | Small |
 | 52 | A fetched vault doesn't use the storage you chose (95 will solve it) | Read | Medium |
 | 60 | Cloud logins can stay on disk after a crash (waits for its review) | Read | Medium |
@@ -76,6 +76,7 @@ The most important issues are first, both the groups and the issues in each grou
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
+| 116 | The first folder of an older vault isn't backed up after another storage becomes the primary | Read | Small |
 | 115 | The code of the window isn't optimized, also in the releases | Partly tested | Small |
 | 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
 | 114 | A shared file can't be opened while it is downloaded | Read | Small |
@@ -260,18 +261,6 @@ None of these change how the app works.
 
 **Leftover code:** 30 `allow(dead_code)`, unused parameters in `pull_vault`, the commands `recover_from_cloud` and `migrate_vault`, which the window never calls (`migrate_vault` also looks for waiting files in the wrong folder, so it fails while files wait for a sync), and `VaultHeaderTrustPolicy::ExistingDevice` and `AuthUserStore`, which only the tests use.
 
-### 39. A vault can be created without choosing a folder
-
-**What happens:** the form for a new vault starts with "Local Filesystem" and no folder, and it lets you continue like that. The vault opens, but nothing can be saved outside it. Sync only says "Manifest backup error", and setting up a recovery phrase in Settings only says "Vault configuration error".
-
-**Why:** `validate_vault_creation_form` (`src/auth.rs:268`) checks the name, password and key file, but not the storage. The backend saves the empty folder too, and only writes "path is empty" to the log when it tries to use it (`src-tauri/src/ui/auth_commands.rs:267`).
-
-The field itself says "leave blank for app default" (`src/components/destination_selector.rs:536`), but there is no default folder.
-
-**Suggested fix:** require a folder, or the matching fields for the other storage types, both in the form and in `create_vault`, and correct the text of the field. The two messages should also say what is wrong.
-
-**How to test:** a unit test for the form, and one that `create_vault` refuses an empty folder. The e2e tests create their vault without a folder today, so they need one too.
-
 ### 41. Starting the app twice removes the first one's cloud login
 
 **Waits for its review:** the open vault (`/design-review 7`). Issues 41, 58, 59, 66, 70 and 73 have one cause: no part of the app owns the open vault. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md).
@@ -407,9 +396,9 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 **What happens:** besides `rclone.conf`, the app makes files with cloud logins in the vault's `staging` folder: during a backup, a move to another storage, a new Google login and for the receipts of shared files. If the app stops in the middle, the file stays there until the same step runs again, or for good. The clean-up at the start only looks in the temporary folder.
 
-**Why:** they are deleted by hand after use, in `sync_commands.rs:1073` and `:1575`, `destination_commands.rs:561` and `sharing_commands.rs:1068`. Some errors also skip the clean-up, for example when `build_destination_transport` fails after it has written the file. That happens at every sync if the cloud folder or bucket of a backup has a space or a letter such as å in its name: `add_destination` accepts it, but `compose_remote_root` doesn't. In `sync_backup`, that error also stops the backups that come after it. If you lock the vault while a new Google login is checked, its file stays until rclone answers, which can take five minutes.
+**Why:** they are deleted by hand after use, in `sync_backup`, `migrate_vault`, `replace_google_drive_login` and for the receipts in `sharing_commands.rs`. Some errors also skip the clean-up, for example when `build_destination_transport` fails after it has written the file. If you lock the vault while a new Google login is checked, its file stays until rclone answers, which can take five minutes.
 
-**Suggested fix:** use `TemporaryRcloneConfig` in all of these places, as `sharing/cloud.rs` does for a shared file. It deletes the file on errors too, and its folder is found by the clean-up at the start. Check the new login in `run_until_locked`, as `set_primary_destination` does with a backup. Check the folder and bucket names in `add_destination`. Delete old `.conf` files in `staging` when the vault is opened.
+**Suggested fix:** use `TemporaryConnection` in all of these places, as a new vault does, or `TemporaryRcloneConfig`, as `sharing/cloud.rs` does for a shared file. It deletes the file on errors too, and its folder is found by the clean-up at the start. Check the new login in `run_until_locked`, as `set_primary_destination` does with a backup. Delete old `.conf` files in `staging` when the vault is opened. Fix issue 41 first: a second start of the app deletes these temporary folders, also during a backup.
 
 **How to test:** leave a `.conf` file in `staging` and open the vault: it must be gone. Let each step fail halfway and check that no file is left.
 
@@ -419,7 +408,7 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 - `sync_commands.rs`, `sharing_commands.rs` and `auth_commands.rs` have 1,500 to 1,700 lines each without tests. Twelve commands in them are longer than 100 lines, and `check_share_receipts` is 235.
 - `sharing_commands.rs` has its own SQL in eight places.
-- The code that builds a cloud connection is repeated six times, and the two ways to fetch a vault are nearly the same. Issue 52 is in the code that they share.
+- The code that builds a cloud connection is there four times. `TemporaryConnection` in `storage/cloud/chosen_storage.rs` is the one to build on. The two ways to fetch a vault are nearly the same, and issue 52 is in the code that they share.
 - Commands are hard to test. `tauri::test::mock_app()` lets a scenario test call them, but not the ones that start rclone or need the real window. Issues 5, 52 and 54 are all in such code.
 
 Smaller points about the structure:
@@ -998,6 +987,30 @@ If a key file change, or a recovery with a new key file, fails after the new key
 
 **How to test:** the `.wasm` file in `dist` is about 10 MB or smaller, and the e2e tests pass with `E2E_RELEASE=1`.
 
+### 116. The first folder of an older vault isn't backed up after another storage becomes the primary
+
+**What happens:** in version 0.1.10 and older, you make a vault in a folder, add another storage and make that one the primary. The first folder then becomes a backup, but nothing is ever copied to it again. The Destinations page still says "In sync" for it.
+
+**Why:** a backup to a folder only runs on the device that has the folder (`sync_backup` in `src-tauri/src/ui/sync_commands.rs`). Those versions didn't save which device that is for the first folder of a vault, so no device feels responsible. Vaults that are made now do save it.
+
+**Until it's fixed:** delete the folder on the Destinations page, and add it again.
+
+**Suggested fix:** show such a backup as "Not used on any device", with a button that connects it to this device. The app can't guess it, because another device may have made the vault.
+
+**How to test:** save a folder as a backup without a device. The page must not say "In sync".
+
+### 118. A sync into an emptied main storage leaves out the older files
+
+**What happens:** the vault was synced, and then its main storage is empty. For example, the folder was moved or renamed, or on Linux and macOS its drive isn't mounted. The next sync says that it worked, but it only sends the header, the list and new files. The older files are on the list, but not in the storage, so they can't be opened. They are usually still in the old place, but the user doesn't know that. If both places get files after that, somebody has to put them together by hand.
+
+It also happens to vaults from version 0.1.10 and older with a wide character such as `：` in the path of their folder. rclone used a folder with a slightly different name for those, and the app now uses the real one. The changelog tells the user to move the files first.
+
+**Why:** `check_folder_before_writing` (`src-tauri/src/storage/cloud/folder_check.rs`) allows an empty folder, because that is normal for the first sync. Nothing remembers that the storage has been filled before.
+
+**Suggested fix:** if the vault has seen its list in this storage before (`last_seen_manifest`) and the storage is now empty, change nothing and ask the user. Either the drive isn't connected, or the files have to be uploaded again as far as this computer has them. Issue 72 is the same for backups, and rule F3 in [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md) solves it only for those. Fix them together, or add the main storage to the rule.
+
+**How to test:** sync a file, then sync with an empty storage. Nothing may be written there.
+
 ## Ideas for later
 
 | No. | Idea | Note |
@@ -1012,6 +1025,7 @@ If a key file change, or a recovery with a new key file, fails after the new key
 | 33 | Merge single files in a conflict | Instead of only making a "(conflicted copy)". Builds on issue 5. |
 | 34 | Shares that update | Today a share is a copy from the moment it was made. |
 | 35 | Sharing from OneDrive | Not possible today without an account for the receiver. See `docs/notes/gdrive-onedrive-sharing-feasibility.md`. |
+| 117 | Connect the storage first, then name the vault | A form in steps. Errors with the storage come before you type a password, and when you fetch a vault, the app can see whether it needs a key file. The app must keep the login between the steps. `ChosenStorage` was made with this in mind. |
 | 36 | A written manual test | Creating a key file vault, recovery and picking files can't be tested automatically, and no scan replaces trying the app. |
 | 37 | A security test by someone else | Nobody outside the project has tested the app. Until then, we check the keyring of issue 94 ourselves, see Decision-013. |
 | 86 | One list of files for each device | Decided: not this, but lists that are never overwritten. See [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). |

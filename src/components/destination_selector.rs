@@ -1,10 +1,7 @@
-//! Destination selector — flat six-option model with OAuth flows for OneDrive
-//! and Google Drive.
+//! Lets the user choose a storage and fill in what it needs, such as a folder or a login.
 //!
-//! The component calls `on_change` with a completed `DestinationSessionConfig`
-//! whenever the user finishes configuring a destination.  For OAuth providers
-//! (OneDrive, Google Drive) `on_change` fires only after the OAuth callback
-//! has been received and the rclone config blob is available.
+//! [`DestinationSelector`] reports a [`StorageChoice`]: the complete storage, or what is still
+//! missing. So a form can't continue with half of one, or with the kind that was selected before.
 
 use std::time::Duration;
 
@@ -14,9 +11,8 @@ use leptos::prelude::*;
 use crate::dialog::open_directory_dialog;
 use crate::invoke::invoke_command;
 use crate::ipc_types::{
-    BeginGoogleDriveSetupRequest, BeginOauthSetupResponse, CancelOauthSetupRequest,
-    DestinationSessionConfig, DriveChoice, OauthPollResponse, OpenUrlRequest,
-    PollOauthSetupRequest, SelectOauthDriveRequest,
+    BeginGoogleDriveSetupRequest, BeginOauthSetupResponse, CancelOauthSetupRequest, ChosenStorage,
+    DriveChoice, OauthPollResponse, OpenUrlRequest, PollOauthSetupRequest, SelectOauthDriveRequest,
 };
 
 /// Explains how to make the client ID that Google Drive needs.
@@ -24,13 +20,11 @@ const GOOGLE_DRIVE_GUIDE_URL: &str = "https://salgaard.github.io/arx-runa/guides
 
 // ─── Destination kind ────────────────────────────────────────────────────────
 
-/// Flat destination variant — replaces the old two-level DestinationType / CloudProvider model.
+/// The kinds of storage that the user can choose from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DestinationKind {
-    /// Local filesystem on this machine.
-    Local,
-    /// External drive or network share reached by a local path.
-    ExternalDrive,
+    /// A folder on this computer, on a drive or on a network share.
+    Folder,
     /// Backblaze B2 object storage (key-ID + app-key credentials).
     BackblazeB2,
     /// Microsoft OneDrive (OAuth; prompts to choose a drive when several exist).
@@ -42,6 +36,17 @@ pub enum DestinationKind {
 }
 
 impl DestinationKind {
+    /// The name that the user sees.
+    pub fn name(self) -> &'static str {
+        match self {
+            DestinationKind::Folder => "Folder or drive",
+            DestinationKind::BackblazeB2 => "Backblaze B2",
+            DestinationKind::OneDrive => "OneDrive",
+            DestinationKind::GoogleDrive => "Google Drive",
+            DestinationKind::CustomRclone => "Custom (Rclone)",
+        }
+    }
+
     /// Returns `true` for providers that use the two-phase OAuth flow.
     fn is_oauth(self) -> bool {
         matches!(
@@ -51,10 +56,94 @@ impl DestinationKind {
     }
 }
 
+// ─── The choice ───────────────────────────────────────────────────────────────
+
+/// The complete storage, or what the user still has to do, in words for a message.
+pub type StorageChoice = Result<ChosenStorage, String>;
+
+/// What a form has before the user has chosen anything.
+pub fn nothing_chosen() -> StorageChoice {
+    Err("Choose a storage".to_string())
+}
+
+/// Everything that the user can fill in, for all kinds of storage.
+#[derive(Default)]
+struct StorageFields {
+    folder_path: String,
+    b2_key_id: String,
+    b2_application_key: String,
+    rclone_config: String,
+    /// For Backblaze B2 and rclone.
+    bucket: String,
+    /// For Backblaze B2 and rclone.
+    cloud_folder: String,
+    /// The login from the browser. `None` until the user has signed in to the selected provider.
+    oauth_login: Option<String>,
+    oauth_folder: String,
+}
+
+/// Returns the storage if everything that this kind needs is filled in.
+///
+/// Whether it can be used, such as a path that must be complete, is checked by the backend.
+fn storage_from_fields(kind: Option<DestinationKind>, fields: StorageFields) -> StorageChoice {
+    let require = |value: &str, message: &str| {
+        if value.trim().is_empty() {
+            Err(message.to_string())
+        } else {
+            Ok(())
+        }
+    };
+    let Some(kind) = kind else {
+        return nothing_chosen();
+    };
+    match kind {
+        DestinationKind::Folder => {
+            require(&fields.folder_path, "Choose a folder for the storage")?;
+            Ok(ChosenStorage::Folder {
+                path: fields.folder_path,
+            })
+        }
+        DestinationKind::BackblazeB2 => {
+            require(&fields.b2_key_id, "Enter the key ID of Backblaze B2")?;
+            require(
+                &fields.b2_application_key,
+                "Enter the application key of Backblaze B2",
+            )?;
+            require(&fields.bucket, "Enter the bucket of Backblaze B2")?;
+            Ok(ChosenStorage::Cloud {
+                login: format!(
+                    "[backblaze_b2]\ntype = b2\naccount = {}\nkey = {}\n",
+                    fields.b2_key_id, fields.b2_application_key,
+                ),
+                bucket: fields.bucket,
+                folder: fields.cloud_folder,
+            })
+        }
+        DestinationKind::OneDrive | DestinationKind::GoogleDrive => {
+            let login = fields
+                .oauth_login
+                .ok_or_else(|| format!("Connect {} first", kind.name()))?;
+            Ok(ChosenStorage::Cloud {
+                login,
+                bucket: String::new(),
+                folder: fields.oauth_folder,
+            })
+        }
+        DestinationKind::CustomRclone => {
+            require(&fields.rclone_config, "Paste a section of an rclone config")?;
+            Ok(ChosenStorage::Cloud {
+                login: fields.rclone_config,
+                bucket: fields.bucket,
+                folder: fields.cloud_folder,
+            })
+        }
+    }
+}
+
 // ─── OAuth state machine ──────────────────────────────────────────────────────
 
-/// State of an in-progress OAuth setup flow.
-#[derive(Debug, Clone, PartialEq)]
+/// State of an in-progress OAuth setup flow. It has no `Debug`, because it can hold the login.
+#[derive(Clone, PartialEq)]
 enum OAuthFlowState {
     /// No OAuth in progress.
     Idle,
@@ -69,137 +158,20 @@ enum OAuthFlowState {
     },
     /// `select_oauth_drive` is in flight after the user picked a drive.
     FinishingDrive,
-    /// OAuth completed; blob ready — `on_change` has been fired.
-    Completed,
+    /// The user has signed in, and this is the login.
+    Completed { login: String },
     /// OAuth failed.
     Failed { message: String },
 }
 
-// ─── Config helpers ────────────────────────────────────────────────────────────
-
-/// Input fields for `build_config_for_kind`.
-struct DestinationFields<'a> {
-    local_path: &'a str,
-    external_path: &'a str,
-    b2_account_id: &'a str,
-    b2_app_key: &'a str,
-    b2_bucket: &'a str,
-    b2_path_prefix: &'a str,
-    custom_rclone_config: &'a str,
-    oauth_blob: &'a str,
-    oauth_path: &'a str,
-}
-
-/// Derives a `DestinationSessionConfig` for the given kind.
-fn build_config_for_kind(
-    kind: DestinationKind,
-    f: DestinationFields<'_>,
-) -> DestinationSessionConfig {
-    match kind {
-        DestinationKind::Local => DestinationSessionConfig {
-            label: "Local Filesystem".to_string(),
-            destination_type: "local_path".to_string(),
-            provider: "local".to_string(),
-            bucket: String::new(),
-            region: String::new(),
-            endpoint: String::new(),
-            path_prefix: f.local_path.to_string(),
-            rclone_config_blob: String::new(),
-            is_primary: true,
-            backup_mode: None,
-        },
-        DestinationKind::ExternalDrive => DestinationSessionConfig {
-            label: "External Drive".to_string(),
-            destination_type: "external_drive".to_string(),
-            provider: "local".to_string(),
-            bucket: String::new(),
-            region: String::new(),
-            endpoint: String::new(),
-            path_prefix: f.external_path.to_string(),
-            rclone_config_blob: String::new(),
-            is_primary: true,
-            backup_mode: None,
-        },
-        DestinationKind::BackblazeB2 => DestinationSessionConfig {
-            label: "Backblaze B2".to_string(),
-            destination_type: "cloud".to_string(),
-            provider: "b2".to_string(),
-            bucket: f.b2_bucket.to_string(),
-            region: String::new(),
-            endpoint: String::new(),
-            path_prefix: f.b2_path_prefix.to_string(),
-            rclone_config_blob: format!(
-                "[backblaze_b2]\ntype = b2\naccount = {}\nkey = {}\n",
-                f.b2_account_id, f.b2_app_key,
-            ),
-            is_primary: true,
-            backup_mode: None,
-        },
-        DestinationKind::OneDrive => DestinationSessionConfig {
-            label: "OneDrive".to_string(),
-            destination_type: "cloud".to_string(),
-            provider: "rclone".to_string(),
-            bucket: String::new(),
-            region: String::new(),
-            endpoint: String::new(),
-            path_prefix: f.oauth_path.to_string(),
-            rclone_config_blob: f.oauth_blob.to_string(),
-            is_primary: true,
-            backup_mode: None,
-        },
-        DestinationKind::GoogleDrive => DestinationSessionConfig {
-            label: "Google Drive".to_string(),
-            destination_type: "cloud".to_string(),
-            provider: "rclone".to_string(),
-            bucket: String::new(),
-            region: String::new(),
-            endpoint: String::new(),
-            path_prefix: f.oauth_path.to_string(),
-            rclone_config_blob: f.oauth_blob.to_string(),
-            is_primary: true,
-            backup_mode: None,
-        },
-        DestinationKind::CustomRclone => {
-            let name = f
-                .custom_rclone_config
-                .lines()
-                .find_map(|line| {
-                    let trimmed = line.trim();
-                    trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-                })
-                .unwrap_or("custom_rclone")
-                .to_string();
-            DestinationSessionConfig {
-                label: name,
-                destination_type: "cloud".to_string(),
-                provider: "rclone".to_string(),
-                bucket: String::new(),
-                region: String::new(),
-                endpoint: String::new(),
-                path_prefix: String::new(),
-                rclone_config_blob: f.custom_rclone_config.to_string(),
-                is_primary: true,
-                backup_mode: None,
-            }
-        }
-    }
-}
-
 // ─── Component ────────────────────────────────────────────────────────────────
 
-/// Destination selector — flat six-option radio group with conditional detail fields.
-///
-/// Calls `on_change` with an updated `DestinationSessionConfig` whenever the
-/// user completes configuration.  For OAuth providers `on_change` fires only
-/// after the browser callback is received.
-///
-/// Calls `on_kind_change` immediately whenever the user selects a new kind,
-/// even before OAuth or field entry is complete.
+/// The kinds of storage, with the fields that belong to the selected one.
 #[component]
 pub fn DestinationSelector(
-    /// Called with the completed destination config when configuration is ready.
-    on_change: impl Fn(DestinationSessionConfig) + 'static + Clone + Send + Sync,
-    /// Called immediately when the user selects a different destination kind.
+    /// Called at the start and after each change, with the storage or with what is missing.
+    on_change: impl Fn(StorageChoice) + 'static,
+    /// Called when the user selects another kind, before anything is filled in.
     #[prop(optional)]
     on_kind_change: Option<Box<dyn Fn(DestinationKind) + Send + Sync>>,
     /// Called with `true` when an OAuth flow is in progress, `false` when it ends.
@@ -209,22 +181,40 @@ pub fn DestinationSelector(
     #[prop(optional)]
     sign_in_only: Option<DestinationKind>,
 ) -> impl IntoView {
-    let (kind, set_kind) = signal(sign_in_only.unwrap_or(DestinationKind::Local));
+    let (kind, set_kind) = signal(sign_in_only);
     let (google_client_id, set_google_client_id) = signal(String::new());
     let (google_client_secret, set_google_client_secret) = signal(String::new());
-    let (local_path, set_local_path) = signal(String::new());
-    let (external_path, set_external_path) = signal(String::new());
-    let (b2_account_id, set_b2_account_id) = signal(String::new());
-    let (b2_app_key, set_b2_app_key) = signal(String::new());
-    let (b2_bucket, set_b2_bucket) = signal(String::new());
-    let (b2_path_prefix, set_b2_path_prefix) = signal(String::new());
-    let (custom_rclone_config, set_custom_rclone_config) = signal(String::new());
-    let (oauth_path, set_oauth_path) = signal(String::from("arx-runa"));
+    let (folder_path, set_folder_path) = signal(String::new());
+    let (b2_key_id, set_b2_key_id) = signal(String::new());
+    let (b2_application_key, set_b2_application_key) = signal(String::new());
+    let (bucket, set_bucket) = signal(String::new());
+    let (cloud_folder, set_cloud_folder) = signal(String::new());
+    let (rclone_config, set_rclone_config) = signal(String::new());
+    let (oauth_folder, set_oauth_folder) = signal(String::from("arx-runa"));
     let (oauth_state, set_oauth_state) = signal(OAuthFlowState::Idle);
 
-    let on_change_notify = on_change.clone();
     let on_kind_change_sv = StoredValue::new(on_kind_change);
     let on_oauth_pending_sv = StoredValue::new(on_oauth_pending_change);
+
+    let choice = Memo::new(move |_| {
+        storage_from_fields(
+            kind.get(),
+            StorageFields {
+                folder_path: folder_path.get(),
+                b2_key_id: b2_key_id.get(),
+                b2_application_key: b2_application_key.get(),
+                bucket: bucket.get(),
+                cloud_folder: cloud_folder.get(),
+                rclone_config: rclone_config.get(),
+                oauth_login: match oauth_state.get() {
+                    OAuthFlowState::Completed { login } => Some(login),
+                    _ => None,
+                },
+                oauth_folder: oauth_folder.get(),
+            },
+        )
+    });
+    Effect::new(move |_| on_change(choice.get()));
 
     // Notify caller whenever OAuth pending state changes.
     Effect::new(move |_| {
@@ -242,59 +232,36 @@ pub fn DestinationSelector(
         });
     });
 
-    // Fire `on_change` reactively for all non-OAuth providers.
-    Effect::new(move |_| {
-        let current_kind = kind.get();
-        if current_kind.is_oauth() {
-            return;
+    let browse_folder = move |_| {
+        leptos::task::spawn_local(async move {
+            if let Some(path) = open_directory_dialog().await {
+                set_folder_path.set(path);
+            }
+        });
+    };
+
+    // Stops the sign-in, and removes the login that it may have saved on the disk already.
+    let cancel_setup = move |setup_id: String| {
+        leptos::task::spawn_local(async move {
+            let request = CancelOauthSetupRequest { setup_id };
+            let _ = invoke_command::<_, ()>("cancel_oauth_setup", &request).await;
+        });
+    };
+    let cancel_unfinished_setup = move || {
+        if let Some(
+            OAuthFlowState::WaitingForBrowser { setup_id, .. }
+            | OAuthFlowState::SelectingDrive { setup_id, .. },
+        ) = oauth_state.try_get_untracked()
+        {
+            cancel_setup(setup_id);
         }
-        let config = build_config_for_kind(
-            current_kind,
-            DestinationFields {
-                local_path: &local_path.get(),
-                external_path: &external_path.get(),
-                b2_account_id: &b2_account_id.get(),
-                b2_app_key: &b2_app_key.get(),
-                b2_bucket: &b2_bucket.get(),
-                b2_path_prefix: &b2_path_prefix.get(),
-                custom_rclone_config: &custom_rclone_config.get(),
-                oauth_blob: "",
-                oauth_path: "",
-            },
-        );
-        on_change_notify(config);
-    });
-
-    let browse_local = move |_| {
-        leptos::task::spawn_local(async move {
-            if let Some(path) = open_directory_dialog().await {
-                set_local_path.set(path);
-            }
-        });
     };
+    on_cleanup(cancel_unfinished_setup);
 
-    let browse_external = move |_| {
-        leptos::task::spawn_local(async move {
-            if let Some(path) = open_directory_dialog().await {
-                set_external_path.set(path);
-            }
-        });
-    };
-
-    // Cancel any in-progress OAuth when the user switches destination kind.
     let handle_kind_change = move |new_kind: DestinationKind| {
-        let current_state = oauth_state.get_untracked();
-        if let OAuthFlowState::WaitingForBrowser { setup_id, .. } = current_state {
-            leptos::task::spawn_local(async move {
-                let _ = invoke_command::<_, ()>(
-                    "cancel_oauth_setup",
-                    &CancelOauthSetupRequest { setup_id },
-                )
-                .await;
-            });
-        }
+        cancel_unfinished_setup();
         set_oauth_state.set(OAuthFlowState::Idle);
-        set_kind.set(new_kind);
+        set_kind.set(Some(new_kind));
         on_kind_change_sv.with_value(|cb| {
             if let Some(cb) = cb {
                 cb(new_kind);
@@ -302,32 +269,19 @@ pub fn DestinationSelector(
         });
     };
 
-    // Shared completion: build the destination config from a finished OAuth blob
-    // and notify the caller. Used by both the browser-poll path and the
-    // drive-picker path.
-    let complete_with_blob = StoredValue::new({
-        let on_change_clone = on_change.clone();
-        move |provider_kind: DestinationKind, rclone_config_blob: String| {
-            let oauth_path_value = oauth_path.get_untracked();
-            let config = build_config_for_kind(
-                provider_kind,
-                DestinationFields {
-                    local_path: "",
-                    external_path: "",
-                    b2_account_id: "",
-                    b2_app_key: "",
-                    b2_bucket: "",
-                    b2_path_prefix: "",
-                    custom_rclone_config: "",
-                    oauth_blob: &rclone_config_blob,
-                    oauth_path: &oauth_path_value,
-                },
-            );
-            set_google_client_secret.set(String::new());
-            set_oauth_state.set(OAuthFlowState::Completed);
-            on_change_clone(config);
-        }
-    });
+    // Used after the browser, and after the user has picked a drive.
+    let complete_with_login = move |login: String| {
+        set_google_client_secret.set(String::new());
+        set_oauth_state.set(OAuthFlowState::Completed { login });
+    };
+    // The user can cancel, select another kind or leave the page while the app waits for an answer.
+    // The answer is then for a provider that isn't selected any more, and the state can be gone.
+    let is_waiting_for = move |expected: &str| {
+        matches!(
+            oauth_state.try_get_untracked(),
+            Some(OAuthFlowState::WaitingForBrowser { setup_id, .. }) if setup_id == expected
+        )
+    };
 
     let begin_oauth = StoredValue::new(move |provider_kind: DestinationKind| {
         set_oauth_state.set(OAuthFlowState::Starting);
@@ -349,6 +303,14 @@ pub fn DestinationSelector(
                 _ => return,
             };
 
+            let is_still_wanted = kind.try_get_untracked() == Some(Some(provider_kind))
+                && oauth_state.try_get_untracked() == Some(OAuthFlowState::Starting);
+            if !is_still_wanted {
+                if let Ok(response) = begin_result {
+                    cancel_setup(response.setup_id);
+                }
+                return;
+            }
             let response = match begin_result {
                 Ok(response) => response,
                 Err(error) => {
@@ -371,14 +333,12 @@ pub fn DestinationSelector(
             loop {
                 sleep(Duration::from_secs(2)).await;
 
-                if !matches!(
-                    oauth_state.get_untracked(),
-                    OAuthFlowState::WaitingForBrowser { .. }
-                ) {
+                if !is_waiting_for(&setup_id) {
                     break;
                 }
 
                 if polls_remaining == 0 {
+                    cancel_setup(setup_id);
                     set_oauth_state.set(OAuthFlowState::Failed {
                         message: "Cloud provider authorization timed out. Please try again.".into(),
                     });
@@ -394,8 +354,14 @@ pub fn DestinationSelector(
                 )
                 .await;
 
+                // It was cancelled during the poll, which may have saved a login since then.
+                if !is_waiting_for(&setup_id) {
+                    cancel_setup(setup_id);
+                    break;
+                }
                 match poll_result {
                     Err(error) => {
+                        cancel_setup(setup_id);
                         set_oauth_state.set(OAuthFlowState::Failed {
                             message: error.to_string(),
                         });
@@ -417,7 +383,7 @@ pub fn DestinationSelector(
                         break;
                     }
                     Ok(OauthPollResponse::Completed { rclone_config_blob }) => {
-                        complete_with_blob.with_value(|f| f(provider_kind, rclone_config_blob));
+                        complete_with_login(rclone_config_blob);
                         break;
                     }
                 }
@@ -426,55 +392,46 @@ pub fn DestinationSelector(
     });
 
     // Resume the flow once the user picks a drive in the chooser dialog.
-    let select_drive = StoredValue::new(
-        move |provider_kind: DestinationKind, setup_id: String, drive_id: String| {
-            set_oauth_state.set(OAuthFlowState::FinishingDrive);
-            leptos::task::spawn_local(async move {
-                let result = invoke_command::<_, OauthPollResponse>(
-                    "select_oauth_drive",
-                    &SelectOauthDriveRequest { setup_id, drive_id },
-                )
-                .await;
-                match result {
-                    Err(error) => set_oauth_state.set(OAuthFlowState::Failed {
-                        message: error.to_string(),
-                    }),
-                    Ok(OauthPollResponse::Completed { rclone_config_blob }) => {
-                        complete_with_blob.with_value(|f| f(provider_kind, rclone_config_blob));
-                    }
-                    Ok(OauthPollResponse::Failed { message }) => {
-                        set_oauth_state.set(OAuthFlowState::Failed { message });
-                    }
-                    Ok(_) => set_oauth_state.set(OAuthFlowState::Failed {
-                        message: "Unexpected response while selecting a drive. Please try again."
-                            .into(),
-                    }),
+    let select_drive = StoredValue::new(move |setup_id: String, drive_id: String| {
+        set_oauth_state.set(OAuthFlowState::FinishingDrive);
+        leptos::task::spawn_local(async move {
+            let result = invoke_command::<_, OauthPollResponse>(
+                "select_oauth_drive",
+                &SelectOauthDriveRequest { setup_id, drive_id },
+            )
+            .await;
+            if oauth_state.try_get_untracked() != Some(OAuthFlowState::FinishingDrive) {
+                return;
+            }
+            match result {
+                Err(error) => set_oauth_state.set(OAuthFlowState::Failed {
+                    message: error.to_string(),
+                }),
+                Ok(OauthPollResponse::Completed { rclone_config_blob }) => {
+                    complete_with_login(rclone_config_blob);
                 }
-            });
-        },
-    );
+                Ok(OauthPollResponse::Failed { message }) => {
+                    set_oauth_state.set(OAuthFlowState::Failed { message });
+                }
+                Ok(_) => set_oauth_state.set(OAuthFlowState::Failed {
+                    message: "Unexpected response while selecting a drive. Please try again."
+                        .into(),
+                }),
+            }
+        });
+    });
 
     let cancel_oauth = move |_| {
-        let current_state = oauth_state.get_untracked();
-        if let OAuthFlowState::WaitingForBrowser { setup_id, .. } = current_state {
-            leptos::task::spawn_local(async move {
-                let _ = invoke_command::<_, ()>(
-                    "cancel_oauth_setup",
-                    &CancelOauthSetupRequest { setup_id },
-                )
-                .await;
-            });
-        }
+        cancel_unfinished_setup();
         set_oauth_state.set(OAuthFlowState::Idle);
     };
 
     let field_class = "w-full bg-surface-overlay border border-border-default rounded-lg px-3 py-2 text-bone text-sm focus:outline-none focus:border-rune";
 
     let render_option = move |option: DestinationKind,
-                              label: &'static str,
                               desc: &'static str,
                               sharing_supported: bool| {
-        let is_selected = move || kind.get() == option;
+        let is_selected = move || kind.get() == Some(option);
         view! {
             <label
                 class="flex items-start gap-3 p-3 border rounded-lg cursor-pointer hover:bg-surface-overlay transition-colors"
@@ -485,13 +442,14 @@ pub fn DestinationSelector(
                 <input
                     type="radio"
                     name="destination-kind"
+                    data-testid=format!("storage-{option:?}")
                     checked=is_selected
                     on:change=move |_| handle_kind_change(option)
                     class="mt-0.5 cursor-pointer accent-rune"
                 />
                 <div class="flex-1 min-w-0">
                     <div class="flex items-center gap-2 flex-wrap">
-                        <span class="font-medium text-bone text-sm">{label}</span>
+                        <span class="font-medium text-bone text-sm">{option.name()}</span>
                         {if sharing_supported {
                             view! {
                                 <span class="text-xs px-1.5 py-0.5 rounded bg-green-900/40 text-green-400 border border-green-800/40 whitespace-nowrap">
@@ -512,69 +470,85 @@ pub fn DestinationSelector(
         }
     };
 
+    let bucket_and_folder = move |bucket_label: &'static str| {
+        view! {
+            <div class="space-y-1">
+                <label class="text-xs text-text-secondary">{bucket_label}</label>
+                <input
+                    type="text"
+                    data-testid="storage-bucket"
+                    placeholder="my-arx-bucket"
+                    prop:value=move || bucket.get()
+                    on:input=move |ev| set_bucket.set(event_target_value(&ev))
+                    class=field_class
+                />
+            </div>
+            <div class="space-y-1">
+                <label class="text-xs text-text-secondary">"Folder (optional)"</label>
+                <input
+                    type="text"
+                    placeholder="arx-runa/vault"
+                    prop:value=move || cloud_folder.get()
+                    on:input=move |ev| set_cloud_folder.set(event_target_value(&ev))
+                    class=field_class
+                />
+            </div>
+        }
+    };
+
+    // Also shown after signing in, because the name can still turn out to be in use or not allowed.
+    let oauth_folder_field = move || {
+        sign_in_only.is_none().then(|| {
+            view! {
+                <div class="space-y-1">
+                    <label class="text-xs text-text-secondary">"Folder name"</label>
+                    <input
+                        type="text"
+                        data-testid="storage-cloud-folder"
+                        placeholder="arx-runa"
+                        prop:value=move || oauth_folder.get()
+                        on:input=move |ev| set_oauth_folder.set(event_target_value(&ev))
+                        class=field_class
+                    />
+                    <p class="text-xs text-text-secondary">
+                        "Subfolder to create inside your cloud drive. Leave blank to use the drive root."
+                    </p>
+                </div>
+            }
+        })
+    };
+
     view! {
         <div class="space-y-3">
             {sign_in_only.is_none().then(|| view! {
-            {render_option(DestinationKind::Local, "Local Filesystem",
-                "Store vault data on this machine only — cannot be opened from other devices", false)}
-            {render_option(DestinationKind::ExternalDrive, "External Drive",
-                "USB drive or network share — drive must be physically connected to access the vault", false)}
-            {render_option(DestinationKind::BackblazeB2, "Backblaze B2",
+            {render_option(DestinationKind::Folder,
+                "A folder on this computer, a USB drive or a network share — must be connected to sync and to open files", false)}
+            {render_option(DestinationKind::BackblazeB2,
                 "Object storage via Backblaze B2 — key ID and application key", true)}
-            {render_option(DestinationKind::OneDrive, "OneDrive",
+            {render_option(DestinationKind::OneDrive,
                 "Personal Microsoft OneDrive — sign in with your Microsoft account", false)}
-            {render_option(DestinationKind::GoogleDrive, "Google Drive",
+            {render_option(DestinationKind::GoogleDrive,
                 "Google Drive — sign in with your Google account and your own client ID", true)}
-            {render_option(DestinationKind::CustomRclone, "Custom (Rclone)",
+            {render_option(DestinationKind::CustomRclone,
                 "Any rclone-compatible remote — paste your rclone config stanza", false)}
             })}
 
-            // ── Local path ────────────────────────────────────────────────────
-            <Show when=move || kind.get() == DestinationKind::Local>
+            // ── Folder ────────────────────────────────────────────────────────
+            <Show when=move || kind.get() == Some(DestinationKind::Folder)>
                 <div class="mt-2 space-y-1">
-                    <label class="text-xs text-text-secondary">
-                        "Storage path (leave blank for app default)"
-                    </label>
+                    <label class="text-xs text-text-secondary">"Folder"</label>
                     <div class="flex gap-2">
                         <input
                             type="text"
-                            placeholder="Default app data directory"
-                            value=move || local_path.get()
-                            on:input=move |ev| {
-                                use leptos::prelude::event_target_value;
-                                set_local_path.set(event_target_value(&ev));
-                            }
+                            data-testid="storage-folder"
+                            placeholder="E:\\arx-runa or /media/usb/arx-runa"
+                            prop:value=move || folder_path.get()
+                            on:input=move |ev| set_folder_path.set(event_target_value(&ev))
                             class=field_class
                         />
                         <button
                             type="button"
-                            on:click=browse_local
-                            class="px-3 py-2 rounded-lg border border-border-default text-bone text-sm cursor-pointer hover:bg-surface-overlay transition-colors whitespace-nowrap"
-                        >
-                            "Browse"
-                        </button>
-                    </div>
-                </div>
-            </Show>
-
-            // ── External drive path ───────────────────────────────────────────
-            <Show when=move || kind.get() == DestinationKind::ExternalDrive>
-                <div class="mt-2 space-y-1">
-                    <label class="text-xs text-text-secondary">"Drive path"</label>
-                    <div class="flex gap-2">
-                        <input
-                            type="text"
-                            placeholder="/mnt/usb or E:\\"
-                            value=move || external_path.get()
-                            on:input=move |ev| {
-                                use leptos::prelude::event_target_value;
-                                set_external_path.set(event_target_value(&ev));
-                            }
-                            class=field_class
-                        />
-                        <button
-                            type="button"
-                            on:click=browse_external
+                            on:click=browse_folder
                             class="px-3 py-2 rounded-lg border border-border-default text-bone text-sm cursor-pointer hover:bg-surface-overlay transition-colors whitespace-nowrap"
                         >
                             "Browse"
@@ -584,7 +558,7 @@ pub fn DestinationSelector(
             </Show>
 
             // ── Backblaze B2 ─────────────────────────────────────────────────
-            <Show when=move || kind.get() == DestinationKind::BackblazeB2>
+            <Show when=move || kind.get() == Some(DestinationKind::BackblazeB2)>
                 <div class="mt-2 space-y-3">
                     <div class="p-3 bg-surface-overlay border border-border-default rounded-lg">
                         <p class="text-xs text-text-secondary">
@@ -599,10 +573,10 @@ pub fn DestinationSelector(
                         <input
                             type="text"
                             placeholder="123456789abcdef"
-                            value=move || b2_account_id.get()
+                            prop:value=move || b2_key_id.get()
                             on:input=move |ev| {
                                 use leptos::prelude::event_target_value;
-                                set_b2_account_id.set(event_target_value(&ev));
+                                set_b2_key_id.set(event_target_value(&ev));
                             }
                             class=field_class
                         />
@@ -612,58 +586,34 @@ pub fn DestinationSelector(
                         <input
                             type="password"
                             placeholder="K003..."
-                            value=move || b2_app_key.get()
+                            prop:value=move || b2_application_key.get()
                             on:input=move |ev| {
                                 use leptos::prelude::event_target_value;
-                                set_b2_app_key.set(event_target_value(&ev));
+                                set_b2_application_key.set(event_target_value(&ev));
                             }
                             class=field_class
                         />
                     </div>
-                    <div class="space-y-1">
-                        <label class="text-xs text-text-secondary">"Bucket"</label>
-                        <input
-                            type="text"
-                            placeholder="my-arx-bucket"
-                            value=move || b2_bucket.get()
-                            on:input=move |ev| {
-                                use leptos::prelude::event_target_value;
-                                set_b2_bucket.set(event_target_value(&ev));
-                            }
-                            class=field_class
-                        />
-                    </div>
-                    <div class="space-y-1">
-                        <label class="text-xs text-text-secondary">"Path prefix (optional)"</label>
-                        <input
-                            type="text"
-                            placeholder="arx-runa/vault"
-                            value=move || b2_path_prefix.get()
-                            on:input=move |ev| {
-                                use leptos::prelude::event_target_value;
-                                set_b2_path_prefix.set(event_target_value(&ev));
-                            }
-                            class=field_class
-                        />
-                    </div>
+                    {bucket_and_folder("Bucket")}
                 </div>
             </Show>
 
             // ── OneDrive / Google Drive — shared OAuth flow UI ────────────────
-            <Show when=move || kind.get().is_oauth()>
+            <Show when=move || kind.get().is_some_and(DestinationKind::is_oauth)>
                 {move || {
-                    let current_kind = kind.get();
-                    let (provider_name, scope_note) = match current_kind {
-                        DestinationKind::OneDrive => (
-                            "OneDrive",
+                    let Some(current_kind) = kind.get() else {
+                        return ().into_any();
+                    };
+                    let provider_name = current_kind.name();
+                    let scope_note = match current_kind {
+                        DestinationKind::OneDrive => {
                             "Connects to Microsoft OneDrive. If your account has more \
-                            than one drive, you'll be asked which one to use.",
-                        ),
-                        _ => (
-                            "Google Drive",
+                            than one drive, you'll be asked which one to use."
+                        }
+                        _ => {
                             "Connects to your Google Drive. \
-                            Shared drives and Workspace accounts may need Custom (Rclone).",
-                        ),
+                            Shared drives and Workspace accounts may need Custom (Rclone)."
+                        }
                     };
 
                     match oauth_state.get() {
@@ -721,24 +671,7 @@ pub fn DestinationSelector(
                                             />
                                         </div>
                                     })}
-                                    {sign_in_only.is_none().then(|| view! {
-                                    <div class="space-y-1">
-                                        <label class="text-xs text-text-secondary">"Folder name"</label>
-                                        <input
-                                            type="text"
-                                            placeholder="arx-runa"
-                                            prop:value=move || oauth_path.get()
-                                            on:input=move |ev| {
-                                                use leptos::prelude::event_target_value;
-                                                set_oauth_path.set(event_target_value(&ev));
-                                            }
-                                            class=field_class
-                                        />
-                                        <p class="text-xs text-text-secondary">
-                                            "Subfolder to create inside your cloud drive. Leave blank to use the drive root."
-                                        </p>
-                                    </div>
-                                    })}
+                                    {oauth_folder_field()}
                                     {error_msg.map(|msg| view! {
                                         <div class="p-3 bg-surface-overlay border border-red-500 rounded-lg">
                                             <p class="text-xs text-red-400">{msg}</p>
@@ -794,7 +727,6 @@ pub fn DestinationSelector(
                             </div>
                         }.into_any(),
                         OAuthFlowState::SelectingDrive { setup_id, drives } => {
-                            let cancel_setup_id = setup_id.clone();
                             let drive_buttons = drives
                                 .into_iter()
                                 .map(|drive| {
@@ -806,7 +738,7 @@ pub fn DestinationSelector(
                                             type="button"
                                             on:click=move |_| {
                                                 select_drive.with_value(|f| {
-                                                    f(current_kind, setup_id.clone(), drive_id.clone())
+                                                    f(setup_id.clone(), drive_id.clone())
                                                 });
                                             }
                                             class="w-full px-3 py-2 border border-border-default text-bone text-sm rounded-lg hover:bg-surface-overlay transition-colors cursor-pointer text-left"
@@ -824,17 +756,7 @@ pub fn DestinationSelector(
                                     {drive_buttons}
                                     <button
                                         type="button"
-                                        on:click=move |_| {
-                                            let setup_id = cancel_setup_id.clone();
-                                            leptos::task::spawn_local(async move {
-                                                let _ = invoke_command::<_, ()>(
-                                                    "cancel_oauth_setup",
-                                                    &CancelOauthSetupRequest { setup_id },
-                                                )
-                                                .await;
-                                            });
-                                            set_oauth_state.set(OAuthFlowState::Idle);
-                                        }
+                                        on:click=cancel_oauth
                                         class="w-full px-4 py-2 border border-border-default text-bone text-sm font-medium rounded-lg hover:bg-surface-overlay transition-colors cursor-pointer"
                                     >
                                         "Cancel"
@@ -848,12 +770,15 @@ pub fn DestinationSelector(
                                 <span class="text-xs text-text-secondary">"Finishing setup…"</span>
                             </div>
                         }.into_any(),
-                        OAuthFlowState::Completed => view! {
-                            <div class="mt-2 p-3 bg-surface-overlay border border-green-500 rounded-lg flex items-center gap-2">
-                                <span class="text-green-400 text-lg">"✓"</span>
-                                <span class="text-xs text-bone">
-                                    {format!("{provider_name} connected successfully")}
-                                </span>
+                        OAuthFlowState::Completed { .. } => view! {
+                            <div class="mt-2 space-y-3">
+                                <div class="p-3 bg-surface-overlay border border-green-500 rounded-lg flex items-center gap-2">
+                                    <span class="text-green-400 text-lg">"✓"</span>
+                                    <span class="text-xs text-bone">
+                                        {format!("{provider_name} connected successfully")}
+                                    </span>
+                                </div>
+                                {oauth_folder_field()}
                             </div>
                         }.into_any(),
                     }
@@ -861,26 +786,147 @@ pub fn DestinationSelector(
             </Show>
 
             // ── Custom rclone ─────────────────────────────────────────────────
-            <Show when=move || kind.get() == DestinationKind::CustomRclone>
-                <div class="mt-2 space-y-1">
-                    <label class="text-xs text-text-secondary">"Rclone config section"</label>
-                    <textarea
-                        placeholder="[myremote]\ntype = s3\n..."
-                        prop:value=move || custom_rclone_config.get()
-                        on:input=move |ev| {
-                            use leptos::prelude::event_target_value;
-                            set_custom_rclone_config.set(event_target_value(&ev));
-                        }
-                        class=format!("{field_class} h-32 font-mono resize-y")
-                        rows="6"
-                    />
-                    <p class="text-xs text-text-secondary">
-                        "Paste one complete rclone remote section. \
-                        The \"[name]\" header sets the remote name. \
-                        OneDrive Business and SharePoint users should use this option."
-                    </p>
+            <Show when=move || kind.get() == Some(DestinationKind::CustomRclone)>
+                <div class="mt-2 space-y-3">
+                    <div class="space-y-1">
+                        <label class="text-xs text-text-secondary">"Rclone config section"</label>
+                        <textarea
+                            data-testid="storage-rclone-config"
+                            placeholder="[myremote]\ntype = s3\n..."
+                            prop:value=move || rclone_config.get()
+                            on:input=move |ev| set_rclone_config.set(event_target_value(&ev))
+                            class=format!("{field_class} h-32 font-mono resize-y")
+                            rows="6"
+                        />
+                        <p class="text-xs text-text-secondary">
+                            "Paste one complete section, starting with its [name]. \
+                            OneDrive Business and SharePoint users should use this option."
+                        </p>
+                    </div>
+                    {bucket_and_folder("Bucket or share (for S3, SMB and similar storages)")}
                 </div>
             </Show>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KINDS: [DestinationKind; 5] = [
+        DestinationKind::Folder,
+        DestinationKind::BackblazeB2,
+        DestinationKind::OneDrive,
+        DestinationKind::GoogleDrive,
+        DestinationKind::CustomRclone,
+    ];
+
+    fn everything_filled_in() -> StorageFields {
+        StorageFields {
+            folder_path: "/vault".into(),
+            b2_key_id: "id".into(),
+            b2_application_key: "key".into(),
+            bucket: "bucket".into(),
+            cloud_folder: "folder".into(),
+            rclone_config: "[custom]\ntype = s3\n".into(),
+            oauth_login: Some("[drive]\ntype = drive\n".into()),
+            oauth_folder: "arx-runa".into(),
+        }
+    }
+
+    /// Known issue 39: the form continued with an empty folder.
+    #[test]
+    fn test_storage_that_is_not_filled_in_says_what_is_missing() {
+        assert!(storage_from_fields(None, everything_filled_in()).is_err());
+        for kind in KINDS {
+            assert!(
+                storage_from_fields(Some(kind), StorageFields::default()).is_err(),
+                "{kind:?}"
+            );
+            assert!(
+                storage_from_fields(Some(kind), everything_filled_in()).is_ok(),
+                "{kind:?}"
+            );
+        }
+        let blank = StorageFields {
+            folder_path: "  ".into(),
+            ..Default::default()
+        };
+        assert!(storage_from_fields(Some(DestinationKind::Folder), blank).is_err());
+    }
+
+    #[test]
+    fn test_backblaze_needs_all_three_fields() {
+        type Clear = fn(&mut StorageFields);
+        let cases: [(Clear, &str); 3] = [
+            (|fields| fields.b2_key_id.clear(), "key ID"),
+            (
+                |fields| fields.b2_application_key.clear(),
+                "application key",
+            ),
+            (|fields| fields.bucket.clear(), "bucket"),
+        ];
+        for (clear, missing) in cases {
+            let mut fields = everything_filled_in();
+            clear(&mut fields);
+            let message = storage_from_fields(Some(DestinationKind::BackblazeB2), fields)
+                .expect_err("incomplete");
+            assert!(message.contains(missing), "{message}");
+        }
+    }
+
+    /// The form used to keep what was filled in for the kind that was selected before.
+    #[test]
+    fn test_kind_without_a_login_never_uses_the_fields_of_another_kind() {
+        for kind in [DestinationKind::OneDrive, DestinationKind::GoogleDrive] {
+            let fields = StorageFields {
+                oauth_login: None,
+                ..everything_filled_in()
+            };
+            assert_eq!(
+                storage_from_fields(Some(kind), fields),
+                Err(format!("Connect {} first", kind.name()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_custom_storage_has_a_bucket_and_a_folder() {
+        assert_eq!(
+            storage_from_fields(Some(DestinationKind::CustomRclone), everything_filled_in()),
+            Ok(ChosenStorage::Cloud {
+                login: "[custom]\ntype = s3\n".into(),
+                bucket: "bucket".into(),
+                folder: "folder".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_storage_has_the_fields_of_its_own_kind() {
+        let choice = |kind| storage_from_fields(Some(kind), everything_filled_in()).unwrap();
+        assert_eq!(
+            choice(DestinationKind::Folder),
+            ChosenStorage::Folder {
+                path: "/vault".into()
+            }
+        );
+        assert_eq!(
+            choice(DestinationKind::BackblazeB2),
+            ChosenStorage::Cloud {
+                login: "[backblaze_b2]\ntype = b2\naccount = id\nkey = key\n".into(),
+                bucket: "bucket".into(),
+                folder: "folder".into(),
+            }
+        );
+        assert_eq!(
+            choice(DestinationKind::GoogleDrive),
+            ChosenStorage::Cloud {
+                login: "[drive]\ntype = drive\n".into(),
+                bucket: String::new(),
+                folder: "arx-runa".into(),
+            }
+        );
     }
 }

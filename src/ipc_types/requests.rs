@@ -3,7 +3,7 @@
 use serde::Serialize;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::ipc_types::DestinationSessionConfig;
+use crate::ipc_types::ChosenStorage;
 
 /// Argument payload for the `list_directory` Tauri command.
 #[derive(Debug, Clone, Serialize)]
@@ -38,9 +38,9 @@ pub struct CreateVaultRequest {
     pub tier: u8,
     /// Absolute destination path for the generated key file (Tier 2 only).
     pub key_file_destination: Option<String>,
-    /// Primary cloud destination configuration for this vault.
+    /// Where the vault is stored.
     #[zeroize(skip)]
-    pub primary_destination: DestinationSessionConfig,
+    pub storage: ChosenStorage,
     /// Chunk size in bytes, clamped to `[131_072, 67_108_864]` before submission.
     pub chunk_size_bytes: u64,
     /// Whether to enable the epoch buffer for small-file packing.
@@ -55,9 +55,9 @@ pub struct RecoverVaultFromCloudRequest {
     pub password: String,
     /// Absolute path to the key file, or `None` for Tier 1 (password-only) vaults.
     pub key_file_path: Option<String>,
-    /// Cloud destination where the vault currently lives.
+    /// The storage that has the vault.
     #[zeroize(skip)]
-    pub primary_destination: DestinationSessionConfig,
+    pub storage: ChosenStorage,
 }
 
 /// Argument payload for the `recover_vault_from_cloud_with_phrase` Tauri command.
@@ -71,9 +71,9 @@ pub struct RecoverVaultFromCloudWithPhraseRequest {
     /// Destination path where a new key file will be written (Tier 2 vaults only).
     #[zeroize(skip)]
     pub new_key_file_path: Option<String>,
-    /// Cloud destination where the vault currently lives.
+    /// The storage that has the vault.
     #[zeroize(skip)]
-    pub primary_destination: DestinationSessionConfig,
+    pub storage: ChosenStorage,
 }
 
 /// Argument payload for the `upload_file` Tauri command.
@@ -132,8 +132,12 @@ pub struct PrefetchVideoRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddDestinationRequest {
-    /// Full destination configuration matching the backend `DestinationSessionConfig`.
-    pub config: DestinationSessionConfig,
+    /// The name that the user gives the backup.
+    pub name: String,
+    /// `"mirror"` or `"accumulating"`.
+    pub backup_mode: String,
+    /// Where the backup is stored.
+    pub storage: ChosenStorage,
 }
 
 /// Argument payload for the `delete_destination` Tauri command.

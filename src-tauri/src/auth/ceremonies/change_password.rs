@@ -198,52 +198,6 @@ mod tests {
         }
     }
 
-    /// Local-only transport: reports `is_configured() == false` and fails every
-    /// upload. Used to prove the ceremony skips cloud uploads for local-only
-    /// vaults rather than aborting after the rekey.
-    #[derive(Debug, Default)]
-    struct LocalOnlyCloudTransport;
-
-    #[async_trait]
-    impl CloudTransport for LocalOnlyCloudTransport {
-        async fn upload_blob(
-            &self,
-            _local_path: &std::path::Path,
-            _remote_path: &str,
-        ) -> Result<(), CloudTransportError> {
-            Err(CloudTransportError::Other(
-                "local-only: no transport".to_string(),
-            ))
-        }
-
-        async fn download_blob(
-            &self,
-            _remote_path: &str,
-            _local_path: &std::path::Path,
-        ) -> Result<(), CloudTransportError> {
-            Err(CloudTransportError::NotFound)
-        }
-
-        async fn delete_for_good(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn list_blobs(
-            &self,
-            _remote_prefix: &str,
-        ) -> Result<Vec<String>, CloudTransportError> {
-            Ok(Vec::new())
-        }
-
-        fn is_configured(&self) -> bool {
-            false
-        }
-    }
-
     /// Regression: changing the password on a local-only vault must succeed even
     /// though every cloud upload would fail — the ceremony skips uploads when the
     /// transport is unconfigured. Without the `is_configured()` gate the fatal

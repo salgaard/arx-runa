@@ -20,6 +20,7 @@ use crate::auth::ceremonies::test_support::*;
 use crate::auth::{AuthenticationError, SessionManager, Tier};
 use crate::crypto::KeyEncryptionKey;
 use crate::storage::cloud::backup::{count_files_missing_from_backup, sync_to_destination};
+use crate::storage::cloud::chosen_storage::ChosenStorage;
 use crate::storage::cloud::destination_session::{
     insert_destination_session, set_primary_destination,
 };
@@ -34,7 +35,6 @@ use crate::ui::auth_commands::{
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
 use crate::ui::sync_commands::{copy_vault_to_new_primary, pull_and_reconcile};
-use crate::ui::types::DestinationSessionConfig;
 
 /// Returns every file in the cloud with its contents.
 pub(super) async fn contents_of(cloud: &MockCloudTransport) -> BTreeMap<String, Vec<u8>> {
@@ -1061,37 +1061,26 @@ async fn test_key_changes_are_noted_before_they_are_uploaded() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_vault_in_a_folder_can_be_fetched_with_the_password() {
     let folder = temp_dir();
-    for destination_type in ["local_path", "external_drive"] {
-        let app = tauri::test::mock_app();
-        app.manage(AppState::construct_default());
+    let app = tauri::test::mock_app();
+    app.manage(AppState::construct_default());
 
-        let result = recover_vault_from_cloud(
-            "correct horse battery staple".to_owned(),
-            None,
-            None,
-            DestinationSessionConfig {
-                label: "recovery".to_owned(),
-                destination_type: destination_type.to_owned(),
-                provider: String::new(),
-                bucket: String::new(),
-                region: String::new(),
-                endpoint: String::new(),
-                path_prefix: folder.path().to_string_lossy().into_owned(),
-                rclone_config_blob: String::new(),
-                is_primary: true,
-                backup_mode: None,
-            },
-            Channel::new(|_| Ok(())),
-            app.state(),
-        )
-        .await;
+    let result = recover_vault_from_cloud(
+        "correct horse battery staple".to_owned(),
+        None,
+        None,
+        ChosenStorage::Folder {
+            path: folder.path().to_string_lossy().into_owned(),
+        },
+        Channel::new(|_| Ok(())),
+        app.state(),
+    )
+    .await;
 
-        assert!(
-            matches!(result, Err(IpcError::CloudError(_) | IpcError::NotFound(_))),
-            "a folder needs no login: {:?}",
-            result.err()
-        );
-    }
+    assert!(
+        matches!(result, Err(IpcError::CloudError(_) | IpcError::NotFound(_))),
+        "a folder needs no login: {:?}",
+        result.err()
+    );
 }
 
 /// A sync that started with the old keys finishes with them. A key change in between would leave the

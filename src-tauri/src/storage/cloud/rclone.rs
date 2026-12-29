@@ -8,7 +8,10 @@ use std::time::Duration;
 use super::b2_versions::{self, B2Folder, delete_all_versions};
 use super::destination_session::DestinationSessionPublic;
 use super::rclone_subprocess::{run_rclone, run_rclone_into_file};
-use super::remote_path::{compose_remote_root, validate_remote_path, validate_remote_prefix};
+use super::remote_path::{
+    compose_remote_root, validate_remote_name, validate_remote_path, validate_remote_prefix,
+};
+use super::storage_folder::StorageFolder;
 use super::{CloudEndpoint, CloudTransport, CloudTransportError, DestinationType, SyncConfig};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -778,12 +781,13 @@ fn build_remote_root(
     destination: &DestinationSessionPublic,
 ) -> Result<String, CloudTransportError> {
     match destination.destination_type {
-        DestinationType::LocalPath | DestinationType::ExternalDrive => {
-            let path = destination.path_prefix.replace('\\', "/");
-            super::remote_path::validate_local_path_prefix(&path)?;
-            Ok(format!("{}:{}", destination.rclone_remote_name, path))
+        DestinationType::LocalPath => {
+            let folder = StorageFolder::parse(&destination.path_prefix)
+                .map_err(|error| CloudTransportError::Other(error.to_string()))?;
+            let remote_name = validate_remote_name(&destination.rclone_remote_name)?;
+            Ok(format!("{remote_name}:{}", folder.for_rclone()))
         }
-        _ => compose_remote_root(
+        DestinationType::Cloud => compose_remote_root(
             &destination.rclone_remote_name,
             &destination.bucket,
             &destination.path_prefix,
@@ -1218,11 +1222,16 @@ mod tests {
     }
 
     #[test]
-    fn test_transport_creation_succeeds_for_local_path_with_drive_letter() {
+    fn test_transport_creation_succeeds_for_a_folder() {
         let mut local = destination();
         local.destination_type = DestinationType::LocalPath;
         local.rclone_remote_name = "local-drive".to_owned();
-        local.path_prefix = "D:/vault/arx".to_owned();
+        local.path_prefix = if cfg!(windows) {
+            r"D:\vault\arx"
+        } else {
+            "/media/usb/arx"
+        }
+        .to_owned();
         let result = RcloneTransport::with_runner(
             PathBuf::from("session.conf"),
             &local,

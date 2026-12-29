@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 
 use crate::components::{
     Button, ChunkSizeSelector, DestinationKind, DestinationSelector, EpochBufferToggle, Input,
-    Modal,
+    Modal, StorageChoice, nothing_chosen,
 };
 use crate::destinations::GdriveShareSetupModal;
 use crate::dialog::{open_directory_dialog, open_file_dialog};
@@ -19,9 +19,9 @@ use crate::invoke::{invoke_command, invoke_command_with_channel};
 use crate::ipc_channel::IpcChannel;
 use crate::ipc_types::VaultSummary;
 use crate::ipc_types::{
-    AuthResponse, AuthenticateRequest, CopyOnThisComputer, CreateVaultRequest,
-    DestinationSessionConfig, IsPathOnRemovableDriveRequest, ProgressUpdate,
-    RecoverFromCloudResponse, RecoverVaultFromCloudRequest, RecoverVaultFromCloudWithPhraseRequest,
+    AuthResponse, AuthenticateRequest, ChosenStorage, CopyOnThisComputer, CreateVaultRequest,
+    IsPathOnRemovableDriveRequest, ProgressUpdate, RecoverFromCloudResponse,
+    RecoverVaultFromCloudRequest, RecoverVaultFromCloudWithPhraseRequest,
     RecoverVaultWithPhraseRequest, ScanForKeyFileRequest, SessionStatus,
     SetGdriveServiceAccountRequest,
 };
@@ -257,21 +257,15 @@ pub fn LoginPage(
 
 // ─── Vault creation validation ────────────────────────────────────────────────
 
-/// Validates vault creation form inputs before the IPC call is dispatched.
-///
-/// Returns `Ok(())` when all fields are valid. Returns `Err(message)` with a
-/// user-displayable description for the first failing check.
-///
-/// Validations:
-/// - `vault_name` must not be empty
-/// - `password` must not be empty
-/// - `tier == 2` requires a `key_file_destination`
+/// Returns the storage for the new vault if the whole form is filled in, and otherwise what the user
+/// still has to do.
 pub fn validate_vault_creation_form(
     vault_name: &str,
     password: &str,
     tier: u8,
     key_file_destination: Option<&str>,
-) -> Result<(), String> {
+    storage: StorageChoice,
+) -> StorageChoice {
     if vault_name.is_empty() {
         return Err("Vault name is required".into());
     }
@@ -281,7 +275,7 @@ pub fn validate_vault_creation_form(
     if tier == 2 && key_file_destination.is_none() {
         return Err("A key file destination is required for Tier 2 vaults".into());
     }
-    Ok(())
+    storage
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -297,18 +291,12 @@ fn format_chunk_size(bytes: u64) -> String {
     }
 }
 
-fn default_local_destination() -> DestinationSessionConfig {
-    DestinationSessionConfig {
-        label: "Local Filesystem".to_string(),
-        destination_type: "local_path".to_string(),
-        provider: "local".to_string(),
-        bucket: String::new(),
-        region: String::new(),
-        endpoint: String::new(),
-        path_prefix: String::new(),
-        rclone_config_blob: String::new(),
-        is_primary: true,
-        backup_mode: None,
+/// Describes the chosen storage for the review of a new vault.
+fn describe_storage(kind: Option<DestinationKind>, storage: &StorageChoice) -> String {
+    match (storage, kind) {
+        (Ok(ChosenStorage::Folder { path }), _) => path.clone(),
+        (Ok(ChosenStorage::Cloud { .. }), Some(kind)) => kind.name().to_string(),
+        _ => "—".to_string(),
     }
 }
 
@@ -334,13 +322,13 @@ pub fn VaultCreationPage(
     let (chunk_size_bytes, set_chunk_size_bytes) = signal::<u64>(4_194_304);
     let (epoch_buffer_enabled, set_epoch_buffer_enabled) = signal(false);
 
-    // ── Destination signal (updated by DestinationSelector via callback) ──────
-    let (primary_destination, set_primary_destination) = signal(default_local_destination());
-    let (selected_kind, set_selected_kind) = signal(DestinationKind::Local);
-    let (is_oauth_pending, set_is_oauth_pending) = signal(false);
-    let is_gdrive_selected = move || selected_kind.get() == DestinationKind::GoogleDrive;
-    let is_b2_selected = move || selected_kind.get() == DestinationKind::BackblazeB2;
-    let is_sharing_supported = move || is_gdrive_selected() || is_b2_selected();
+    // ── Storage (updated by DestinationSelector via callback) ─────────────────
+    let storage = RwSignal::new(nothing_chosen());
+    let (selected_kind, set_selected_kind) = signal::<Option<DestinationKind>>(None);
+    let is_gdrive_selected = move || selected_kind.get() == Some(DestinationKind::GoogleDrive);
+    let is_b2_selected = move || selected_kind.get() == Some(DestinationKind::BackblazeB2);
+    let has_no_sharing =
+        move || selected_kind.get().is_some() && !is_gdrive_selected() && !is_b2_selected();
 
     // ── Google Drive sharing (deferred until after vault creation) ────────────
     let (pending_sa_path, set_pending_sa_path) = signal::<Option<String>>(None);
@@ -385,15 +373,19 @@ pub fn VaultCreationPage(
         let tier_value = tier.get();
         let key_file_destination_value = key_file_destination.get();
 
-        if let Err(message) = validate_vault_creation_form(
+        let chosen_storage = match validate_vault_creation_form(
             &vault_name_value,
             &password_value,
             tier_value,
             key_file_destination_value.as_deref(),
+            storage.get(),
         ) {
-            crate::components::use_toast().warning(&message);
-            return;
-        }
+            Ok(chosen_storage) => chosen_storage,
+            Err(message) => {
+                crate::components::use_toast().warning(&message);
+                return;
+            }
+        };
 
         let clamped_chunk = clamp_chunk_size(chunk_size_bytes.get());
         set_loading.set(true);
@@ -406,7 +398,7 @@ pub fn VaultCreationPage(
             password: password_value.clone(),
             tier: tier_value,
             key_file_destination: key_file_destination_value,
-            primary_destination: primary_destination.get(),
+            storage: chosen_storage,
             chunk_size_bytes: clamped_chunk,
             epoch_buffer_enabled: epoch_buffer_enabled.get(),
         };
@@ -566,9 +558,8 @@ pub fn VaultCreationPage(
                     <div class="mb-8">
                         {section_header("Storage Destination")}
                         <DestinationSelector
-                            on_change=move |config| set_primary_destination.set(config)
-                            on_kind_change=Box::new(move |k| set_selected_kind.set(k))
-                            on_oauth_pending_change=Box::new(move |pending| set_is_oauth_pending.set(pending))
+                            on_change=move |choice| storage.set(choice)
+                            on_kind_change=Box::new(move |kind| set_selected_kind.set(Some(kind)))
                         />
                         <Show when=is_gdrive_selected>
                             <div class="mt-3 p-3 border border-green-800/40 rounded bg-green-900/20 text-sm">
@@ -605,7 +596,7 @@ pub fn VaultCreationPage(
                                 </p>
                             </div>
                         </Show>
-                        <Show when=move || !is_sharing_supported()>
+                        <Show when=has_no_sharing>
                             <div class="mt-3 p-3 border border-border-default rounded bg-surface-overlay text-sm">
                                 <p class="font-medium text-text-secondary mb-0.5">"Sharing not available"</p>
                                 <p class="text-text-secondary">
@@ -653,8 +644,8 @@ pub fn VaultCreationPage(
                             </div>
                             <div class="flex justify-between">
                                 <span class="text-text-secondary">"Storage:"</span>
-                                <span class="text-bone font-medium">
-                                    {move || primary_destination.read().label.clone()}
+                                <span class="text-bone font-medium text-right break-all ml-4">
+                                    {move || describe_storage(selected_kind.get(), &storage.read())}
                                 </span>
                             </div>
                         </div>
@@ -671,7 +662,6 @@ pub fn VaultCreationPage(
                         </button>
                         <Button
                             loading=loading
-                            disabled=Signal::derive(move || is_oauth_pending.get())
                             on_click=on_submit
                             testid="create-vault-submit"
                         >
@@ -815,7 +805,7 @@ pub fn VaultRecoveryPage(
     on_back: impl Fn() + 'static + Clone,
 ) -> impl IntoView {
     // ── Shared ──
-    let (primary_destination, set_primary_destination) = signal(default_local_destination());
+    let storage = RwSignal::new(nothing_chosen());
     let (loading, set_loading) = signal(false);
     let (recover_cloud_channel, set_recover_cloud_channel) =
         signal::<Option<IpcChannel<ProgressUpdate>>>(None);
@@ -837,6 +827,13 @@ pub fn VaultRecoveryPage(
     let on_back_cancel = on_back.clone();
 
     let on_submit = move |_| {
+        let chosen_storage = match storage.get_untracked() {
+            Ok(chosen_storage) => chosen_storage,
+            Err(message) => {
+                crate::components::use_toast().warning(&message);
+                return;
+            }
+        };
         if use_phrase.get_untracked() {
             // ── Phrase mode ──
             let phrase_value = phrase.get_untracked();
@@ -862,7 +859,7 @@ pub fn VaultRecoveryPage(
                 phrase: phrase_value,
                 new_password: pw_value.clone(),
                 new_key_file_path: new_key_file_path.get_untracked(),
-                primary_destination: primary_destination.get_untracked(),
+                storage: chosen_storage,
             };
 
             let channel = IpcChannel::<ProgressUpdate>::new();
@@ -907,7 +904,7 @@ pub fn VaultRecoveryPage(
             let req = RecoverVaultFromCloudRequest {
                 password: password_value.clone(),
                 key_file_path: key_file_path.get_untracked(),
-                primary_destination: primary_destination.get_untracked(),
+                storage: chosen_storage,
             };
 
             let channel = IpcChannel::<ProgressUpdate>::new();
@@ -956,7 +953,7 @@ pub fn VaultRecoveryPage(
 
                     <div class="mb-8">
                         {section_header("Cloud Destination")}
-                        <DestinationSelector on_change=move |cfg| set_primary_destination.set(cfg) />
+                        <DestinationSelector on_change=move |choice| storage.set(choice) />
                     </div>
 
                     // ── Mode toggle ──
@@ -1325,31 +1322,56 @@ mod tests {
         }
     }
 
+    fn folder() -> StorageChoice {
+        Ok(ChosenStorage::Folder {
+            path: "/vault".into(),
+        })
+    }
+
     #[test]
     fn test_validate_vault_creation_form_empty_name_returns_error() {
-        assert!(validate_vault_creation_form("", "password", 1, None).is_err());
+        assert!(validate_vault_creation_form("", "password", 1, None, folder()).is_err());
     }
 
     #[test]
     fn test_validate_vault_creation_form_empty_password_returns_error() {
-        assert!(validate_vault_creation_form("MyVault", "", 1, None).is_err());
+        assert!(validate_vault_creation_form("MyVault", "", 1, None, folder()).is_err());
     }
 
     #[test]
     fn test_validate_vault_creation_form_tier2_no_key_file_returns_error() {
-        assert!(validate_vault_creation_form("MyVault", "password", 2, None).is_err());
+        assert!(validate_vault_creation_form("MyVault", "password", 2, None, folder()).is_err());
     }
 
     #[test]
-    fn test_validate_vault_creation_form_tier2_with_key_file_returns_ok() {
-        assert!(
-            validate_vault_creation_form("MyVault", "password", 2, Some("/path/to/key")).is_ok()
-        );
+    fn test_validate_vault_creation_form_complete_returns_the_storage() {
+        for (tier, key_file) in [(1, None), (2, Some("/path/to/key"))] {
+            let result =
+                validate_vault_creation_form("MyVault", "password", tier, key_file, folder());
+            assert_eq!(result, folder());
+        }
+    }
+
+    /// Known issue 39: a vault could be created without choosing a folder.
+    #[test]
+    fn test_validate_vault_creation_form_without_a_storage_returns_error() {
+        let result = validate_vault_creation_form("MyVault", "password", 1, None, nothing_chosen());
+        assert_eq!(result, nothing_chosen());
+        assert!(result.is_err());
     }
 
     #[test]
-    fn test_validate_vault_creation_form_tier1_no_key_file_returns_ok() {
-        assert!(validate_vault_creation_form("MyVault", "password", 1, None).is_ok());
+    fn test_describe_storage_shows_only_a_complete_storage() {
+        let cloud = Ok(ChosenStorage::Cloud {
+            login: "[secret]".into(),
+            bucket: String::new(),
+            folder: "arx-runa".into(),
+        });
+        let kind = Some(DestinationKind::OneDrive);
+        assert_eq!(describe_storage(kind, &cloud), "OneDrive");
+        assert_eq!(describe_storage(kind, &Err("Connect first".into())), "—");
+        let kind = Some(DestinationKind::Folder);
+        assert_eq!(describe_storage(kind, &folder()), "/vault");
     }
 
     #[test]

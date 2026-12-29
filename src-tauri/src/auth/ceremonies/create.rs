@@ -17,12 +17,10 @@ use crate::auth::staging;
 use crate::crypto::{FileId, SqlcipherKey, VaultId};
 use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::destination_session::insert_destination_session;
-use crate::storage::cloud::upload_vault_header;
 use crate::storage::cloud::vault_header::VaultHeader;
+use crate::storage::cloud::{VAULT_HEADER_BLOB_NAME, upload_vault_header};
 use crate::storage::schema::{apply_canonical_schema, seed_manifest_meta};
 
-#[cfg(test)]
-use super::VAULT_HEADER_BLOB_NAME;
 #[cfg(test)]
 use crate::storage::cloud::VAULT_HEADER_UPLOAD_STAGING_FILE_NAME;
 
@@ -67,8 +65,7 @@ async fn resolve_new_key_file_path(target: &Path) -> Result<PathBuf, Authenticat
 ///
 /// # Errors
 /// - [`AuthenticationError::VaultHeaderInvalid`] if the target key file's
-///   parent directory is missing (Tier 2), the DB file already exists, or
-///   the cloud upload fails.
+///   parent directory is missing (Tier 2), or the DB file already exists.
 /// - [`AuthenticationError::KeyFileAlreadyExists`] if there already is a key
 ///   file at the chosen place, and [`AuthenticationError::NewKeyFileInVaultsFolder`]
 ///   if that is among the vaults. Nothing has been created then.
@@ -246,25 +243,37 @@ pub async fn create_vault(
         return Err(AuthenticationError::VaultHeaderInvalid);
     }
 
-    // Best-effort cloud upload. Skipped for local-only vaults (no transport configured).
-    // Non-fatal: the first sync uploads the header again.
+    // Before the vault is open, because the automatic lock could close it while the header is on its way.
+    // An error is fine: the first sync sends the header again.
     if cloud_transport.is_configured() {
         let staging_dir = staging::staging_directory().await?;
         if let Err(error) = upload_vault_header(&header, cloud_transport, &staging_dir).await {
-            tracing::warn!(
-                ?error,
-                "vault header cloud upload failed; local copy written, next sync will repair"
-            );
+            tracing::warn!(?error, "the header of the new vault wasn't sent");
         }
     }
-    session_manager
+    let installed = session_manager
         .finalize_session_install(
             install_reservation,
             session_keys,
             vault_id.to_uuid().to_string(),
             &request.vault_db_path,
         )
-        .await?;
+        .await;
+    if let Err(error) = installed {
+        // The vault is removed again, and its header would block the next try. It can also have arrived
+        // when the upload gave an error.
+        if cloud_transport.is_configured()
+            && let Err(error) = cloud_transport
+                .delete_for_good(VAULT_HEADER_BLOB_NAME)
+                .await
+        {
+            tracing::warn!(
+                ?error,
+                "the header of a vault that wasn't created is still in the storage"
+            );
+        }
+        return Err(error);
+    }
 
     drop(x25519_secret_bytes);
     drop(argon2_salt);
@@ -658,6 +667,72 @@ mod tests {
             .await
             .expect("directory at staging path must be removable");
         session.lock().await;
+    }
+
+    /// A header without a vault would block the next try, and there would be nothing to recover.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_create_vault_that_can_not_be_opened_leaves_no_header_in_the_storage() {
+        /// Damages the database when the header is sent, which is just before the vault is opened.
+        struct DamagesDatabase(MockCloudTransport, std::path::PathBuf);
+
+        #[async_trait]
+        impl CloudTransport for DamagesDatabase {
+            async fn upload_blob(
+                &self,
+                local_path: &std::path::Path,
+                remote_path: &str,
+            ) -> Result<(), CloudTransportError> {
+                std::fs::write(&self.1, "damaged").unwrap();
+                self.0.upload_blob(local_path, remote_path).await
+            }
+
+            async fn download_blob(
+                &self,
+                remote_path: &str,
+                local_path: &std::path::Path,
+            ) -> Result<(), CloudTransportError> {
+                self.0.download_blob(remote_path, local_path).await
+            }
+
+            async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+                self.0.delete_for_good(remote_path).await
+            }
+
+            async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+                self.0.move_to_trash(remote_path).await
+            }
+
+            async fn list_blobs(
+                &self,
+                remote_prefix: &str,
+            ) -> Result<Vec<String>, CloudTransportError> {
+                self.0.list_blobs(remote_prefix).await
+            }
+        }
+
+        let temp = temp_dir();
+        let vault_db_path = temp.path().join("vault.db");
+        let session = test_session_manager();
+        let cloud = DamagesDatabase(MockCloudTransport::new(), vault_db_path.clone());
+        let request = CreateVaultRequest {
+            tier: Tier::One,
+            password_bytes: TEST_PASSWORD,
+            target_key_file_path: None,
+            vault_db_path: vault_db_path.clone(),
+            argon2_params: Argon2Params::DEFAULT,
+            chunk_size_bytes: CreateVaultRequest::DEFAULT_CHUNK_SIZE_BYTES,
+            epoch_buffer_enabled: CreateVaultRequest::DEFAULT_EPOCH_BUFFER_ENABLED,
+            vault_name: None,
+            suggested_vault_id: None,
+            primary_destination: None,
+        };
+
+        let result = create_vault(request, &session, &cloud).await;
+
+        assert!(result.is_err());
+        assert!(!vault_db_path.exists());
+        assert!(cloud.list_blobs("").await.unwrap().is_empty());
+        assert_eq!(cloud.0.trash().await, [""; 0]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

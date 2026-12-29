@@ -13,6 +13,9 @@ const TEST_VAULT_PASSWORD = "e2e-test-password-arx-runa-2026";
 const TEST_VAULT_NAME = "e2e-test-vault";
 const LOADING_STATE_VAULT_NAME = "loading-state-test-vault";
 
+// The storage folders of the test vaults.
+const storageRoot = path.join(testDataDirectory ?? os.tmpdir(), "arx-runa-e2e-storage");
+
 /**
  * Dismisses the demo-warning modal that opens on every app launch.
  *
@@ -39,8 +42,20 @@ async function hasVaultCard(browser) {
 }
 
 /**
+ * Chooses a new folder as the storage, in a form that asks for one. Returns the folder.
+ */
+async function chooseStorageFolder(browser) {
+  const folder = path.join(storageRoot, `storage-${Date.now()}`);
+  await (await browser.$('[data-testid="storage-Folder"]')).click();
+  const input = await browser.$('[data-testid="storage-folder"]');
+  await input.waitForExist({ timeout: 5000 });
+  await input.setValue(folder);
+  return folder;
+}
+
+/**
  * Creates a new vault via the UI (Tier 1, password only) and leaves the
- * session unlocked. Expects the VaultPicker to be visible on entry.
+ * session unlocked. Its storage is an empty folder. Expects the VaultPicker to be visible on entry.
  */
 async function createAndUnlockVault(browser) {
   // Wait for the WebView to navigate away from about:blank to tauri://localhost.
@@ -104,6 +119,8 @@ async function createAndUnlockVault(browser) {
   // Switch to Tier 1 (password only) — Tier 2 requires a key file dialog.
   const tierSelect = await browser.$('[data-testid="tier-select"]');
   await tierSelect.selectByAttribute("value", "1");
+
+  await chooseStorageFolder(browser);
 
   // Submit.
   const submitBtn = await browser.$('[data-testid="create-vault-submit"]');
@@ -214,6 +231,7 @@ async function lockVault(browser) {
 
 // Removes everything the e2e tests and run-app.js have created.
 function cleanupTestVaults() {
+  fs.rmSync(storageRoot, { recursive: true, force: true });
   if (testDataDirectory) {
     fs.rmSync(testDataDirectory, { recursive: true, force: true });
     return;
@@ -268,6 +286,7 @@ module.exports = {
   cleanupTestVaults,
   TEST_VAULT_NAME,
   LOADING_STATE_VAULT_NAME,
+  chooseStorageFolder,
   createAndUnlockVault,
   unlockExistingVault,
   lockVault,

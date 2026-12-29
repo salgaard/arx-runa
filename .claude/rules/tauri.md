@@ -24,7 +24,7 @@ paths:
 - `tauri::State<T>` for config — never for keys (mlocked memory)
 - Errors reach the window only as `IpcError`: map them in `ui/error.rs`, not in each command
 - The open database belongs to the session, not to `AppState`: get it with `session_manager.get_metadata_store()`, which returns `Option<Arc<SqlCipherMetadataStore>>` (`None` when the vault is locked)
-- `AppState.cloud_transport` is `Arc<RwLock<Arc<dyn CloudTransport>>>`; `NoOpCloudTransport` default; `RcloneTransport` installed on `authenticate`/`create_vault`, reset by `lock_session` and `delete_vault`, but not by the idle-timeout lock; write lock held only during swap — never across long ops
+- `AppState.cloud_transport` is `Arc<RwLock<Arc<dyn CloudTransport>>>`; `NoOpCloudTransport` default; `RcloneTransport` installed on `authenticate`/`create_vault`, reset by `lock_session` and `delete_vault`, and before another vault is connected, but not by the idle-timeout lock; a command that is useless without a storage gets it with `connected_storage(&state)`, which tells the user how to add one; write lock held only during swap — never across long ops
 - `"device-event"` Tauri event: `{ kind: "mounted" | "unmounted", mountPath: String }` (camelCase serde); emitted from `DeviceMonitor::watch()` via `Builder::setup()` subscriber; `emit` errors logged at `warn!`, don't terminate loop
 - Zero-Trace audit tests: `src-tauri/src/ui/security_audit.rs` `#[cfg(test)] mod security_audit`; `cargo test -p arx-runa-tauri ui::security`; must NOT embed real secret data
 

@@ -9,5 +9,6 @@ mod scenarios_rclone;
 mod scenarios_real_cloud;
 mod scenarios_sharing;
 mod scenarios_simultaneous_sync;
+mod scenarios_storage_choice;
 mod scenarios_sync;
 mod scenarios_two_devices;

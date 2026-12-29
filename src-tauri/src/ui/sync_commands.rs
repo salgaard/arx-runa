@@ -16,8 +16,8 @@ use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::backup::{blob_remote_path, sync_to_destination};
 use crate::storage::cloud::destination_session::{
     BackupSyncMode, DestinationSession, DestinationType, build_session_rclone_conf,
-    destroy_session_rclone_conf, get_primary_destination, list_destination_sessions,
-    set_primary_destination,
+    connection_config, destroy_session_rclone_conf, get_primary_destination,
+    list_destination_sessions, set_primary_destination,
 };
 use crate::storage::cloud::folder_check::{
     check_backup_before_writing, check_folder_before_writing, note_fetched_copy,
@@ -29,17 +29,17 @@ use crate::storage::cloud::pull::{
     complete_pulled_database, discard_pulled_database, pulled_database_path,
     remove_pulled_database, reopen_after_failed_replacement, replace_database,
 };
-use crate::storage::cloud::remote_path::validate_remote_name;
 use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{
     CloudEndpoint, CloudTransport, DestinationSessionPublic, PushReport, RcloneTransport,
-    SyncConfig, SyncError, pull_vault, push_vault,
+    SyncConfig, SyncError, VAULT_HEADER_BLOB_NAME, pull_vault, push_vault,
 };
 use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::metadata_store::MetadataStore;
 use crate::storage::staging::write_owner_only;
 use crate::ui::commands_common::{
-    ProgressChannel, extract_kek, lock_out_sync, rclone_binary_path, require_active_session,
+    ProgressChannel, connected_storage, extract_kek, lock_out_sync, rclone_binary_path,
+    require_active_session,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
@@ -75,7 +75,7 @@ pub(crate) async fn push_active_vault(
         .await
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
     let db = &*db_store;
-    let cloud_transport = state.cloud_transport.read().await.clone();
+    let cloud_transport = connected_storage(state).await?;
 
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let manifest_key = extract_manifest_key(&state.session_manager).await?;
@@ -195,14 +195,7 @@ pub(crate) async fn build_destination_transport(
             .map_err(|e| IpcError::InternalError(format!("staging dir creation failed: {e}")))?;
     }
 
-    let config_blob = match dest.destination_type {
-        DestinationType::LocalPath | DestinationType::ExternalDrive => {
-            validate_remote_name(&dest.rclone_remote_name)
-                .map_err(|e| IpcError::CloudError(e.to_string()))?;
-            format!("[{}]\ntype = local\n", dest.rclone_remote_name)
-        }
-        DestinationType::Cloud => dest.rclone_config_blob.clone(),
-    };
+    let config_blob = connection_config(dest).map_err(|e| IpcError::CloudError(e.to_string()))?;
     write_owner_only(config_path, config_blob.as_bytes())
         .await
         .map_err(IpcError::from)?;
@@ -458,7 +451,7 @@ pub async fn pull_and_reconcile(
     let vault_header = read_current_header(&header_path).await?;
     let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
     let manifest_key = extract_manifest_key(&state.session_manager).await?;
-    let cloud_transport = state.cloud_transport.read().await.clone();
+    let cloud_transport = connected_storage(&state).await?;
     let stored_copy = {
         let operation = state.session_manager.begin_vault_operation(&vault_id);
         let db_store = operation.await?.into_store();
@@ -894,15 +887,12 @@ pub async fn sync_backup(
                 .is_none_or(|id| &d.destination_id == id)
         })
         .filter(|d| {
-            if matches!(
-                d.destination_type,
-                DestinationType::LocalPath | DestinationType::ExternalDrive
-            ) {
+            if d.destination_type == DestinationType::LocalPath {
                 let owned = d.device_id.as_deref() == Some(current_device_id.as_str());
                 if !owned {
                     tracing::debug!(
                         destination_id = %d.destination_id,
-                        "skipping local/external destination — belongs to a different device"
+                        "skipping a folder — belongs to a different device"
                     );
                 }
                 owned
@@ -935,11 +925,7 @@ pub async fn sync_backup(
         .join("mirror-temp")
         .join(uuid::Uuid::new_v4().to_string());
 
-    let app_handle = state
-        .app_handle
-        .get()
-        .ok_or_else(|| IpcError::InternalError("App handle not initialised".into()))?;
-    let binary_path = rclone_binary_path(Some(app_handle));
+    let binary_path = rclone_binary_path(state.app_handle.get());
     let primary_transport = state.cloud_transport.read().await.clone();
 
     let mut total_uploaded: u32 = 0;
@@ -959,8 +945,27 @@ pub async fn sync_backup(
 
     for dest in &backup_dests {
         let config_path = staging_dir.join(format!(".rclone-backup-{}.conf", dest.destination_id));
-        let transport =
-            build_destination_transport(binary_path.clone(), &config_path, dest).await?;
+        let connected = build_destination_transport(binary_path.clone(), &config_path, dest).await;
+        let transport = match connected {
+            Ok(transport) => transport,
+            Err(error) => {
+                tracing::warn!(destination_id = %dest.destination_id, error = %error, "can't connect a backup");
+                let _ = destroy_session_rclone_conf(&config_path).await;
+                // Without this, the backup would be shown as in sync.
+                db.record_backup_failure(VAULT_HEADER_BLOB_NAME, &dest.destination_id)
+                    .await?;
+                first_error.get_or_insert(match error {
+                    // Only the folder or the login can give this one. The others are about this computer.
+                    IpcError::CloudError(_) => IpcError::InvalidInput(format!(
+                        "The backup \"{}\" can't be used any more, because of its folder or its \
+                         login. Delete it on the Destinations page, and add it again.",
+                        dest.label
+                    )),
+                    error => error,
+                });
+                continue;
+            }
+        };
 
         let mirror_mode = dest.backup_mode == Some(BackupSyncMode::Mirror);
         let result = sync_to_destination(

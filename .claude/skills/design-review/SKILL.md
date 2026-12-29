@@ -31,8 +31,9 @@ Until version 1.0, everything may change: the vault format, the files in the clo
 
 In this order:
 
+1. It is optimal, simple, fitting.
 1. It reaches those goals, and solves the whole problem.
-2. It is logical and easy to understand: each problem is solved in one place, and nothing is there without a reason.
+2. It is logical and easy to understand: nothing is there without a reason.
 3. It is hard to use wrong: mistakes are impossible, not just checked for.
 4. It is easy to build on.
 
