@@ -18,5 +18,6 @@ This is useful for anyone trying to understand the reasoning behind the current 
 | [012](012-the-list-of-files-has-a-history.md) | The list of files has a history | 2026-12-27 | Accepted |
 | [013](013-no-file-in-the-cloud-is-overwritten.md) | No file in the cloud is overwritten | 2026-12-27 | Accepted |
 | [014](014-one-open-vault.md) | One open vault, and one way to lock it | 2026-12-29 | Accepted |
+| [015](015-rclone-runs-in-the-background.md) | rclone runs in the background | 2026-12-29 | Accepted, one part needs a trial |
 
 Each record covers: the problem being solved, the decision made, the reasons behind it, and the trade-offs accepted.
