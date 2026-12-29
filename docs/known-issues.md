@@ -40,7 +40,6 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 138` | Trial: does rclone end with the app on macOS and Linux? | | Small |
 | `/fix-issue 127` | No e2e test adds, opens, saves or deletes a file | 68 | Small |
 | `/fix-issue 139` | One rclone for each storage, with the login only in memory | 18, 60, 108 | Large |
 | `/fix-issue 140` | Delete many files at once, and say when a cloud wants the app to wait | 88, 128, 132 | Medium |
@@ -1228,46 +1227,33 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **Suggested fix:** let `encrypt_new_file` refuse what isn't an ordinary file, with an error that names the reason. **How to test:** on Linux, add a pipe made with `mkfifo`. It must fail at once.
 
-### 138. Trial: does rclone end with the app on macOS and Linux?
-
-**Why:** [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md) lets one rclone run for as long as the vault is open. It was only tried on Windows, and only for minutes. If rclone goes on after the app has crashed, it still has the login. Issue 139 needs the answer. The code of the trial is thrown away, and its result goes into the decision.
-
-**What to try:**
-
-1. **Kill the app, on all three systems.** A small test program starts `rclone rcd` and is killed. On Windows, rclone is in a job object. On macOS and Linux, a shell starts it, waits for its input to close, and then stops rclone. `PR_SET_PDEATHSIG` isn't a way on Linux: it goes by the thread that started rclone, and those come and go in the app.
-2. **Hours instead of minutes,** on Windows with Google Drive and OneDrive: upload for more than an hour, so that the login is renewed on the way, and let the computer sleep in between.
-3. If OneDrive wants the app to wait during that, write down the line in rclone's log. Issue 140 needs it.
-
-**The design doesn't work if** rclone still runs five seconds after the app was killed, and no other way stops it on that system. Or if uploads don't go on after sleep, also not with a new connection.
-
-**What the user must do:** push the branch and open a pull request, so that GitHub runs the test on the three systems. And put the computer to sleep once during the upload.
-
 ### 139. One rclone for each storage, with the login only in memory
 
-**What to build:** [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md), rules C1 to C7 and C10. After issue 138.
+**What to build:** [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md), rules C1 to C7, C10 and C12, and the time limit in C8.
 
 **Today:** the vault's storage, each backup, a move to another storage, the check of a new login, a new vault, a fetch, and shares with their receipts each write a login file and start rclone in their own way.
 
 **Steps:**
 
 1. A type for a login, saved as JSON. The code that reads and writes rclone's config format goes, except for a section that the user pastes. Old vaults don't have to work.
-2. The connection: start, port, password, stopping, and the commands. Use `operations/copyfile` for an upload, `--rc-serve` for a download, and `operations/list` and `operations/stat` to look. rclone doesn't try a whole command again in this mode, so the app does that, three times as now. Never log an error with its `input`, because that can be the login.
+2. The connection: start, port, password, stopping, and the commands. Use `operations/copyfile` for an upload, `--rc-serve` for a download, and `operations/list` and `operations/stat` to look. Start rclone with `--rc-server-write-timeout 0`: without it, an upload that takes longer than an hour works but gives an error, and a download is cut off (tested with a shorter limit). rclone doesn't try a whole command again in this mode, so the app does that, three times as now. But it waits longer in between, at least half a minute in total: after a sleep, the internet took 15 seconds to come back, and three quick tries all failed. Never log an error with its `input`, because that can be the login.
+   How rclone ends with the app (C4) worked on all three systems, also when the app was killed while it started eight at once. The code is in the git history: `git show 8ab8bbc:trial/src/main.rs`, the functions `start` and the constant `STOP_WITH_THE_APP`. Don't use `kill_on_drop` on macOS and Linux: it kills the shell, and rclone goes on.
 3. All places use it. The tests with a mock cloud stay as they are, because `CloudTransport` stays.
 4. A sync uploads blobs in groups, looks if they are there, and only then removes the copies on this computer (C6). A blob that isn't there counts as a failed upload, so its list isn't sent. Look again for a few seconds first.
-5. Remove what isn't needed any more: `TemporaryRcloneConfig`, `TemporaryConnection`, the session's `rclone.conf` with its clean-up at a lock and at the start, `ensure_folder`, `SyncConfig`'s time limit, and one of the two ways to download. Also code that nothing uses: `src/cloud_setup.rs`, `cloud_config.rs`, `endpoint.rs`, `setup_s3_provider`, `setup_google_drive`, and the commands `check_cloud_configured`, `configure_cloud`, `recover_from_cloud`, `list_remote` and `migrate_vault`, if the window still doesn't call them.
+5. Remove what isn't needed any more: `TemporaryRcloneConfig`, `TemporaryConnection`, the session's `rclone.conf` with its clean-up at a lock and at the start, `ensure_folder` (the connection does it now, C12), `SyncConfig`'s time limit, and one of the two ways to download. Also code that nothing uses: `src/cloud_setup.rs`, `cloud_config.rs`, `endpoint.rs`, `setup_s3_provider`, `setup_google_drive`, and the commands `check_cloud_configured`, `configure_cloud`, `recover_from_cloud`, `list_remote` and `migrate_vault`, if the window still doesn't call them.
 
 Trash or for good is chosen for each command, as `name,use_trash=false:` for example. Take the options from a table by type of storage, with those of issue 108.
 
 The sign-in may keep its file until issue 141. A new login that is checked already uses the new connection.
 
-**How to test:** no login on the disk during a sync, a backup, a share and a fetch, and rclone is gone after a lock, on all three systems. On a real Google Drive: put the vault's folder in the trash from another connection during a sync. The copies on this computer must stay, and the next sync must send them. Another program without the password must be refused. The tests on the real clouds must pass. Update invariants 7, 10 and 22, `.claude/rules/storage.md` and `sharing.md`, `docs/how-it-works/cloud-sync.md`, the security model and the glossary.
+**How to test:** no login on the disk during a sync, a backup, a share and a fetch, and rclone is gone after a lock, on all three systems. On a real Google Drive: put the vault's folder in the trash from another connection during a sync. The copies on this computer must stay, and the next sync must send them. Four uploads at the same moment into a new folder, with an `fscache/clear` in between: there must be one folder, with all four files in it. Another program without the password must be refused. The tests on the real clouds must pass. Update invariants 7, 10 and 22, `.claude/rules/storage.md` and `sharing.md`, `docs/how-it-works/cloud-sync.md`, the security model and the glossary.
 
 ### 140. Delete many files at once, and say when a cloud wants the app to wait
 
 **What to build:** rule C8 of [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md), and deleting in batches. After issue 139.
 
 - **Deleting:** `CloudTransport` gets one function that deletes many files and says for each one if it worked. It uses rclone's `job/batch`. The queue of a sync, a backup and the deletion of a vault use it, a few hundred at a time, so that the bar moves and a lock loses little. A file that isn't there counts as deleted. What fails stays in the queue.
-- **Waiting:** rclone's log has a line such as "trying again in 120s". It only shows with the detailed log, which also has the login in it, so follow C10. The window says that the cloud wants the app to wait, and for how long.
+- **Waiting:** with the detailed log (`-vv`), rclone 1.76.1 writes this when OneDrive wants the app to wait: `DEBUG : Too many requests. Trying again in 35 seconds.` Look for that line. `pacer: Rate limited, increasing sleep to …` isn't enough, because rclone also writes that when there is no internet. The detailed log can have the login in it, so follow C10. The window says that the cloud wants the app to wait, and for how long.
 - **No time limit for a transfer:** the five minutes in `sync_config.rs` go. They also stop a large list on a slow line, every time. rclone gives up by itself when no data arrives (`--timeout` and `--contimeout`, shorter than their defaults).
 
 **Measured:** 10,000 deletions, calculated from 21 with four at once: 4 minutes on Backblaze B2, 40 on Google Drive and 25 on OneDrive, instead of 3 to 8 hours.
