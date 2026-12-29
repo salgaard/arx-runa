@@ -13,16 +13,15 @@ The goal is the best design for the problem: optimal, simple, and fitting the re
 ## 1. Start
 
 1. Stop if there are uncommitted changes: the user may not have read them yet. Otherwise run `git switch master` and `git pull --ff-only`, so you read the newest list and code.
-2. With numbers, take those and no others. Without, take the first issue in the overview of `docs/known-issues.md` that isn't:
-   - waiting for a review, for another issue, or for a chosen design that will solve it
-   - already fixed on a branch: `git log --all --grep="known issue [0-9]" --not origin/master`
-
-   Add others if they have the same cause or are in the same functions. How many is up to you.
+2. Choose the issues in `docs/known-issues.md`. Its overview is the plan, and its rules are at the top.
+   - **With numbers**, take those and no others. If the plan says that something must come first, or that another step solves them, say so and ask before you go on.
+   - **Without**, take the first step, or the first issue under "Everything else" if no steps are left. If it is already fixed on a branch (`git log --all --grep="known issue [0-9]" --not origin/master`), stop and tell the user to merge that first, because later steps can build on it. Add others if they have the same cause or are in the same functions. How many is up to you.
+   - **A design review** isn't work for this skill. Stop, and tell the user to start `/design-review` with its number.
 3. `git switch -c fix/<short-name>`.
 
 ## 2. Understand the problem
 
-1. Read the issue, everything it names, and the code. Line numbers and code may have moved.
+1. Read the issue, the ones that the plan says it solves, everything they name, and the code. Line numbers and code may have moved.
 2. Show that the problem is real, with a failing test if you can. If it isn't there any more, stop and say so.
 3. List what a solution must survive here: no connection, a drive that is gone, a lock or crash halfway, two actions or devices at once, another system.
 4. Look for open issues with the same cause.
@@ -57,13 +56,13 @@ If you now see a better design, go back to step 3.
 
 ## 6. Review
 
-Run `/code-review`. Fix what is real, important and part of this issue, with a test for each. Everything else goes in `docs/known-issues.md`. The repo is public, so a security hole goes in `.claude/reviews/` instead, as issue 15 describes.
+Run `/code-review`. Fix what is real, important and part of this issue, with a test for each. Everything else goes in `docs/known-issues.md`, by the rules at its top. The repo is public, so those also say where a security hole goes.
 
 Review again if a fix changed how something works, and stop when a review finds nothing important. **Go back to step 3 instead of fixing more** if the same part needs a second correction, or if a third review still finds real problems: the design is probably wrong.
 
 ## 7. Hand over
 
-1. **Known issues:** delete the issue, both the section and the line in the overview. If you did a part, describe what is left. If you learned that another issue has the wrong place, size or "How sure", correct it.
+1. **The plan:** update `docs/known-issues.md` by the rules at its top. Remove what is fixed, give new issues their place, and check if the steps that are left still have the best order.
 2. **Other docs:** correct what the change made wrong, and add a line to `CHANGELOG.md` if users would notice it.
 3. Run all tests once more if any code changed since the last run.
 4. Leave the changes uncommitted, and suggest a commit message. It ends with `Fixes known issue N.` or `Part of known issue N.` for each issue, so the fix can be found by its number.
@@ -74,6 +73,7 @@ Finish with a short report:
 - if you would choose this design again, and its weakest point. Be honest: the user shouldn't have to ask.
 - what you couldn't test
 - which issues you added or moved, and why
+- the command to start next
 
 ## If the issue is a trial
 
