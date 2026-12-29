@@ -39,7 +39,6 @@ describe("Loading states: vault creation", function () {
     );
 
     // Dismiss the demo-warning modal so it doesn't intercept the first click.
-    // No-op if an earlier suite already closed it in this shared session.
     await dismissDemoWarning(browser);
   });
 

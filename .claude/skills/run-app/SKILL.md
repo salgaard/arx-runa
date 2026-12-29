@@ -31,7 +31,7 @@ node src-tauri/tests/e2e/run-app.js <scratchpad>/screenshots <scratchpad>/steps.
 - `button=Upload File` finds a button by its text. For a file in the list, use `//*[text()="one.txt"]`: `*=one.txt` doesn't find it.
 - If a step fails, the output ends with the error, `failed.png` shows the window at that moment, and the exit code is 1. Don't shorten the output with `| tail` or `| grep`: the exit code is then 0, also when a step failed. Write it to a file in the scratchpad and read that.
 - Messages in the corner can cover buttons. `clearMessages(browser)` from `helpers/vault` closes them.
-- `E2E_SKIP_BUILD=1` reuses the last build. Only use it when nothing has changed since the last run of this program or the e2e tests: a plain `cargo build` gives an empty window.
+- `E2E_SKIP_BUILD=1` reuses the last build. Only use it when nothing has changed since the last run of this program or the e2e tests, and never after `cargo test` or `cargo build`: they replace the app with one that has an empty window.
 - File dialogs belong to the operating system and can't be clicked from here. Call `await answerFileDialog("C:\\folder\\arx-runa.key")` before the click that opens one: every dialog then returns that path, or acts as cancelled with `null`. Call it again after `browser.refresh()`. If a change touches the dialog itself, ask the user to try it.
 
 ## Files, syncing and the log

@@ -3,9 +3,8 @@
 // These tests verify the Tauri IPC command returns a valid platform URL and
 // that no <video> element leaks into the DOM when no video is actively playing.
 //
-// Full upload-then-play tests are not feasible here because the file-picker
-// dialog cannot be automated via WebDriver.  Those flows are covered by the
-// unit tests in src/ui/video_stream.rs and src/storage/pipeline/decrypt_file.rs.
+// They don't upload and play a video. The unit tests in src/ui/video_stream.rs and
+// src/storage/pipeline/decrypt_file.rs cover the backend of that.
 
 const assert = require("assert");
 const { createAndUnlockVault } = require("../helpers/vault");

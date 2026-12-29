@@ -322,6 +322,9 @@ cd src-tauri/tests/e2e && npm test
 # Skip the build if you already ran `cargo tauri build --debug --no-bundle`:
 E2E_SKIP_BUILD=1 npm test             # bash
 $env:E2E_SKIP_BUILD=1; npm test       # PowerShell
+
+# Only one file:
+npm test -- --spec specs/storage_choice.spec.js
 ```
 
 Tests stay away from your own vaults:
@@ -330,7 +333,7 @@ Tests stay away from your own vaults:
 - The e2e tests and `run-app.js` set `ARX_RUNA_DATA_DIR` to `target/e2e-data`, and delete that folder before and after each run. You can set the variable yourself to try something in a debug build without touching your vaults.
 - Release builds ignore the variable. With `E2E_RELEASE=1`, the tests therefore use the app's real folder, and only remove the vaults with the tests' own names.
 
-> **Important:** Only `cargo tauri build` puts the frontend inside the app. After a plain `cargo build` or the VS Code debug build (F5), the window stays blank, so don't use `E2E_SKIP_BUILD=1` with those.
+> **Important:** Only `cargo tauri build` puts the frontend inside the app. After `cargo test`, a plain `cargo build` or the VS Code debug build (F5), the window stays blank, so don't use `E2E_SKIP_BUILD=1` with those.
 
 The tests take ~30–60 seconds once the app is built; the app window will open and close automatically.
 
@@ -457,14 +460,15 @@ Other profiles in `.vscode/launch.json`:
 You start these yourself:
 
 - `/release` publishes a new version, from the checks to the installers. `/release check` only runs the checks.
-- `/fix-issue <number>` fixes an issue from [Known Issues](../known-issues.md), from a failing test to a fix. Without a number, it picks the most important one, and adds small ones that belong with it if there is room in the session. The changes are left uncommitted, so you can read them before you commit, push and open the pull request yourself.
+- `/fix-issue <number>` fixes an issue from [Known Issues](../known-issues.md), and lets you choose the design before it builds anything. Without a number, it picks the most important one, and can add others that belong with it. The changes are left uncommitted, so you can read them before you commit, push and open the pull request yourself.
 - `/design-review` compares the design of the whole app with the best one Claude can think of, and lets you choose. `/design-review <number>` does the same for one area in depth. It changes nothing before you have chosen.
 - `/interactive-design` and `/interactive-research` work through a design or a topic together with you.
 
 Claude can also use these on its own:
 
 - `/run-app` opens the app with a test vault and takes screenshots.
-- `/add-scenario-test` writes a test for a whole flow in the backend.
+- `/add-scenario-test` writes a test for a whole flow in the backend, with a mock or a real cloud.
+- `/add-e2e-test` writes a test that uses the built app through its window.
 
 ### rust-analyzer (LSP)
 

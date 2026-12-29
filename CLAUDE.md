@@ -33,7 +33,7 @@ Run from the repo root. Without `--workspace`, cargo skips the whole backend (`s
 - Test on the real clouds (about a minute, needs the logins from `docs/guides/development.md`): `cargo test -p arx-runa-tauri real_cloud -- --ignored`
 - Lint: `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - Format: `cargo fmt --all`
-- e2e (Windows and Linux): `npm test` in `src-tauri/tests/e2e`. It builds the app first; `E2E_SKIP_BUILD=1` reuses the last build. Setup: `docs/guides/development.md`.
+- e2e (Windows and Linux): `npm test` in `src-tauri/tests/e2e`. It builds the app first; `E2E_SKIP_BUILD=1` reuses the last build, but never after `cargo test` or `cargo build`: they leave an app with an empty window. Setup: `docs/guides/development.md`.
 
 ## Lookup
 - Library APIs → context7
