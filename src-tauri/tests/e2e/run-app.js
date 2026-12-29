@@ -18,7 +18,12 @@ const path = require("path");
 const { spawn } = require("child_process");
 const { remote } = require("webdriverio");
 const { application, tauriDriverBin, buildApp } = require("./helpers/app");
-const { cleanupTestVaults, createAndUnlockVault, dismissDemoWarning } = require("./helpers/vault");
+const {
+  answerFileDialog,
+  cleanupTestVaults,
+  createAndUnlockVault,
+  dismissDemoWarning,
+} = require("./helpers/vault");
 
 // Not the ports the e2e tests use, so the two don't collide.
 const DRIVER_PORT = 4454;
@@ -77,13 +82,6 @@ async function main() {
     // Lists load after the page is shown.
     await browser.pause(700);
   };
-  // The operating system's dialogs can't be clicked from here, so they are replaced in the window.
-  const answerFileDialog = async (chosenPath) => {
-    await browser.execute((answer) => {
-      const choose = async () => answer;
-      window.__TAURI_PLUGIN_DIALOG__ = { ...window.__TAURI_PLUGIN_DIALOG__, open: choose, save: choose };
-    }, chosenPath);
-  };
 
   try {
     await waitForPort(DRIVER_PORT);
@@ -104,7 +102,12 @@ async function main() {
 
     if (steps) {
       try {
-        await steps({ browser, screenshot, openPage, answerFileDialog });
+        await steps({
+          browser,
+          screenshot,
+          openPage,
+          answerFileDialog: (chosenPath) => answerFileDialog(browser, chosenPath),
+        });
       } catch (error) {
         await screenshot("failed");
         throw error;

@@ -20,15 +20,16 @@ By starting this skill, the user has approved the push, the pull request, the me
 ## 1. Check that it's ready
 
 1. `git fetch --tags`. Nothing may be uncommitted. The release contains `origin/master` plus the commits on the current branch.
-2. List the commits and the diff since the last tag. Stop if something looks unfinished, or if nothing has changed for users (only docs, tests, CI or Claude files).
-3. Run in the repo root, and stop at the first failure:
+2. Read "Before a release" in `docs/known-issues.md`. Stop if something there isn't done, and say what.
+3. List the commits and the diff since the last tag. Stop if something looks unfinished, or if nothing has changed for users (only docs, tests, CI or Claude files).
+4. Run in the repo root, and stop at the first failure:
    - `cargo fmt --all -- --check`
    - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
    - `cargo test --workspace --all-targets --all-features`
    - `npm test` in `src-tauri/tests/e2e`
    - `cargo test -p arx-runa-tauri real_cloud -- --ignored`. If it only fails because a login isn't set, go on, and say at the end that the real clouds weren't tested.
-4. No test covers the window for key files, recovery phrases or file dialogs. If the changes touch one of them, stop and ask the user to try it, with the matching points from `docs/notes/pre-release-checklist.md`.
-5. If the vault format or database schema changed, a test must show that a vault from the last version still opens.
+5. No test covers the window for key files, recovery phrases or file dialogs. If the changes touch one of them, stop and ask the user to try it, with the matching points from `docs/notes/pre-release-checklist.md`.
+6. If the vault format or database schema changed, a test must show that a vault from the last version still opens.
 
 ## 2. Version and website
 

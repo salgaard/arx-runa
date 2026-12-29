@@ -1,8 +1,6 @@
-// Shared helpers for creating, unlocking, and locking a vault via the UI.
+// Shared helpers for using the app through its window, for the e2e tests and run-app.js.
 //
-// Vault creation always uses Tier 1 (password only) to avoid the key-file
-// file-picker dialog, which cannot be automated via WebDriver. In run-app.js,
-// `answerFileDialog` stands in for it.
+// The test vault is always Tier 1 (password only), so creating it needs no file dialog.
 
 const fs = require("fs");
 const os = require("os");
@@ -19,10 +17,8 @@ const storageRoot = path.join(testDataDirectory ?? os.tmpdir(), "arx-runa-e2e-st
 /**
  * Dismisses the demo-warning modal that opens on every app launch.
  *
- * The modal owns a RAM-only signal, so it only appears once per app launch
- * (the whole suite shares a single tauri-driver session). Its z-50 overlay
- * intercepts clicks until dismissed. This is a no-op for later suites in the
- * same session, once the modal has already been closed.
+ * It covers the window until it is dismissed. Every spec file launches the app again, so each one
+ * meets it. Does nothing if it was already closed in this launch.
  */
 async function dismissDemoWarning(browser) {
   const dismiss = await browser.$('[data-testid="demo-warning-dismiss"]');
@@ -163,6 +159,19 @@ async function clearMessages(browser) {
 }
 
 /**
+ * Lets every file dialog return `chosenPath` from now on, or act as cancelled with `null`.
+ *
+ * The dialogs belong to the operating system and can't be clicked from here, so they are replaced in
+ * the window. `browser.refresh()` brings the real ones back.
+ */
+async function answerFileDialog(browser, chosenPath) {
+  await browser.execute((answer) => {
+    const choose = async () => answer;
+    window.__TAURI_PLUGIN_DIALOG__ = { ...window.__TAURI_PLUGIN_DIALOG__, open: choose, save: choose };
+  }, chosenPath);
+}
+
+/**
  * Clicks the test vault's card in the picker, which opens the password form.
  */
 async function openTestVault(browser) {
@@ -294,4 +303,5 @@ module.exports = {
   hasVaultCard,
   openTestVault,
   clearMessages,
+  answerFileDialog,
 };
