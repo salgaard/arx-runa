@@ -134,8 +134,6 @@ pub struct PrefetchVideoRequest {
 pub struct AddDestinationRequest {
     /// The name that the user gives the backup.
     pub name: String,
-    /// `"mirror"` or `"accumulating"`.
-    pub backup_mode: String,
     /// Where the backup is stored.
     pub storage: ChosenStorage,
 }

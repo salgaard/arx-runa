@@ -11,7 +11,7 @@ use crate::auth::session::VaultOperation;
 use crate::storage::cloud::backup::count_files_missing_from_backup;
 use crate::storage::cloud::chosen_storage::{ChosenStorage, StorageUse};
 use crate::storage::cloud::destination_session::{
-    BackupSyncMode, DestinationSession, TemporaryRcloneConfig, create_session_rclone_dir,
+    DestinationSession, TemporaryRcloneConfig, create_session_rclone_dir,
     delete_destination_session, destroy_session_rclone_conf, get_primary_destination,
     insert_destination_session, list_destination_sessions, rclone_type_of,
     set_primary_destination as set_primary_destination_in_db, update_destination_login,
@@ -71,7 +71,6 @@ fn destination_entry(session: &DestinationSession) -> DestinationEntry {
         rclone_type,
         bucket: session.bucket.clone(),
         is_primary: session.is_primary,
-        backup_mode: session.backup_mode.clone(),
         uses_shared_google_login: uses_shared_google_login(&session.rclone_config_blob),
     }
 }
@@ -82,7 +81,6 @@ fn destination_entry(session: &DestinationSession) -> DestinationEntry {
 #[tauri::command]
 pub async fn add_destination(
     name: String,
-    backup_mode: BackupSyncMode,
     storage: ChosenStorage,
     state: State<'_, AppState>,
 ) -> Result<DestinationEntry, IpcError> {
@@ -90,10 +88,7 @@ pub async fn add_destination(
     require_active_session(&state).await?;
 
     let session = storage
-        .into_destination(StorageUse::NewBackup {
-            name,
-            mode: backup_mode,
-        })
+        .into_destination(StorageUse::NewBackup { name })
         .await?;
 
     let db_store = state

@@ -28,7 +28,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 **The order of the steps:** first what a later step needs, and what can still change a later step, such as a trial or a design review. So nothing is built twice. After that, the most important first.
 
-**A new issue** gets the next number, which is **130**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
+**A new issue** gets the next number, which is **133**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
 
 **When an issue is fixed**, delete its text and its place in the overview in the same pull request. Leave the other numbers as they are. If something is left, change the text to describe that. When a step is done, do the same for the issues in its third column: the ones that aren't solved get a place of their own.
 
@@ -40,13 +40,12 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 99` | Files in a backup that keeps deleted files can't be opened |  | Medium |
 | `/design-review 119` | The open vault | 41, 58, 59, 66, 70, 73, 111, 113, 125 | Review |
-| `/design-review 120` | The cloud connections | 18, 57, 60, 88, 128, part of 15 | Review |
+| `/design-review 120` | The cloud connections | 18, 57, 60, 88, 128, 132, part of 15 | Review |
 | `/fix-issue 127` | No e2e test adds, opens, saves or deletes a file | 68 | Small |
 | `/fix-issue 94` | A vault key of its own, in keyrings that are never overwritten | 4, 22, 38, 45, 49, 67, 72, 80, 105, 107, 112, 118, 123 | Large |
 | `/design-review 121` | Sharing, and if Backblaze B2 stays | 19, 20, 64, 65, 98, 109, 114, part of 15 | Review |
-| `/fix-issue 95` | Lists of files that are never overwritten, and one way to merge them. In three parts | 2, 5, 23, 52, 54, 71, 84, 85, 87 | Large |
+| `/fix-issue 95` | Lists of files that are never overwritten, and one way to merge them. In three parts | 2, 5, 23, 52, 54, 71, 84, 85, 87, 130 | Large |
 
 ### Before a release
 
@@ -57,6 +56,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
+| 131 | The same storage can be in a vault twice, and a sync can then delete new files of another device | Read | Small |
 | 122 | A password change refuses a second recovery phrase | Tested | Small |
 | 101 | A vault with a damaged database can't be fetched again | Read | Small |
 | 15 | Some points that aren't described here | Read | Large |
@@ -352,7 +352,7 @@ They have automatic tests with a simulated cloud, but nobody has tried them on a
 
 **Why:** `post_recovery_setup` (`src-tauri/src/ui/auth_commands.rs`) only saves the chosen storage if the fetched database has no primary destination, and it normally has one.
 
-**Until it's fixed:** add the storage under destinations and make it the primary one.
+**Until it's fixed:** if the storage is already under destinations, make that one the primary. Otherwise add it first. Never add one that is already there: see issue 131.
 
 **Suggested fix:** compare the chosen storage with the saved one. If they differ, ask which one to use from now on.
 
@@ -726,7 +726,7 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 
 **What happens today:** all devices share one list, and each sync replaces it. So "Pull & Sync" has to exchange the whole database, and loses what it doesn't know about (issues 5, 23, 52, 54, 71, 84, 85 and 87).
 
-**What to build:** the parts "Lists and blobs" and "Merging" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules L1 to L12 and M1 to M9, and F1 to F3 for the lists in backups. Issues 94 and 99 must be done first. Build it in this order, with `/fix-issue 95` for each part. Each part works on its own:
+**What to build:** the parts "Lists and blobs" and "Merging" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules L1 to L12 and M1 to M9, and F1 to F3 for the lists in backups. Issue 94 must be done first. Build it in this order, with `/fix-issue 95` for each part. Each part works on its own:
 
 1. **Versions and merging in the database:** a version for each field, marks for deleted files and revoked shares, and one function that merges rows into any table. "Pull & Sync" uses it instead of exchanging the database.
 2. **Lists with new names:** the sync reads all, merges, writes one and removes the others, with the part that issue 94 built for keyrings. Don't build it a second time. A list then never has files that still wait for upload (L2), so a fetch no longer needs `add_waiting_blobs` (`fetched_vault.rs`) and `take_over_newer_files` (`recover_with_phrase.rs`). "Pull & Sync", the checks for conflicts and the history from Decision-012 go away.
@@ -737,21 +737,11 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
    - Keep the list small: file keys without a second encryption, and folders as numbers. A list of 100,000 files then has 26 MB.
    - Merge the folders before the files. SQLite otherwise looks through all files for each folder, because `parent_id` has no index.
    - An empty or incomplete list counts as damaged (L4), and one that is gone before the download is left out. Both are normal, and not an error.
-3. **Backups** (L11 and F1 to F3): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again.
+3. **Backups** (L11 and F1 to F3): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again. If such a backup already has a list, merge it before anything is deleted there (issue 130).
 
 **How to test:** a scenario test for each of the rules L1 to L12 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. For L12, let a blob never show up in the mock cloud: its copy must stay on the device, and it must be sent again. For M5, pack two files together and delete one on each device. After the first deletion the other file must still open, and after both devices have synced, the key must be gone. For F1, sync a file to the vault's storage and let its upload to the backup fail: the list in the backup must not have the file. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. The mock cloud must also do what the trial found: a new file is empty at first, and a listed file is gone before the download. Update the invariants 10 and 20 and `.claude/rules`.
 
 **By hand, after the last part:** the user changes things on two real devices while both are offline, and then syncs both.
-
-### 99. Files in a backup that keeps deleted files can't be opened
-
-**What happens:** a backup in the mode "Accumulating — retain deleted files" keeps the encrypted contents of files that you delete. But each backup also gets the newest list of files, and a deleted file isn't on that any more. The list had the only key to it. So the contents are kept, but nobody can open them, and the app doesn't say so. `docs/use-cases/use-case-5-multi-destination-backup.md` says that such a file can be restored by hand.
-
-**Why:** `sync_backup` (`src-tauri/src/ui/sync_commands.rs`) sends the same list to both kinds of backup, and deleting a file removes its key from the database.
-
-**Suggested fix:** remove the mode (chosen on 27 December 2026). Rule M5 of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md) makes sure that the key of a deleted file is gone, so the mode can't do what it promises. All backups then work like "Mirror", so the choice disappears from the window, the database and `docs/use-cases`. A backup that had the mode loses the contents of deleted files at its next sync. Nobody could open them.
-
-**How to test:** delete a file and sync a backup: its blobs must be gone there too. A vault with a backup in the old mode must still open and sync.
 
 ### 101. A vault with a damaged database can't be fetched again
 
@@ -1139,6 +1129,44 @@ It doesn't wait for issue 94, because it is small, and somebody can lose their o
 **Suggested fix:** at the end of each test, delete its own folder `ci-…` for good, with `rclone purge`. The old folders can be deleted by hand.
 
 **How to test:** run the tests on the real clouds, and look into `arx-runa-test` afterwards.
+
+### 130. A device with an older list of files can clean up too much in a backup
+
+**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). Then only one device updates each backup (L11). A backup that is added again on another device can already have a list, so that one must be merged first.
+
+**What happens:** a backup in the cloud can be updated by all devices. Each one replaces the list there with its own, and deletes the contents of all files that aren't on it. Normally that is right, because a sync with the vault's storage comes first, and it stops if the list there is newer. But that storage can be gone. If you then fetch the vault from an older copy and sync, the newer files are deleted from the backup. On Google Drive, OneDrive and Backblaze B2 their contents are in the trash for 30 days, but on S3 they are gone at once. A device that still has the newer list can then no longer open those files.
+
+**Why:** `check_backup_before_writing` (`src-tauri/src/storage/cloud/folder_check.rs`) only compares the keys. It doesn't look if the list in the backup is newer, as `check_folder_before_writing` does for the vault's storage.
+
+**Until it's fixed:** if the storage of your vault is lost, fetch the vault from the backup that was synced last, or go on with the device that was synced last.
+
+**How to test:** sync a file from the first device to a backup. Then sync the backup from a second device that doesn't know the file, with an empty storage. The file must still be in the backup.
+
+### 131. The same storage can be in a vault twice, and a sync can then delete new files of another device
+
+**What happens:** nothing stops you from adding a storage that the vault already has. If one of the two is the primary, each sync also treats that folder as a backup, and deletes what isn't on this device's list. If another device is uploading files at that moment, its list isn't there yet, so the new files are deleted. That device has already removed its own copies, so the files are on the list but can't be opened. On S3 and in folders they are gone for good.
+
+It is easy to get there: you lose the storage, fetch the vault from a backup, and add that backup's storage again to make it the primary (issue 52).
+
+**Why:** `add_destination` (`src-tauri/src/ui/destination_commands.rs`) doesn't compare the new storage with the others, and `sync_backup` (`src-tauri/src/ui/sync_commands.rs`) only leaves out the one that is marked as primary.
+
+**Until it's fixed:** look at the Destinations page. If a storage is there twice, delete the one that isn't the primary. That only removes it from the list, not the files.
+
+**Suggested fix:** let `sync_backup` skip a folder that is also the primary one. The logins can differ, so don't compare those. The list in the folder shows it: each upload is encrypted differently, so if a backup has exactly the list that this device just sent to the primary (`last_seen_manifest`), it is the same folder. Then tell the user to delete the second one. Also refuse to add a folder on this computer, or a bucket, that is already there.
+
+**How to test:** add the storage of a vault as a backup too. Put a blob there that isn't on the list yet, and sync. The blob must stay.
+
+### 132. Deleting many files from the cloud takes very long
+
+**Don't fix this on its own:** the review of the cloud connections (issue 120) decides how the app uses rclone.
+
+**What happens:** if you delete a large file or many files, the next sync can take very long, and the bar doesn't move. A file of 4 GB has about 1000 blobs. Until the sync is done, you can't change the password or the primary storage. If you close the app, the next sync goes on where it stopped.
+
+**Why:** the app starts rclone once for each blob, one after another (`drain_pending_deletions` in `src-tauri/src/storage/cloud/sync.rs` and `delete_removed_blobs` in `src-tauri/src/storage/cloud/backup.rs`). Each start costs 1 to 4 seconds. It is worst for a backup that had the mode "Accumulating" in version 0.1.10 or older, because its first sync has to delete everything that was ever deleted from the vault.
+
+**Suggested fix:** give rclone a list of all blobs at once (`rclone delete --files-from`), and show the progress. Don't only add a time limit: then a backup on a slow cloud can grow faster than it is cleaned up.
+
+**How to test:** delete a file with many blobs and sync. rclone must be started only a few times.
 
 ## Ideas for later
 

@@ -43,35 +43,6 @@ impl DestinationType {
     }
 }
 
-/// Backup policy persisted in `destination_sessions.backup_mode`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum BackupSyncMode {
-    Mirror,
-    Accumulating,
-}
-
-impl BackupSyncMode {
-    fn as_sql_tag(&self) -> &'static str {
-        match self {
-            Self::Mirror => "mirror",
-            Self::Accumulating => "accumulating",
-        }
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn from_optional_sql_tag(tag: Option<String>) -> Result<Option<Self>, StorageError> {
-        match tag.as_deref() {
-            Some("mirror") => Ok(Some(Self::Mirror)),
-            Some("accumulating") => Ok(Some(Self::Accumulating)),
-            Some(other) => Err(StorageError::Database(format!(
-                "invalid backup_mode tag: {other}"
-            ))),
-            None => Ok(None),
-        }
-    }
-}
-
 /// Session-scoped destination configuration.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DestinationSession {
@@ -83,7 +54,6 @@ pub struct DestinationSession {
     pub bucket: String,
     pub path_prefix: String,
     pub is_primary: bool,
-    pub backup_mode: Option<BackupSyncMode>,
     /// The device that has this folder, because backups to it only run there. `None` for a cloud, and
     /// for the primary folder of a vault from version 0.1.10 or older.
     pub device_id: Option<String>,
@@ -129,7 +99,6 @@ impl std::fmt::Debug for DestinationSession {
             .field("bucket", &self.bucket)
             .field("path_prefix", &self.path_prefix)
             .field("is_primary", &self.is_primary)
-            .field("backup_mode", &self.backup_mode)
             .field("device_id", &self.device_id)
             .finish()
     }
@@ -145,7 +114,6 @@ pub struct DestinationSessionPublic {
     pub bucket: String,
     pub path_prefix: String,
     pub is_primary: bool,
-    pub backup_mode: Option<BackupSyncMode>,
 }
 
 impl From<&DestinationSession> for DestinationSessionPublic {
@@ -158,7 +126,6 @@ impl From<&DestinationSession> for DestinationSessionPublic {
             bucket: value.bucket.clone(),
             path_prefix: value.path_prefix.clone(),
             is_primary: value.is_primary,
-            backup_mode: value.backup_mode.clone(),
         }
     }
 }
@@ -185,11 +152,6 @@ pub async fn insert_destination_session(
             session.bucket,
             session.path_prefix,
             session.is_primary,
-            session
-                .backup_mode
-                .as_ref()
-                .map(BackupSyncMode::as_sql_tag)
-                .map(str::to_owned),
             session.device_id,
         )
         .await
@@ -398,7 +360,6 @@ fn destination_session_from_row(
     row: DestinationSessionRow,
 ) -> Result<DestinationSession, StorageError> {
     let destination_type = DestinationType::from_sql_tag(&row.destination_type)?;
-    let backup_mode = BackupSyncMode::from_optional_sql_tag(row.backup_mode)?;
     Ok(DestinationSession {
         destination_id: row.destination_id,
         label: row.label,
@@ -408,7 +369,6 @@ fn destination_session_from_row(
         bucket: row.bucket,
         path_prefix: row.path_prefix,
         is_primary: row.is_primary,
-        backup_mode,
         device_id: row.device_id,
     })
 }
@@ -483,10 +443,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        BackupSyncMode, DestinationSession, DestinationType, TemporaryRcloneConfig,
-        build_session_rclone_conf, delete_destination_session, destroy_session_rclone_conf,
-        get_primary_destination, insert_destination_session, list_destination_sessions,
-        update_destination_login,
+        DestinationSession, DestinationType, TemporaryRcloneConfig, build_session_rclone_conf,
+        delete_destination_session, destroy_session_rclone_conf, get_primary_destination,
+        insert_destination_session, list_destination_sessions, update_destination_login,
     };
     use crate::storage::error::StorageError;
     use crate::storage::sqlcipher::SqlCipherMetadataStore;
@@ -501,7 +460,6 @@ mod tests {
             bucket: "bucket".to_owned(),
             path_prefix: "vault".to_owned(),
             is_primary,
-            backup_mode: Some(BackupSyncMode::Mirror),
             device_id: None,
         }
     }
@@ -532,7 +490,7 @@ mod tests {
             .expect("list should succeed");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].destination_id, "one");
-        assert_eq!(sessions[0].backup_mode, Some(BackupSyncMode::Mirror));
+        assert!(sessions[0].is_primary);
     }
 
     #[tokio::test]
@@ -569,18 +527,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_destination_session_type_and_backup_mode_tags_round_trip() {
+    async fn test_destination_session_type_tag_round_trip() {
         let (_directory, _db_path, store) = create_store().await;
         let mut session = sample_session("two", false);
         session.destination_type = DestinationType::LocalPath;
-        session.backup_mode = Some(BackupSyncMode::Accumulating);
         insert_destination_session(&store, &session)
             .await
             .expect("insert should succeed");
 
         let sessions = list_destination_sessions(&store).await.unwrap();
         assert_eq!(sessions[0].destination_type, DestinationType::LocalPath);
-        assert_eq!(sessions[0].backup_mode, Some(BackupSyncMode::Accumulating));
+        assert!(!sessions[0].is_primary);
     }
 
     #[test]
@@ -722,7 +679,6 @@ mod tests {
                 "bucket".to_owned(),
                 "vault".to_owned(),
                 false,
-                None,
                 None,
             )
             .await

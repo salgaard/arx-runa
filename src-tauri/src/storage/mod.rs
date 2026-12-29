@@ -21,15 +21,15 @@ pub mod vault_ops;
 pub mod mock;
 
 pub use cloud::{
-    BackupSyncMode, DestinationSessionPublic, DestinationType, GoogleDriveRuntimePaths,
-    GoogleDriveSetupRequest, GoogleDriveSetupResult, OpenerLike, RcloneTransport, S3SetupRequest,
-    SyncConfig, setup_google_drive, setup_s3_provider,
-};
-pub use cloud::{
     CloudDeletionReport, PullReport, PushReport, SyncConflict, SyncError, delete_vault_from_cloud,
     pull_vault, push_vault,
 };
 pub use cloud::{CloudEndpoint, CloudTransport, CloudTransportError};
+pub use cloud::{
+    DestinationSessionPublic, DestinationType, GoogleDriveRuntimePaths, GoogleDriveSetupRequest,
+    GoogleDriveSetupResult, OpenerLike, RcloneTransport, S3SetupRequest, SyncConfig,
+    setup_google_drive, setup_s3_provider,
+};
 pub use error::StorageError;
 pub use metadata_store::MetadataStore;
 pub use pipeline::{decrypt_file, encrypt_file};

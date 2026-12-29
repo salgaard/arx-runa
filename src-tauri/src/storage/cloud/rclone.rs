@@ -800,7 +800,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
-    use crate::storage::cloud::{BackupSyncMode, DestinationSessionPublic, DestinationType};
+    use crate::storage::cloud::{DestinationSessionPublic, DestinationType};
     use crate::tests::bundled_rclone::bundled_rclone;
     use tokio::sync::Mutex;
 
@@ -856,7 +856,6 @@ mod tests {
             bucket: "bucket".to_owned(),
             path_prefix: "vault".to_owned(),
             is_primary: true,
-            backup_mode: Some(BackupSyncMode::Mirror),
         }
     }
 

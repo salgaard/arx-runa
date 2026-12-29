@@ -17,11 +17,12 @@ use crate::storage::error::StorageError;
 use crate::storage::list_history::{ListHistory, add_sync, read_list_history};
 use crate::storage::metadata_store::MetadataStore;
 use crate::storage::schema::{
-    apply_backup_v5_migration, apply_canonical_schema, apply_device_id_v7_migration,
-    apply_epoch_v2_migration, apply_file_shares_v10_migration, apply_gdrive_sharing_v8_migration,
-    apply_list_history_v11_migration, apply_pending_backup_v6_migration,
-    apply_shares_cascade_v9_migration, apply_sharing_v3_migration, apply_sharing_v4_migration,
-    seed_manifest_meta, validate_manifest_meta, validate_schema_integrity, verify_sqlcipher_key,
+    apply_backup_mode_v12_migration, apply_backup_v5_migration, apply_canonical_schema,
+    apply_device_id_v7_migration, apply_epoch_v2_migration, apply_file_shares_v10_migration,
+    apply_gdrive_sharing_v8_migration, apply_list_history_v11_migration,
+    apply_pending_backup_v6_migration, apply_shares_cascade_v9_migration,
+    apply_sharing_v3_migration, apply_sharing_v4_migration, seed_manifest_meta,
+    validate_manifest_meta, validate_schema_integrity, verify_sqlcipher_key,
 };
 use crate::storage::types::{
     ChunkRecord, EpochBlobRecord, EpochBufferEntry, Node, NodeId, NodeType, SyncChunkRecord,
@@ -59,7 +60,6 @@ pub(crate) struct DestinationSessionRow {
     pub bucket: String,
     pub path_prefix: String,
     pub is_primary: bool,
-    pub backup_mode: Option<String>,
     pub device_id: Option<String>,
 }
 
@@ -80,6 +80,7 @@ impl SqlCipherMetadataStore {
             apply_shares_cascade_v9_migration(&conn)?;
             apply_file_shares_v10_migration(&conn)?;
             apply_list_history_v11_migration(&conn)?;
+            apply_backup_mode_v12_migration(&conn)?;
             validate_schema_integrity(&conn)?;
             validate_manifest_meta(&conn)?;
             Ok(conn)
@@ -116,6 +117,7 @@ impl SqlCipherMetadataStore {
             apply_shares_cascade_v9_migration(&conn)?;
             apply_file_shares_v10_migration(&conn)?;
             apply_list_history_v11_migration(&conn)?;
+            apply_backup_mode_v12_migration(&conn)?;
             validate_schema_integrity(&conn)?;
             validate_manifest_meta(&conn)?;
             validate_create_immutable_meta_matches(
@@ -416,7 +418,6 @@ impl SqlCipherMetadataStore {
         bucket: String,
         path_prefix: String,
         is_primary: bool,
-        backup_mode: Option<String>,
         device_id: Option<String>,
     ) -> Result<(), StorageError> {
         let created_at = unix_timestamp_now()?;
@@ -443,8 +444,8 @@ impl SqlCipherMetadataStore {
             tx.execute(
                 "INSERT INTO destination_sessions (
                     destination_id, label, destination_type, rclone_remote_name, rclone_config_blob,
-                    bucket, path_prefix, is_primary, backup_mode, created_at, device_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    bucket, path_prefix, is_primary, created_at, device_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     destination_id,
                     label,
@@ -454,7 +455,6 @@ impl SqlCipherMetadataStore {
                     bucket,
                     path_prefix,
                     if is_primary { 1 } else { 0 },
-                    backup_mode,
                     created_at,
                     device_id,
                 ],
@@ -478,8 +478,7 @@ impl SqlCipherMetadataStore {
             let mut statement = conn
                 .prepare(
                     "SELECT destination_id, label, destination_type, rclone_remote_name,
-                            rclone_config_blob, bucket, path_prefix, is_primary, backup_mode,
-                            device_id
+                            rclone_config_blob, bucket, path_prefix, is_primary, device_id
                      FROM destination_sessions
                      ORDER BY created_at ASC, destination_id ASC",
                 )
@@ -495,8 +494,7 @@ impl SqlCipherMetadataStore {
                         bucket: row.get(5)?,
                         path_prefix: row.get(6)?,
                         is_primary: row.get::<_, i64>(7)? == 1,
-                        backup_mode: row.get(8)?,
-                        device_id: row.get(9)?,
+                        device_id: row.get(8)?,
                     })
                 })
                 .map_err(StorageError::from_rusqlite)?;
@@ -520,8 +518,7 @@ impl SqlCipherMetadataStore {
         self.with_connection_blocking(move |conn| {
             conn.query_row(
                 "SELECT destination_id, label, destination_type, rclone_remote_name,
-                        rclone_config_blob, bucket, path_prefix, is_primary, backup_mode,
-                        device_id
+                        rclone_config_blob, bucket, path_prefix, is_primary, device_id
                  FROM destination_sessions
                  WHERE is_primary = 1
                  LIMIT 1",
@@ -536,8 +533,7 @@ impl SqlCipherMetadataStore {
                         bucket: row.get(5)?,
                         path_prefix: row.get(6)?,
                         is_primary: row.get::<_, i64>(7)? == 1,
-                        backup_mode: row.get(8)?,
-                        device_id: row.get(9)?,
+                        device_id: row.get(8)?,
                     })
                 },
             )
@@ -616,11 +612,6 @@ impl SqlCipherMetadataStore {
             if is_same_storage {
                 return Ok(());
             }
-            tx.execute(
-                "UPDATE destination_sessions SET backup_mode = 'mirror' WHERE is_primary = 1 AND backup_mode IS NULL",
-                [],
-            )
-            .map_err(StorageError::from_rusqlite)?;
             tx.execute("UPDATE destination_sessions SET is_primary = 0", [])
                 .map_err(StorageError::from_rusqlite)?;
             let rows_changed = tx
@@ -784,7 +775,7 @@ impl SqlCipherMetadataStore {
         .await
     }
 
-    /// Enqueues multiple blobs for backup to a mirror destination in a single transaction.
+    /// Enqueues multiple blobs for a backup in a single transaction.
     ///
     /// Silently ignores duplicates (idempotent).
     pub(crate) async fn bulk_insert_pending_backup(
@@ -835,7 +826,7 @@ impl SqlCipherMetadataStore {
         .await
     }
 
-    /// Removes a pending backup record after a successful mirror upload.
+    /// Removes a pending backup record after a successful upload.
     pub(crate) async fn clear_pending_backup(
         &self,
         blob_name: &str,

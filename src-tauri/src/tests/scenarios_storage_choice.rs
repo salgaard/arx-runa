@@ -11,7 +11,6 @@ use crate::auth::ceremonies::test_support::{
     LocalOnlyCloudTransport, create_tier_one_vault, create_vault_on_disk, temp_dir,
     test_session_manager,
 };
-use crate::storage::BackupSyncMode;
 use crate::storage::cloud::chosen_storage::{
     ChosenStorage, ChosenStorageError, StorageUse, TemporaryConnection, prepare_for_new_vault,
 };
@@ -50,7 +49,6 @@ fn cloud(login: &str, bucket: &str, folder: &str) -> ChosenStorage {
 fn backup() -> StorageUse {
     StorageUse::NewBackup {
         name: "Backup".to_owned(),
-        mode: BackupSyncMode::Mirror,
     }
 }
 
@@ -206,7 +204,6 @@ async fn test_cloud_storage_is_only_accepted_when_it_is_complete() {
     }
     let nameless = StorageUse::NewBackup {
         name: " ".to_owned(),
-        mode: BackupSyncMode::Mirror,
     };
     assert!(matches!(
         cloud(DRIVE, "", "").into_destination(nameless).await,
@@ -218,7 +215,6 @@ async fn test_cloud_storage_is_only_accepted_when_it_is_complete() {
         .await
         .unwrap();
     assert!(destination.is_primary);
-    assert_eq!(destination.backup_mode, None);
     assert_eq!(destination.label, "Backblaze B2");
     assert_eq!(destination.device_id, None);
     assert_eq!(
@@ -231,7 +227,6 @@ async fn test_cloud_storage_is_only_accepted_when_it_is_complete() {
         .await
         .unwrap();
     assert!(!destination.is_primary);
-    assert_eq!(destination.backup_mode, Some(BackupSyncMode::Mirror));
     assert_eq!(destination.label, "Backup");
     assert_eq!(destination.storage_name(), "Google Drive");
 }
@@ -390,7 +385,6 @@ async fn test_first_folder_stays_a_backup_when_another_storage_becomes_the_prima
 
     let second = add_destination(
         "Second".to_owned(),
-        BackupSyncMode::Accumulating,
         folder(directory.path().join("second")),
         app.state(),
     )
@@ -408,7 +402,7 @@ async fn test_first_folder_stays_a_backup_when_another_storage_becomes_the_prima
         .iter()
         .find(|destination| destination.destination_id == first.destination_id)
         .unwrap();
-    assert_eq!(first.backup_mode, Some(BackupSyncMode::Mirror));
+    assert!(!first.is_primary);
     assert_eq!(first.device_id, Some(this_device));
 }
 

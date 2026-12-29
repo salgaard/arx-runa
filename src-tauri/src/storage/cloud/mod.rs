@@ -30,7 +30,7 @@ mod wizard;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod mock;
-pub use destination_session::{BackupSyncMode, DestinationSessionPublic, DestinationType};
+pub use destination_session::{DestinationSessionPublic, DestinationType};
 pub use endpoint::CloudEndpoint;
 pub use manifest_backup::{
     MANIFEST_BACKUP_BLOB_NAME, ManifestBackupSyncError, download_manifest_backup,

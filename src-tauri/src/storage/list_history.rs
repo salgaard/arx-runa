@@ -122,6 +122,7 @@ fn add_ids(tx: &Transaction<'_>, query: &str, ids: &HashSet<String>) -> Result<(
 mod tests {
     use super::*;
     use crate::storage::metadata_store::MetadataStore;
+    use crate::storage::schema::BACK_TO_SCHEMA_V10;
     use crate::storage::types::{Node, NodeType};
 
     const KEY: [u8; 32] = [3; 32];
@@ -241,10 +242,9 @@ mod tests {
     #[tokio::test]
     async fn test_open_starts_the_history_of_an_older_vault() {
         let list = TestList::create().await;
+        list.execute(BACK_TO_SCHEMA_V10).await;
         list.execute(
-            "DROP TRIGGER record_deletion; DROP TABLE deleted_nodes; DROP TABLE syncs;
-             UPDATE manifest_meta SET value = '10' WHERE key = 'schema_version';
-             INSERT INTO nodes VALUES (NULL, NULL, 'directory', 'damaged', 0, 0, 0, NULL);",
+            "INSERT INTO nodes VALUES (NULL, NULL, 'directory', 'damaged', 0, 0, 0, NULL);",
         )
         .await;
         let history = list
@@ -257,7 +257,7 @@ mod tests {
         let list = TestList { store, ..list };
 
         let version = list.store.get_meta("schema_version").await.unwrap();
-        assert_eq!(version.as_deref(), Some("11"));
+        assert_eq!(version.as_deref(), Some("12"));
         list.execute("DELETE FROM nodes WHERE node_id IS NULL")
             .await;
         let history = list.history().await;

@@ -767,7 +767,6 @@ pub(super) async fn back_up(
         &device.saved_header(),
         &staging,
         &staging,
-        true,
         &|_, _, _| {},
     )
     .await

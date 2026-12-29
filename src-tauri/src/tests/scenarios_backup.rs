@@ -586,7 +586,6 @@ mod sync_to_destination_tests {
             &ctx.vault.header,
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
-            false,
             &no_progress,
         )
         .await
@@ -610,7 +609,7 @@ mod sync_to_destination_tests {
             .expect("uploaded blob must be reachable on dest transport");
     }
 
-    /// A mirror deletes blobs that aren't in this vault, so a folder that holds another
+    /// A backup deletes blobs that aren't in this vault, so a folder that holds another
     /// vault must be left exactly as it is.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_sync_to_destination_leaves_another_vaults_folder_alone() {
@@ -642,7 +641,6 @@ mod sync_to_destination_tests {
             &ctx.vault.header,
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
-            true,
             &no_progress,
         )
         .await;
@@ -756,7 +754,6 @@ mod sync_to_destination_tests {
             &ctx.vault.header,
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
-            true,
             &no_progress,
         )
         .await
@@ -793,7 +790,6 @@ mod sync_to_destination_tests {
             &ctx.vault.header,
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
-            false,
             &no_progress,
         )
         .await
@@ -866,7 +862,6 @@ mod sync_to_destination_tests {
             &ctx.vault.header,
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
-            false,
             &no_progress,
         )
         .await
@@ -889,10 +884,10 @@ mod sync_to_destination_tests {
         );
     }
 
-    /// Mirror mode: orphan UUID-v4 blob on dest is deleted; legitimate blob is kept;
+    /// Orphan UUID-v4 blob on dest is deleted; legitimate blob is kept;
     /// non-UUID-v4 blob name is skipped (not deleted).
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_sync_to_destination_mirror_mode_deletes_orphan_skips_non_uuid_v4() {
+    async fn test_sync_to_destination_deletes_orphan_skips_non_uuid_v4() {
         let ctx = setup().await;
 
         let legitimate = Uuid::new_v4().to_string();
@@ -931,11 +926,10 @@ mod sync_to_destination_tests {
             &ctx.vault.header,
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
-            true,
             &no_progress,
         )
         .await
-        .expect("sync_to_destination in mirror mode must succeed");
+        .expect("sync_to_destination must succeed");
 
         assert_eq!(
             counts.deleted, 1,
@@ -954,14 +948,14 @@ mod sync_to_destination_tests {
 
         dest.download_blob(&format!("vault/{legitimate}.blob"), &verify)
             .await
-            .expect("legitimate blob must remain after mirror mode");
+            .expect("legitimate blob must remain");
 
         dest.download_blob(&format!("vault/{non_uuid}.blob"), &verify)
             .await
-            .expect("non-UUID-v4 blob must be skipped (not deleted) by mirror mode");
+            .expect("non-UUID-v4 blob must be skipped (not deleted)");
     }
 
-    /// Empty pending list with mirror_mode = false → returns all-zero counts, no panic.
+    /// Empty pending list → returns all-zero counts, no panic.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_sync_to_destination_empty_pending_returns_zero_counts() {
         let ctx = setup().await;
@@ -982,7 +976,6 @@ mod sync_to_destination_tests {
             &ctx.vault.header,
             ctx.staging.path(),
             ctx.mirror_tmp.path(),
-            false,
             &no_progress,
         )
         .await

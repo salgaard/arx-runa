@@ -2,8 +2,6 @@
 
 use serde::Serialize;
 
-use crate::storage::BackupSyncMode;
-
 /// Destination metadata returned by `list_destinations` or `add_destination`.
 ///
 /// Never includes credential material.
@@ -23,8 +21,6 @@ pub struct DestinationEntry {
     pub bucket: String,
     /// Whether this is the primary destination.
     pub is_primary: bool,
-    /// Backup sync mode, `None` for primary destinations.
-    pub backup_mode: Option<BackupSyncMode>,
     /// Whether this destination supports file sharing.
     ///
     /// Only Backblaze B2 (`rclone_type = "b2"`) and Google Drive

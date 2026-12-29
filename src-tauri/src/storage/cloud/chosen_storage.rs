@@ -7,7 +7,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::destination_session::{
-    BackupSyncMode, DestinationSession, DestinationType, TemporaryRcloneConfig, connection_config,
+    DestinationSession, DestinationType, TemporaryRcloneConfig, connection_config,
     validate_single_remote_stanza,
 };
 use super::remote_path::compose_remote_root;
@@ -78,7 +78,6 @@ pub(crate) enum StorageUse {
     ExistingVault,
     NewBackup {
         name: String,
-        mode: BackupSyncMode,
     },
 }
 
@@ -144,12 +143,12 @@ impl ChosenStorage {
         self,
         storage_use: StorageUse,
     ) -> Result<DestinationSession, ChosenStorageError> {
-        let (backup_name, backup_mode) = match &storage_use {
-            StorageUse::NewVault | StorageUse::ExistingVault => (None, None),
-            StorageUse::NewBackup { name, .. } if name.trim().is_empty() => {
+        let backup_name = match &storage_use {
+            StorageUse::NewVault | StorageUse::ExistingVault => None,
+            StorageUse::NewBackup { name } if name.trim().is_empty() => {
                 return Err(ChosenStorageError::NameMissing);
             }
-            StorageUse::NewBackup { name, mode } => (Some(name.clone()), Some(mode.clone())),
+            StorageUse::NewBackup { name } => Some(name.clone()),
         };
         let destination_id = Uuid::new_v4().hyphenated().to_string();
         let remote_name = format!("arx_{}", &destination_id[..8]);
@@ -162,8 +161,7 @@ impl ChosenStorage {
             rclone_config_blob: String::new(),
             bucket: String::new(),
             path_prefix: String::new(),
-            is_primary: backup_mode.is_none(),
-            backup_mode,
+            is_primary: backup_name.is_none(),
             device_id: None,
         };
         match self {

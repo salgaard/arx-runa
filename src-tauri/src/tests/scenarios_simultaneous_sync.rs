@@ -35,6 +35,7 @@ use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport};
 use crate::storage::cloud::pull::pulled_database_path;
 use crate::storage::cloud::sync::fetch_missing_file_blobs;
 use crate::storage::cloud::{CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME};
+use crate::storage::schema::BACK_TO_SCHEMA_V10;
 use crate::storage::sqlcipher::open_sqlcipher;
 use crate::storage::vault_ops::{
     delete_file, download_file_to_memory, get_or_create_root, upload_file,
@@ -388,12 +389,7 @@ async fn test_list_without_a_history_is_only_a_conflict_if_it_is_newer() {
             add_file(&second, root_of(&second).await, "second.txt").await;
             second.sync_with(&second.cloud).await.expect("sync");
         }
-        let remove_the_history = "
-            DROP TRIGGER record_deletion;
-            DROP TABLE deleted_nodes;
-            DROP TABLE syncs;
-            UPDATE manifest_meta SET value = '10' WHERE key = 'schema_version';";
-        execute_sql(&second, remove_the_history).await;
+        execute_sql(&second, BACK_TO_SCHEMA_V10).await;
         let vault_id = Uuid::parse_str(&second.saved_header().vault_id).unwrap();
         upload_manifest_backup(
             &second.vault_db_path,

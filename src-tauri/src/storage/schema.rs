@@ -7,7 +7,7 @@ use crate::storage::error::StorageError;
 use crate::storage::validation::parse_chunk_size_bytes;
 
 /// The version that a vault has after all migrations.
-const LATEST_SCHEMA_VERSION: u32 = 11;
+const LATEST_SCHEMA_VERSION: u32 = 12;
 
 /// Canonical SQL schema for Phase 3 manifest storage.
 pub(crate) const CANONICAL_SCHEMA: &str = r#"
@@ -69,7 +69,7 @@ CREATE TABLE destination_sessions (
     bucket           TEXT NOT NULL DEFAULT '',  -- bucket/container; empty for local paths
     path_prefix      TEXT NOT NULL DEFAULT '',  -- path prefix within the destination
     is_primary       INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
-    backup_mode      TEXT                       -- 'mirror' | 'accumulating' | NULL (primary)
+    backup_mode      TEXT                       -- removed in version 12
                          CHECK (backup_mode IS NULL OR backup_mode IN ('mirror', 'accumulating')),
     created_at       INTEGER NOT NULL
 );
@@ -674,6 +674,60 @@ pub(crate) fn apply_list_history_v11_migration(conn: &Connection) -> Result<(), 
 
     Ok(())
 }
+
+/// Removes the mode of a backup (schema v12), because all backups work the same way now.
+///
+/// Idempotent: if `schema_version` is already `'12'`, commits immediately and returns.
+/// Must be called after `apply_list_history_v11_migration` on any vault opened from disk.
+///
+/// Migration steps (single `BEGIN IMMEDIATE` transaction):
+/// 1. Remove the column `backup_mode` from `destination_sessions`.
+/// 2. Bump `schema_version` to `'12'`.
+pub(crate) fn apply_backup_mode_v12_migration(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(StorageError::from_rusqlite)?;
+
+    let version = conn
+        .query_row(
+            "SELECT value FROM manifest_meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(StorageError::from_rusqlite)?
+        .ok_or_else(|| {
+            StorageError::Database("missing manifest_meta key: schema_version".to_owned())
+        })?;
+
+    if is_at_least(&version, 12) {
+        conn.execute_batch("COMMIT")
+            .map_err(StorageError::from_rusqlite)?;
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        "
+        ALTER TABLE destination_sessions DROP COLUMN backup_mode;
+        UPDATE manifest_meta SET value = '12' WHERE key = 'schema_version';
+        ",
+    )
+    .map_err(StorageError::from_rusqlite)?;
+
+    conn.execute_batch("COMMIT")
+        .map_err(StorageError::from_rusqlite)?;
+
+    Ok(())
+}
+
+/// SQL that turns the database of a new vault into one from version 0.1.10, which had schema v10.
+#[cfg(test)]
+pub(crate) const BACK_TO_SCHEMA_V10: &str = "
+    ALTER TABLE destination_sessions ADD COLUMN backup_mode TEXT
+        CHECK (backup_mode IS NULL OR backup_mode IN ('mirror', 'accumulating'));
+    DROP TRIGGER record_deletion;
+    DROP TABLE deleted_nodes;
+    DROP TABLE syncs;
+    UPDATE manifest_meta SET value = '10' WHERE key = 'schema_version';";
 
 /// Returns whether the vault already has this version of the schema, or a later one.
 fn is_at_least(schema_version: &str, minimum: u32) -> bool {

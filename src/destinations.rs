@@ -411,11 +411,6 @@ fn DestinationItem(
     let destination_id_login = entry.destination_id.clone();
     let uses_shared_login = entry.uses_shared_google_login;
     let sharing_supported = entry.sharing_supported;
-    let backup_mode_label = match entry.backup_mode.as_deref() {
-        Some("mirror") => "Mirror",
-        Some("accumulating") => "Accumulating",
-        _ => "",
-    };
 
     let show_confirm = RwSignal::new(false);
     let is_deleting = RwSignal::new(false);
@@ -529,11 +524,6 @@ fn DestinationItem(
                     </div>
                     <p class="text-sm text-text-secondary">
                         {entry.storage_name.clone()}
-                        {if !is_primary && !backup_mode_label.is_empty() {
-                            format!(" · {backup_mode_label}")
-                        } else {
-                            String::new()
-                        }}
                     </p>
                 </div>
 
@@ -684,7 +674,6 @@ fn DestinationItem(
 #[component]
 fn AddDestinationForm(on_added: Arc<dyn Fn() + Send + Sync>) -> impl IntoView {
     let label = RwSignal::new(String::new());
-    let backup_mode = RwSignal::new("mirror".to_string());
     let is_adding = RwSignal::new(false);
     let show_gdrive_sharing_modal = RwSignal::new(false);
 
@@ -699,7 +688,10 @@ fn AddDestinationForm(on_added: Arc<dyn Fn() + Send + Sync>) -> impl IntoView {
 
     view! {
         <div class="border border-steel rounded bg-iron p-4">
-            <h3 class="text-lg font-semibold text-bone mb-3">"Add Destination"</h3>
+            <h3 class="text-lg font-semibold text-bone mb-1">"Add Destination"</h3>
+            <p class="text-sm text-text-secondary mb-3">
+                "A backup is a copy of this vault. Files that you delete here are also deleted there at the next sync."
+            </p>
 
             <div class="space-y-4">
                 <div>
@@ -712,19 +704,6 @@ fn AddDestinationForm(on_added: Arc<dyn Fn() + Send + Sync>) -> impl IntoView {
                         on:input=move |ev| label.set(event_target_value(&ev))
                         disabled=move || is_adding.get()
                     />
-                </div>
-
-                <div>
-                    <label class="block text-sm text-text-secondary mb-1">"Backup Mode"</label>
-                    <select
-                        class=field_class
-                        prop:value=move || backup_mode.get()
-                        on:change=move |ev| backup_mode.set(event_target_value(&ev))
-                        disabled=move || is_adding.get()
-                    >
-                        <option value="mirror">"Mirror — keep destination in sync with source"</option>
-                        <option value="accumulating">"Accumulating — retain deleted files"</option>
-                    </select>
                 </div>
 
                 <DestinationSelector
@@ -797,7 +776,6 @@ fn AddDestinationForm(on_added: Arc<dyn Fn() + Send + Sync>) -> impl IntoView {
 
                         let req = AddDestinationRequest {
                             name: lbl.clone(),
-                            backup_mode: backup_mode.get(),
                             storage: chosen_storage,
                         };
                         let on_added_ref = on_added.clone();
