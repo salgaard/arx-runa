@@ -1,0 +1,34 @@
+name: Trial of issue 138
+
+# Does rclone end with the app? Runs when this branch is pushed, so it needs no pull request.
+# This file and the folder "trial" are removed before the merge.
+on:
+  push:
+    branches: [fix/rclone-ends-with-app]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    name: Trial (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ["ubuntu-24.04", "windows-latest", "macos-latest"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download rclone
+        shell: bash
+        run: node scripts/download-tools.js rclone
+
+      - name: End the app in different ways
+        shell: bash
+        run: |
+          cargo build --locked --manifest-path trial/Cargo.toml
+          cargo run --locked --manifest-path trial/Cargo.toml -- "$PWD"/src-tauri/bin/rclone-*

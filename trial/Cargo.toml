@@ -1,0 +1,18 @@
+# Trial for issue 138. This folder and .github/workflows/trial.yml are removed before the merge.
+[package]
+name = "trial"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not a part of the app's workspace.
+[workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net", "time", "process", "io-std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
