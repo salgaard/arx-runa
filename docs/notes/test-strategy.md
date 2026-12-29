@@ -1,5 +1,7 @@
 # Test Strategy
 
+> **History:** this page isn't kept up to date. The tests as they are now are in the [development guide](../guides/development.md#tests).
+
 This document captures the decisions, conventions, and constraints that shape how Arx Runa is tested. Read alongside `test-taxonomy.md` for the layer definitions.
 
 ---

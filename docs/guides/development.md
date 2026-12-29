@@ -262,8 +262,8 @@ cargo tauri build
 # Frontend only (Leptos/WASM via Trunk)
 trunk serve
 
-# Run tests (without --workspace, only the frontend is tested)
-cargo test --workspace
+# Run tests (without --workspace, only the frontend is tested), see "Tests" below
+cargo test --workspace --all-targets --all-features
 
 # Backend tests only
 cargo test -p arx-runa-tauri
@@ -286,9 +286,22 @@ cargo install cargo-audit
 
 ---
 
+### Tests
+
+| Type | What it tests | Where | Run it with |
+|------|---------------|-------|-------------|
+| **Unit** | One function or module | In the source files, in `#[cfg(test)]` | `cargo test --workspace --all-targets --all-features` |
+| **Scenario** | A whole flow in the backend, with a mock cloud or a local folder | `src-tauri/src/tests/`, and a few in `src-tauri/tests/*.rs` that only use the public code | The same command |
+| **Real cloud** | How a real cloud behaves: Google Drive, OneDrive and Backblaze B2 | `src-tauri/src/tests/scenarios_real_cloud.rs` | `cargo test -p arx-runa-tauri real_cloud -- --ignored`, with [logins](#cloud-integration-tests-envtest) |
+| **E2e** | The built app, used through its window | `src-tauri/tests/e2e/specs/` | `npm test` in `src-tauri/tests/e2e`, see [below](#e2e-tests) |
+
+**Use the first type in the table that can show the problem.** The later ones are slower and need more setup.
+
+GitHub runs them for every pull request that changes more than docs or `.claude`, except the tests on the real clouds. The e2e tests only run on Linux there.
+
 ### e2e tests
 
-The e2e tests in `src-tauri/tests/e2e/` run the real built app under WebdriverIO + tauri-driver on Windows and Linux. They cover file operations, loading states and video, and check that nothing sensitive is left in `localStorage`, `sessionStorage`, the DOM or the URL after the vault locks.
+The e2e tests in `src-tauri/tests/e2e/` run the real built app under WebdriverIO + tauri-driver on Windows and Linux. They cover what the user sees in the window, and check that nothing sensitive is left in `localStorage`, `sessionStorage`, the DOM or the URL after the vault locks.
 
 **One-time setup:**
 

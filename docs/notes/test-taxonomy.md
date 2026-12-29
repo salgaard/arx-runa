@@ -1,5 +1,7 @@
 # Test Taxonomy
 
+> **History:** this page isn't kept up to date. The tests as they are now are in the [development guide](../guides/development.md#tests).
+
 Arx Runa uses four distinct test layers. Each has a clear scope, toolchain, and access level.
 
 ---

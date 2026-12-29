@@ -28,7 +28,7 @@ By starting this skill, the user has approved the push, the pull request, the me
    - `cargo test --workspace --all-targets --all-features`
    - `npm test` in `src-tauri/tests/e2e`
    - `cargo test -p arx-runa-tauri real_cloud -- --ignored`. If it only fails because a login isn't set, go on, and say at the end that the real clouds weren't tested.
-5. No test covers the window for key files, recovery phrases or file dialogs. If the changes touch one of them, stop and ask the user to try it, with the matching points from `docs/notes/pre-release-checklist.md`.
+5. No test covers the real file dialogs, a real USB drive, signing in to a cloud, or a recovery in the window. If the changes touch one of them, stop and ask the user to try it, with the matching points from `docs/notes/pre-release-checklist.md`.
 6. If the vault format or database schema changed, a test must show that a vault from the last version still opens.
 
 ## 2. Version and website

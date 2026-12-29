@@ -28,7 +28,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 **The order of the steps:** first what a later step needs, and what can still change a later step, such as a trial or a design review. So nothing is built twice. After that, the most important first.
 
-**A new issue** gets the next number, which is **127**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
+**A new issue** gets the next number, which is **128**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
 
 **When an issue is fixed**, delete its text and its place in the overview in the same pull request. Leave the other numbers as they are. If something is left, change the text to describe that. When a step is done, do the same for the issues in its third column: the ones that aren't solved get a place of their own.
 
@@ -44,6 +44,7 @@ This list is also the plan, and there is no other one. So it must be right after
 | `/fix-issue 99` | Files in a backup that keeps deleted files can't be opened |  | Medium |
 | `/design-review 119` | The open vault | 41, 58, 59, 66, 70, 73, 111, 113, 125 | Review |
 | `/design-review 120` | The cloud connections | 18, 57, 60, 88, part of 15 | Review |
+| `/fix-issue 127` | No e2e test adds, opens, saves or deletes a file | 68 | Small |
 | `/fix-issue 94` | A vault key of its own, in keyrings that are never overwritten | 4, 22, 38, 45, 49, 67, 72, 80, 105, 107, 112, 118, 123 | Large |
 | `/design-review 121` | Sharing, and if Backblaze B2 stays | 19, 20, 64, 65, 98, 109, 114, part of 15 | Review |
 | `/fix-issue 95` | Lists of files that are never overwritten, and one way to merge them. In three parts | 2, 5, 23, 52, 54, 71, 84, 85, 87 | Large |
@@ -86,7 +87,6 @@ This list is also the plan, and there is no other one. So it must be right after
 | 50 | Key files aren't detected on a new device | Read | Small |
 | 124 | A new recovery phrase is never shown if you leave Settings too early | Read | Small |
 | 126 | Passwords and the recovery phrase aren't always wiped from memory | Read | Small |
-| 68 | The upload window can stay open after an upload | Read | Small |
 | 63 | The "click here to authorize" link does nothing | Partly tested | Small |
 | 69 | Data after the picture in a photo is kept | Read | Small |
 | 75 | Some damaged JPEG files keep their metadata without a warning | Read | Small |
@@ -508,6 +508,8 @@ If the drive is full or is removed while a new key file is written, the unfinish
 **Why:** `write_owner_only_new` (`src-tauri/src/auth/staging.rs`) creates the file before it writes to it, and doesn't remove it when the writing fails. **Fix:** remove the file if it was created here. **Test:** needs a write that fails after the file is created, so the writing must be split from the creating first.
 
 ### 68. The upload window can stay open after an upload
+
+**Fix it with issue 127**, which writes the e2e tests for uploading.
 
 **What happens:** the window that says "Uploading file" stays open with "Preparing…" until you close it yourself. This happens with the "Upload File" button when the upload fails, when the file is empty, and when small-file packing is on (it is off by default) and the file is small. Files that are dropped on the window don't have the problem.
 
@@ -1115,6 +1117,16 @@ It doesn't wait for issue 94, because it is small, and somebody can lose their o
 - `setup_recovery` (`src-tauri/src/ui/auth_commands.rs`) copies the 24 words into a normal `String` for the answer to the window.
 
 **Suggested fix:** keep the copies in `Zeroizing<String>`, which is wiped when it is dropped. The answer to the window then needs a small type around it. What Tauri and the browser part of the window copy themselves can't be wiped from here. Issue 16 is the same for decrypted files.
+
+### 127. No e2e test adds, opens, saves or deletes a file
+
+**What happens:** the e2e tests cover vaults, storages, the keys in Settings and what is left after a lock. But none of them does the most basic things with a file in the window. The backend has tests for all of that, so only a mistake between the window and the backend can go unnoticed.
+
+**Why it comes before the rebuilds:** issues 94 and 95, and what the reviews 119 and 120 decide, change the keys, the lists and the open vault underneath. These tests only look at what the user sees, so they stay valid and show if a rebuild breaks something. New issues from the two reviews come after this one.
+
+**Why it was missing:** the file dialogs couldn't be answered in a test. Now `answerFileDialog` (`src-tauri/tests/e2e/helpers/vault.js`) does that.
+
+**What to build:** a spec with one vault. Upload a text file, open it and see its contents, save it to a folder and compare the bytes, and delete it. Do the same with a file of more than one chunk, without opening it. Lock and unlock in between: a file that was uploaded before must still open. Issue 68 adds the empty file. "Pull & Sync" isn't part of this, because issue 95 changes it, and sharing waits for its review (issue 121).
 
 ## Ideas for later
 

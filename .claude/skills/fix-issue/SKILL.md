@@ -39,7 +39,11 @@ The goal is the best design for the problem: optimal, simple, and fitting the re
 
 With several issues, do them one at a time, the most important first. If one that you added yourself is bigger than it looked, leave it in the list and say so.
 
-1. **Tests first.** See them fail for the right reason. Use `add-scenario-test` for a whole flow in the backend or for a real cloud, and `add-e2e-test` when only the window can show the problem.
+1. **Tests first.** See them fail for the right reason. Use the first type that can show the problem, because the later ones are slower and need more setup:
+   - a unit test
+   - a scenario test, for a whole flow in the backend (`add-scenario-test`)
+   - a test on a real cloud, if a mock can't show the problem (`add-scenario-test`)
+   - an e2e test, if only the window can show it (`add-e2e-test`)
 2. **Fix the cause**, and look for the same mistake in other places.
 3. **Run all tests.** If the window is affected, also run e2e, and look at the result with `run-app`.
 
