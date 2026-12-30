@@ -58,6 +58,8 @@ pub struct MockCloudTransport {
     hides_sizes: Arc<AtomicBool>,
     /// The upload to this path takes a second.
     slow_path: Arc<Mutex<Option<String>>>,
+    /// Each deletion of a blob takes a second.
+    has_slow_deletions: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-utils"))]
     failure_paths: Arc<Mutex<HashMap<String, (CloudTransportErrorKind, usize)>>>,
 }
@@ -97,6 +99,11 @@ impl MockCloudTransport {
     /// Lets the upload to this path take a second. Others can fail meanwhile.
     pub async fn slow_down_upload_to(&self, path: &str) {
         *self.slow_path.lock().await = Some(path.to_owned());
+    }
+
+    /// Lets each deletion of a blob take a second.
+    pub fn slow_down_deletions(&self) {
+        self.has_slow_deletions.store(true, Ordering::SeqCst);
     }
 
     /// Returns how often files were looked up.
@@ -261,6 +268,9 @@ impl CloudTransport for MockCloudTransport {
         #[cfg(any(test, feature = "test-utils"))]
         self.check_failure(remote_path).await?;
 
+        if self.has_slow_deletions.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         if self.blobs.lock().await.remove(remote_path).is_some() {
             self.trash.lock().await.insert(remote_path.to_owned());
         }

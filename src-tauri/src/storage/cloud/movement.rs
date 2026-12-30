@@ -15,13 +15,14 @@ const STEP: Duration = Duration::from_secs(10);
 const LAST_STEP: u32 = 30;
 
 /// Waits for `work` as long as something moves. `moved` says how much has moved until now, in any form that can be
-/// compared.
+/// compared. While `is_pausing`, nothing has to move, because the cloud has asked for it.
 ///
 /// # Errors
 /// [`CloudTransportError::Timeout`] if nothing moves any more. `work` is dropped then.
 pub(super) async fn while_it_moves<T, Look: Future<Output: PartialEq>>(
     work: impl Future<Output = Result<T, CloudTransportError>>,
     moved: impl Fn() -> Look,
+    is_pausing: impl Fn() -> bool,
 ) -> Result<T, CloudTransportError> {
     let mut work = pin!(work);
     let mut last_look = None;
@@ -34,7 +35,8 @@ pub(super) async fn while_it_moves<T, Look: Future<Output: PartialEq>>(
         }
         // Without an answer, nothing has moved.
         let look = tokio::time::timeout(STEP, moved()).await.ok();
-        steps = if look == last_look { steps + 1 } else { 1 };
+        let stands_still = look == last_look && !is_pausing();
+        steps = if stands_still { steps + 1 } else { 1 };
         last_look = look;
     }
     Err(CloudTransportError::Timeout)
@@ -54,7 +56,7 @@ mod tests {
     async fn test_work_in_which_nothing_moves_ends_after_five_minutes() {
         let started = Instant::now();
         let work = std::future::pending::<Result<(), _>>();
-        let result = while_it_moves(work, || ready(7)).await;
+        let result = while_it_moves(work, || ready(7), || false).await;
         assert!(matches!(result, Err(CloudTransportError::Timeout)));
         assert_eq!(started.elapsed(), Duration::from_secs(5 * 60));
     }
@@ -69,9 +71,23 @@ mod tests {
         };
         let every_four_minutes = || ready(started.elapsed().as_secs() / 240);
         assert_eq!(
-            while_it_moves(work, every_four_minutes).await.unwrap(),
+            while_it_moves(work, every_four_minutes, || false)
+                .await
+                .unwrap(),
             "done"
         );
+    }
+
+    /// A cloud can ask for a pause of any length. After it, the five minutes begin again.
+    #[tokio::test(start_paused = true)]
+    async fn test_pause_that_the_cloud_asks_for_does_not_end_the_work() {
+        let started = Instant::now();
+        let work = std::future::pending::<Result<(), _>>();
+        let is_pausing = || started.elapsed() < HOUR;
+        let result = while_it_moves(work, || ready(7), is_pausing).await;
+        assert!(matches!(result, Err(CloudTransportError::Timeout)));
+        assert!(started.elapsed() >= HOUR + Duration::from_secs(4 * 60));
+        assert!(started.elapsed() <= HOUR + Duration::from_secs(6 * 60));
     }
 
     #[tokio::test(start_paused = true)]
@@ -88,7 +104,7 @@ mod tests {
             }
         };
         tokio::select! {
-            result = while_it_moves(work, || ready(7)) => assert!(result.is_ok(), "{result:?}"),
+            result = while_it_moves(work, || ready(7), || false) => assert!(result.is_ok(), "{result:?}"),
             () = sleeping_computer => {}
         }
     }

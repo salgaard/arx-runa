@@ -14,7 +14,7 @@ use crate::auth::KeySource;
 use crate::auth::config;
 use crate::auth::error::{AuthenticationError, KeySourceError};
 use crate::auth::kdf::Argon2Params;
-use crate::storage::cloud::connection::OpenConnections;
+use crate::storage::cloud::connection::{CloudPause, OpenConnections};
 use crate::storage::{SqlCipherMetadataStore, StorageError};
 use crate::ui::vault_paths::vault_db_path;
 
@@ -47,6 +47,8 @@ pub enum SessionEvent {
     TimeoutWarning { seconds_remaining: u64 },
     /// Emitted after a lock operation completes.
     Locked,
+    /// A cloud wants the app to wait, or no longer does.
+    CloudPause(CloudPause),
 }
 
 type SharedSession = Arc<RwLock<Option<SessionKeys>>>;
@@ -210,6 +212,15 @@ impl SessionManager {
         self.event_sender.subscribe()
     }
 
+    /// Returns the connections of a vault that is opened. Their pauses become events.
+    fn new_connections(&self) -> OpenConnections {
+        let events = self.event_sender.clone();
+        OpenConnections::new(move |pause| {
+            // Nobody has to listen.
+            let _ = events.send(SessionEvent::CloudPause(pause));
+        })
+    }
+
     /// Authenticates and installs derived keys into the active session.
     pub async fn authenticate(
         &self,
@@ -334,7 +345,7 @@ impl SessionManager {
             let mut open_vault_guard = self.open_vault.write().await;
             *open_vault_guard = Some(vault);
         }
-        *self.connections.write().await = Some(OpenConnections::new());
+        *self.connections.write().await = Some(self.new_connections());
         {
             let mut vault_db_path_guard = self.vault_db_path.write().await;
             *vault_db_path_guard = Some(db_path);
@@ -601,7 +612,7 @@ impl SessionManager {
             let mut open_vault_guard = self.open_vault.write().await;
             *open_vault_guard = Some(vault);
         }
-        *self.connections.write().await = Some(OpenConnections::new());
+        *self.connections.write().await = Some(self.new_connections());
         {
             let mut vault_db_path_guard = self.vault_db_path.write().await;
             *vault_db_path_guard = Some(db_path);

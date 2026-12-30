@@ -3,8 +3,9 @@
 //! Implements push/pull/delete orchestration anchored to
 //! `docs/architecture/designs/cloud-synchronisation/design.md`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::stream::StreamExt;
@@ -18,6 +19,7 @@ use zeroize::Zeroizing;
 
 use super::backup::queue_for_backups;
 use super::confirmed_upload::{WaitingBlob, confirm, find_unsent};
+use super::deletions::Deletions;
 use super::folder_check::{
     FolderContents, ManifestContents, check_folder_before_writing, remember_seen_manifest,
 };
@@ -44,7 +46,8 @@ use crate::storage::validation::validate_blob_name_uuid_v4;
 use uuid::Uuid;
 
 pub(super) const CONFLICT_PROBE_DB_FILE_NAME: &str = "manifest-backup-conflict-probe.db";
-const PENDING_DELETIONS_BATCH_LIMIT: usize = 128;
+/// More than any queue has.
+const ALL_DELETIONS: usize = i64::MAX as usize;
 
 /// `manifest_meta` key flagging that a re-keyed vault still needs its first
 /// push to the cloud.
@@ -351,17 +354,28 @@ async fn list_waiting_blobs(
 ///
 /// Those that an earlier sync has sent aren't sent again. The copies on this computer stay, because the list
 /// of files isn't there yet: only [`push_vault`] knows when a sync is done.
+///
+/// `on_sent` gets the number of those that are there.
 async fn send_blobs(
     blobs: &[WaitingBlob],
     cloud_transport: &dyn CloudTransport,
     max_concurrent: usize,
+    on_sent: &(dyn Fn(u32) + Send + Sync),
 ) -> Result<(), CloudTransportError> {
     let has_failed = AtomicBool::new(false);
+    let unsent = find_unsent(cloud_transport, blobs).await?;
+    let sent = AtomicU32::new((blobs.len() - unsent.len()) as u32);
+    on_sent(sent.load(Ordering::Relaxed));
     // Made first, because the compiler can't tell that a closure in the stream may move between threads.
-    let uploads: Vec<_> = find_unsent(cloud_transport, blobs)
-        .await?
+    let uploads: Vec<_> = unsent
         .into_iter()
-        .map(|blob| send_unless(&has_failed, blob, cloud_transport))
+        .map(|blob| async {
+            let is_sent = send_unless(&has_failed, blob, cloud_transport).await?;
+            if is_sent {
+                on_sent(sent.fetch_add(1, Ordering::Relaxed) + 1);
+            }
+            Ok::<_, CloudTransportError>(())
+        })
         .collect();
     let results: Vec<_> = futures_util::stream::iter(uploads)
         .buffer_unordered(max_concurrent.max(1))
@@ -373,15 +387,15 @@ async fn send_blobs(
     confirm(cloud_transport, blobs).await
 }
 
-/// Sends a blob, or does nothing if another one has failed. Those that have begun are finished, so that the next
-/// sync doesn't have to send them again.
+/// Sends a blob, or does nothing and returns `false` if another one has failed. Those that have begun are finished, so
+/// that the next sync doesn't have to send them again.
 async fn send_unless(
     has_failed: &AtomicBool,
     blob: &WaitingBlob,
     cloud_transport: &dyn CloudTransport,
-) -> Result<(), CloudTransportError> {
+) -> Result<bool, CloudTransportError> {
     if has_failed.load(Ordering::Relaxed) {
-        return Ok(());
+        return Ok(false);
     }
     let result = cloud_transport
         .upload_blob(&blob.local_path, &blob.remote_path)
@@ -389,7 +403,7 @@ async fn send_unless(
     if result.is_err() {
         has_failed.store(true, Ordering::Relaxed);
     }
-    result
+    result.map(|()| true)
 }
 
 /// Downloads any blobs required to decrypt `node_id` that are missing from `staging_dir`.
@@ -405,8 +419,6 @@ pub(crate) async fn fetch_missing_file_blobs(
     cloud_transport: &dyn CloudTransport,
     on_blob_downloaded: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<(), SyncError> {
-    use std::collections::HashMap;
-
     let chunks = db.get_chunks(node_id).await?;
     let mut needed: HashMap<String, [u8; 32]> = HashMap::new();
 
@@ -459,11 +471,8 @@ pub(crate) async fn fetch_missing_file_blobs(
 ///
 /// The blobs are also queued for every backup destination, before the first one is uploaded.
 ///
-/// The optional `progress` callback is invoked with
-/// `(blobs_done, blobs_total, None)` immediately before blob uploads begin
-/// (with `blobs_done = 0`) and again after all uploads complete
-/// (with `blobs_done = successful_count`).  Pass `None` to suppress progress
-/// reporting.  The callback MUST NOT import or depend on `tauri::`.
+/// `progress` gets the number of blobs that are done, their total, and no label. Both the uploads and the deletions
+/// count. The callback must not depend on `tauri::`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub async fn push_vault(
     vault_db_path: &Path,
@@ -529,15 +538,19 @@ pub async fn push_vault(
             .unzip();
     queue_for_backups(metadata_store, &blob_names).await?;
     fisher_yates_shuffle_with_system_rng(&mut waiting)?;
-    let blobs_total = waiting.len() as u32;
-    if let Some(cb) = progress {
-        cb(0, blobs_total, None);
-    }
+    let report = |done: u32, total: usize| {
+        if let Some(progress) = progress {
+            progress(done, total as u32, None);
+        }
+    };
+    let blobs_total = waiting.len() + list_queued_deletions(metadata_store).await?.len();
+    report(0, blobs_total);
     if !waiting.is_empty() {
         let sent = send_blobs(
             &waiting,
             cloud_transport,
             sync_config.max_concurrent as usize,
+            &|sent| report(sent, blobs_total),
         )
         .await;
         if let Err(source) = sent {
@@ -548,10 +561,6 @@ pub async fn push_vault(
             return Err(SyncError::PushUploadFailed { source });
         }
     }
-    if let Some(cb) = progress {
-        cb(blobs_total, blobs_total, None);
-    }
-
     if !waiting.is_empty() {
         // The upload can take hours, so another device can have synced or changed the keys meanwhile.
         let stored_copy = check_folder().await?;
@@ -564,6 +573,8 @@ pub async fn push_vault(
         }
     }
 
+    // Before the list is sent. A blob that is queued later is still on that list, and other devices go by it.
+    let queued_deletions = list_queued_deletions(metadata_store).await?;
     let new_counter = metadata_store.increment_snapshot_counter().await?;
     metadata_store
         .set_meta("last_synced_at", &now_unix_seconds().to_string())
@@ -608,7 +619,14 @@ pub async fn push_vault(
     }
     remove_next_manifests(cloud_transport, vault_header, metadata_store).await;
     remove_old_lists(cloud_transport).await;
-    drain_pending_deletions(metadata_store, cloud_transport).await?;
+    let blobs_total = waiting.len() + queued_deletions.len();
+    delete_queued(
+        metadata_store,
+        cloud_transport,
+        &queued_deletions,
+        &|deleted| report(waiting.len() as u32 + deleted, blobs_total),
+    )
+    .await?;
     empty_trash_once_a_day(cloud_transport, metadata_store).await;
 
     Ok(PushReport {
@@ -633,16 +651,15 @@ pub async fn delete_vault_from_cloud(
         vault_header_deleted: false,
     };
 
-    for blob_path in blob_paths {
-        if validate_vault_blob_remote_path(&blob_path).is_err() {
-            report.vault_blobs_failed.push(blob_path);
-            continue;
-        }
-        match cloud_transport.move_to_trash(&blob_path).await {
-            Ok(()) => report.vault_blobs_deleted += 1,
-            Err(_) => report.vault_blobs_failed.push(blob_path),
-        }
+    let is_blob = |path: &String| validate_vault_blob_remote_path(path).is_ok();
+    let blobs = blob_paths.iter().filter(|path| is_blob(path)).cloned();
+    let mut deletions = Deletions::new(cloud_transport, blobs.collect());
+    let mut left: HashSet<String> = blob_paths.into_iter().collect();
+    while let Some(blob_path) = deletions.next_deleted().await {
+        left.remove(&blob_path);
+        report.vault_blobs_deleted += 1;
     }
+    report.vault_blobs_failed = left.into_iter().collect();
 
     let next_manifests_deleted = remove_all_next_manifests(cloud_transport).await;
     report.manifest_backup_deleted = cloud_transport
@@ -746,70 +763,44 @@ pub(super) async fn checksum_of_file(path: &Path) -> Result<blake3::Hash, std::i
     Ok(hasher.finalize())
 }
 
-pub(crate) async fn drain_pending_deletions(
+/// Returns the paths of the queued blobs, with the names that they have in the queue.
+async fn list_queued_deletions(
     metadata_store: &SqlCipherMetadataStore,
-    cloud_transport: &dyn CloudTransport,
-) -> Result<usize, SyncError> {
-    let mut completed = 0usize;
-    loop {
-        let pending = metadata_store
-            .list_pending_deletions(PENDING_DELETIONS_BATCH_LIMIT)
-            .await?;
-        if pending.is_empty() {
-            break;
-        }
-
-        let mut batch_completed = 0usize;
-        for blob_name in pending {
-            let remote_path = match build_blob_remote_path(&blob_name) {
-                Ok(path) => path,
-                Err(error) => {
-                    tracing::warn!(
-                        blob_name = %blob_name,
-                        error = %error,
-                        "failed to validate pending deletion blob name; leaving row queued"
-                    );
-                    continue;
-                }
-            };
-
-            match cloud_transport.move_to_trash(&remote_path).await {
-                Ok(()) => {
-                    metadata_store.mark_deletion_complete(&blob_name).await?;
-                    completed += 1;
-                    batch_completed += 1;
-                }
-                Err(CloudTransportError::NotFound) => {
-                    // Blob was never uploaded to the cloud (e.g. deleted locally
-                    // before the first sync). The desired state is already achieved.
-                    tracing::debug!(
-                        blob_name = %blob_name,
-                        remote_path = %remote_path,
-                        "blob not found in cloud during pending deletion drain; \
-                         treating as already deleted"
-                    );
-                    metadata_store.mark_deletion_complete(&blob_name).await?;
-                    completed += 1;
-                    batch_completed += 1;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        blob_name = %blob_name,
-                        remote_path = %remote_path,
-                        error = %error,
-                        "cloud delete failed for pending deletion; leaving row queued"
-                    );
-                }
+) -> Result<HashMap<String, String>, StorageError> {
+    let blob_names = metadata_store.list_pending_deletions(ALL_DELETIONS).await?;
+    let mut queued = HashMap::new();
+    for blob_name in blob_names {
+        match build_blob_remote_path(&blob_name) {
+            Ok(remote_path) => {
+                queued.insert(remote_path, blob_name);
+            }
+            Err(error) => {
+                tracing::warn!(%blob_name, %error, "a queued deletion has no valid name; it stays queued");
             }
         }
-
-        if batch_completed == 0 {
-            tracing::warn!("stopping pending deletion drain after zero-progress batch");
-            break;
-        }
     }
+    Ok(queued)
+}
 
-    Ok(completed)
+/// Deletes the queued blobs in the cloud. What fails stays in the queue for the next sync.
+///
+/// `on_deleted` gets the number of those that are done.
+async fn delete_queued(
+    metadata_store: &SqlCipherMetadataStore,
+    cloud_transport: &dyn CloudTransport,
+    queued: &HashMap<String, String>,
+    on_deleted: &(dyn Fn(u32) + Send + Sync),
+) -> Result<(), StorageError> {
+    let mut deletions = Deletions::new(cloud_transport, queued.keys().cloned().collect());
+    let mut deleted = 0;
+    while let Some(remote_path) = deletions.next_deleted().await {
+        if let Some(blob_name) = queued.get(&remote_path) {
+            metadata_store.mark_deletion_complete(blob_name).await?;
+        }
+        deleted += 1;
+        on_deleted(deleted);
+    }
+    Ok(())
 }
 
 async fn restore_last_synced_at(
@@ -1342,13 +1333,13 @@ mod tests {
         }
         let failure = CloudTransportErrorKind::AuthenticationFailed;
         cloud.inject_failure("vault/third", failure.clone()).await;
-        assert!(send_blobs(&blobs, &cloud, 1).await.is_err());
+        assert!(send_blobs(&blobs, &cloud, 1, &|_| {}).await.is_err());
         // Another upload of the first two would fail now.
         for path in ["vault/first", "vault/second"] {
             cloud.inject_failure(path, failure.clone()).await;
         }
 
-        send_blobs(&blobs, &cloud, 1).await.unwrap();
+        send_blobs(&blobs, &cloud, 1, &|_| {}).await.unwrap();
 
         assert_eq!(cloud.list_blobs("vault/").await.unwrap().len(), 3);
         assert!(blobs.iter().all(|blob| blob.local_path.exists()));
@@ -1371,13 +1362,16 @@ mod tests {
         let failure = CloudTransportErrorKind::AuthenticationFailed;
         cloud.inject_failure("vault/failing", failure).await;
 
-        let result = send_blobs(&blobs, &cloud, 2).await;
+        let steps = std::sync::Mutex::new(Vec::new());
+        let on_sent = |sent| steps.lock().unwrap().push(sent);
+        let result = send_blobs(&blobs, &cloud, 2, &on_sent).await;
 
         assert!(matches!(
             result,
             Err(CloudTransportError::AuthenticationFailed)
         ));
         assert_eq!(cloud.list_blobs("vault/").await.unwrap(), ["vault/slow"]);
+        assert_eq!(steps.into_inner().unwrap(), [0, 1]);
     }
 
     #[tokio::test]
@@ -1448,6 +1442,14 @@ mod tests {
         assert!(report.vault_header_deleted);
     }
 
+    async fn delete_all_queued(
+        store: &SqlCipherMetadataStore,
+        cloud: &MockCloudTransport,
+    ) -> Result<(), StorageError> {
+        let queued = list_queued_deletions(store).await?;
+        delete_queued(store, cloud, &queued, &|_| {}).await
+    }
+
     #[tokio::test]
     async fn test_failed_deletion_stays_in_the_queue() {
         let temp = tempdir().expect("tempdir should be created");
@@ -1475,7 +1477,7 @@ mod tests {
             )
             .await;
 
-        drain_pending_deletions(&store, &cloud)
+        delete_all_queued(&store, &cloud)
             .await
             .expect("a failed deletion is no error");
 
@@ -1515,7 +1517,7 @@ mod tests {
             )
             .await;
 
-        drain_pending_deletions(&store, &cloud)
+        delete_all_queued(&store, &cloud)
             .await
             .expect("a failed deletion is no error");
         assert_eq!(
@@ -1526,7 +1528,7 @@ mod tests {
             vec!["dddddddd-dddd-4ddd-8ddd-dddddddddddd".to_owned()]
         );
 
-        drain_pending_deletions(&store, &cloud)
+        delete_all_queued(&store, &cloud)
             .await
             .expect("the deletion should work");
         assert!(
@@ -1541,7 +1543,7 @@ mod tests {
     #[tokio::test]
     async fn test_deletion_of_a_blob_that_is_not_there_leaves_the_queue() {
         // Scenario: file deleted locally before first sync. The blob was never
-        // uploaded, so the cloud returns NotFound. drain_pending_deletions must
+        // uploaded, so the cloud returns NotFound. The queue must
         // treat this as idempotent success and clear the row.
         let temp = tempdir().expect("tempdir should be created");
         let db_path = temp.path().join("manifest.db");
@@ -1568,7 +1570,7 @@ mod tests {
             )
             .await;
 
-        drain_pending_deletions(&store, &cloud)
+        delete_all_queued(&store, &cloud)
             .await
             .expect("a failed deletion is no error");
 

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
+use super::deletions::Deletions;
 use super::destination_session::list_destination_sessions;
 use super::folder_check::{FolderContents, check_backup_before_writing};
 use super::key_upload::{VaultToSend, remove_next_manifests};
@@ -142,41 +143,26 @@ async fn copy_blob(
         .await
 }
 
-/// Deletes the blobs in the backup that the vault no longer has, and returns how many.
-///
-/// Blobs that can't be deleted are harmless, and the next backup tries again.
-async fn delete_removed_blobs(
+/// Returns the paths of the blobs in the backup that the vault no longer has.
+fn find_removed_blobs(
     destination_id: &str,
-    destination_transport: &dyn CloudTransport,
     paths_in_backup: &[String],
     all_blob_names: &HashSet<String>,
-) -> u32 {
-    let mut deleted = 0;
+) -> Vec<String> {
+    let mut removed = Vec::new();
     for remote_path in paths_in_backup {
-        let Some(blob_name) = blob_name_at(remote_path) else {
-            continue;
-        };
-        if all_blob_names.contains(blob_name) {
-            continue;
-        }
-        if validate_blob_name_uuid_v4(blob_name).is_err() {
-            tracing::warn!(destination_id, %remote_path, "skipping a file that isn't a blob");
-            continue;
-        }
-        let mut result = destination_transport.move_to_trash(remote_path).await;
-        if let Err(error) = &result {
-            tracing::warn!(destination_id, %remote_path, error = %error, "could not delete a blob; trying again");
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            result = destination_transport.move_to_trash(remote_path).await;
-        }
-        match result {
-            Ok(()) => deleted += 1,
-            Err(error) => {
-                tracing::warn!(destination_id, %remote_path, error = %error, "could not delete a blob");
+        match blob_name_at(remote_path) {
+            Some(blob_name) if !all_blob_names.contains(blob_name) => {
+                if validate_blob_name_uuid_v4(blob_name).is_ok() {
+                    removed.push(remote_path.clone());
+                } else {
+                    tracing::warn!(destination_id, %remote_path, "skipping a file that isn't a blob");
+                }
             }
+            _ => {}
         }
     }
-    deleted
+    removed
 }
 
 /// Brings one backup destination up to date: the blobs, the manifest backup and the vault
@@ -302,7 +288,15 @@ pub(crate) async fn sync_to_destination(
             .await?;
     }
 
-    let blobs_total = to_copy.len() as u32;
+    // Nothing is deleted in a folder that may not be this vault's.
+    let to_delete = if is_this_vault {
+        let paths_in_backup = paths_in_backup.as_deref().unwrap_or_default();
+        find_removed_blobs(destination_id, paths_in_backup, all_blob_names)
+    } else {
+        Vec::new()
+    };
+
+    let blobs_total = (to_copy.len() + to_delete.len()) as u32;
     progress(0, blobs_total, Some(destination_id));
     for blob_name in &to_copy {
         let result = copy_blob(
@@ -397,13 +391,13 @@ pub(crate) async fn sync_to_destination(
     if is_this_vault {
         // An old list still needs them, and it stays if the new one couldn't be sent.
         if has_manifest {
-            counts.deleted = delete_removed_blobs(
-                destination_id,
-                destination_transport,
-                paths_in_backup.as_deref().unwrap_or_default(),
-                all_blob_names,
-            )
-            .await;
+            // Those that can't be deleted are harmless, and the next backup tries again.
+            let mut deletions = Deletions::new(destination_transport, to_delete);
+            while deletions.next_deleted().await.is_some() {
+                counts.deleted += 1;
+                let done = counts.uploaded + counts.deleted;
+                progress(done, blobs_total, Some(destination_id));
+            }
         }
         empty_trash_once_a_day(destination_transport, metadata_store).await;
     }

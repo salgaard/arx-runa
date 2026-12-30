@@ -62,7 +62,7 @@ These are the rules the code must always follow. This page is kept up to date wi
 - The key file, where the user chose to save it, but never in the folder with the vaults.
 - The new login while the user signs in to OneDrive or Google Drive, in a folder in the system's temporary folder. After a crash, the next start of the app removes it. Issue 141 in [Known Issues](../known-issues.md) will end this.
 
-**Cloud logins** are otherwise only in the vault's encrypted database, and in memory while the vault is open: in the app, and in the rclone of each connection ([Decision-015](../architecture-decisions/015-rclone-runs-in-the-background.md)). A lock closes every connection and waits until its rclone has ended. So connect only through the session's `OpenConnections`, or with a `RcloneTransport` that is dropped when the work ends. rclone's log and the `input` in its errors can have the login, so they are never logged or shown.
+**Cloud logins** are otherwise only in the vault's encrypted database, and in memory while the vault is open: in the app, and in the rclone of each connection ([Decision-015](../architecture-decisions/015-rclone-runs-in-the-background.md)). A lock closes every connection and waits until its rclone has ended. So connect only through the session's `OpenConnections`, or with a `RcloneTransport` that is dropped when the work ends. rclone's log and the `input` in its errors can have the login, so they are never logged or shown. The app only looks in the log for pauses that a cloud asks for (`storage/cloud/pause.rs`).
 
 **Accepted limitation — video buffer handoff**: The video streaming handler (`video_stream.rs`) copies decrypted frame bytes into a plain `Vec<u8>` via `.to_vec()` before passing them to Tauri's URI-scheme `ResponseBuilder::body()`. Once Tauri takes ownership the bytes cannot be zeroized; no `Zeroizing` wrapper or explicit wipe is possible within the current Tauri URI-scheme responder API. This is a known, scoped exception to the in-memory transient-plaintext rule. The inline source comment marks the site for future review if the Tauri API gains a zeroize-after-send callback.
 
@@ -90,9 +90,9 @@ These are the rules the code must always follow. This page is kept up to date wi
 
 **Invariant**: File deletion must enqueue blob names into `pending_deletions` within the same committed manifest transaction as node/chunk removal. Sync drains this queue and removes rows only after confirmed cloud deletion, so interrupted deletes are retried.
 
-**Code**: `storage/sqlcipher.rs` (`delete_node`), `storage/cloud/sync.rs` (`drain_pending_deletions`)
+**Code**: `storage/sqlcipher.rs` (`delete_node`), `storage/cloud/sync.rs` (`delete_queued`), `storage/cloud/deletions.rs`
 
-**Tests**: `test_delete_node_transaction_commits_pending_deletions_and_cascades`, `test_failed_deletion_stays_in_the_queue`
+**Tests**: `test_delete_node_transaction_commits_pending_deletions_and_cascades`, `test_failed_deletion_stays_in_the_queue`, `test_files_are_deleted_at_the_same_time_and_failures_are_left_out`
 
 ### 11) Share package/import key-handling contract
 

@@ -28,7 +28,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 **The order of the steps:** first what a later step needs, and what can still change a later step, such as a trial or a design review. So nothing is built twice. After that, the most important first.
 
-**A new issue** gets the next number, which is **147**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
+**A new issue** gets the next number, which is **150**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
 
 **When an issue is fixed**, delete its text and its place in the overview in the same pull request. Leave the other numbers as they are. If something is left, change the text to describe that. When a step is done, do the same for the issues in its third column: the ones that aren't solved get a place of their own.
 
@@ -40,7 +40,6 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 140` | Delete many files at once, and say when a cloud wants the app to wait | 88, 128, 132 | Medium |
 | `/fix-issue 134` | One open vault, and one way to lock it | 58, 144 | Large |
 | `/fix-issue 141` | The backend signs in to a cloud, and saves renewed logins | 57, 63 | Medium |
 | `/fix-issue 135` | The window starts over after a lock | 70, 71, 125 | Small |
@@ -87,6 +86,8 @@ This list is also the plan, and there is no other one. So it must be right after
 |-----|-------|----------|------|
 | 116 | The first folder of an older vault isn't backed up after another storage becomes the primary | Read | Small |
 | 115 | The code of the window isn't optimized, also in the releases | Partly tested | Small |
+| 147 | After a pause that a cloud asks for, everything stays slow for several times as long | Tested | Small |
+| 149 | The app doesn't always know how long a pause of a cloud lasts | Tested | Small |
 | 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
 | 143 | The progress of dropped files disappears when a sync ends | Tested | Small |
 | 8 | Key files aren't detected on macOS | Read | Medium |
@@ -100,6 +101,7 @@ This list is also the plan, and there is no other one. So it must be right after
 | 137 | A dropped folder with a named pipe stops the upload without an error | Read | Small |
 | 21 | Argon2id only uses one processor core | Read | Small |
 | 9 | Large photos are read into memory all at once | Read | Small |
+| 148 | A cloud that wants the app to wait while a vault is created or fetched isn't shown | Read | Small |
 
 ### Everything else: harmless today
 
@@ -276,7 +278,7 @@ None of these change how the app works.
 
 ### 44. OneDrive still depends on rclone's shared login
 
-Google Drive uses a client ID that each user makes, so nobody else can cut off their access. OneDrive still uses the one that rclone shares between all its users (`create_oauth_remote` in `src-tauri/src/storage/cloud/wizard.rs`). It works today, but if it is shut down, like rclone's shared Google ID, users can't reach their files through Arx Runa until they sign in another way.
+Google Drive uses a client ID that each user makes, so nobody else can cut off their access. OneDrive still uses the one that rclone shares between all its users (`create_oauth_remote` in `src-tauri/src/storage/cloud/wizard.rs`). It works today, but if it is shut down, like rclone's shared Google ID, users can't reach their files through Arx Runa until they sign in another way. All these users may also share a limit for how much the app can do in a few minutes. That wasn't tested.
 
 **After issue 141**, which builds the sign-in again and already has a place for a client ID.
 
@@ -602,18 +604,6 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 **Suggested fix:** one clean-up that compares the blobs in the cloud with the list, and only removes those that have been on no list for a long time. It must not remove the files of a device that hasn't sent its list yet.
 
 **How to test:** make a leftover in both ways, and run the clean-up while another device has uploaded files but not its list. Only the leftovers may go.
-
-### 88. Deleting many files makes the next sync very slow
-
-**Don't fix this on its own:** issue 140 will solve it ([Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)).
-
-**What happens:** after you delete files, the next sync removes their blobs from the cloud one at a time. A folder of 40 GB has about 10,000 blobs, so that can take hours. No other sync can start meanwhile, and the automatic lock can stop it (issue 58). Nothing is lost: the next sync goes on with the rest.
-
-**Why:** `drain_pending_deletions` (`src-tauri/src/storage/cloud/sync.rs`) sends one command to rclone for every blob, one after another.
-
-**Suggested fix:** delete each batch with one call. rclone can take a list of files (`rclone delete` with `--files-from`). Give it the options of `move_to_trash`, so that the blobs still go to the trash. Check first what it reports if only some of them can't be deleted, because those must stay in the queue.
-
-**How to test:** delete a few thousand blobs on a real cloud and measure the time. Also let one of them fail: it must be tried again.
 
 ### 94. A vault key of its own, in keyrings that are never overwritten
 
@@ -1012,20 +1002,6 @@ It doesn't wait for issue 94, because it is small, and somebody can lose their o
 
 **Suggested fix:** keep the copies in `Zeroizing<String>`, which is wiped when it is dropped. The answer to the window then needs a small type around it. What Tauri and the browser part of the window copy themselves can't be wiped from here. Issue 16 is the same for decrypted files.
 
-### 128. OneDrive can stop answering for minutes, and the app doesn't say so
-
-**Don't fix this on its own:** issue 140 will solve it ([Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)).
-
-**What happens:** after many requests in a few minutes, OneDrive answers "Too many requests" and asks the app to wait for about two minutes. rclone waits, but nobody else knows about it. The window looks as if the upload hangs. It is most likely in the first upload of a large vault.
-
-**How sure:** partly tested. The trial of Decision-013 met this limit with two vaults that synced without a pause for some minutes, and rclone's log shows the answer. In the app, it was only read in the code: nothing in `src-tauri/src/storage/cloud` looks for it.
-
-**Why:** rclone only writes it to its log, and `RunningRclone` (`src-tauri/src/storage/cloud/running_rclone.rs`) reads that without looking at it.
-
-**It can be related to issue 44:** all users of rclone share one login for OneDrive, and may share a limit too. That wasn't tested.
-
-**How to test:** let a mock rclone wait as long as OneDrive asked for. The window must say that OneDrive wants the app to wait, and the upload must go on after that.
-
 ### 129. The tests on the real clouds leave empty folders behind
 
 **What happens:** after each run, there are new empty folders in `arx-runa-test` on Google Drive and OneDrive. On 29 December 2026 there were 101 and 86. The six that were opened had no files in them.
@@ -1062,18 +1038,6 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **How to test:** add the storage of a vault as a backup too. Put a blob there that isn't on the list yet, and sync. The blob must stay.
 
-### 132. Deleting many files from the cloud takes very long
-
-**Don't fix this on its own:** issue 140 will solve it, together with issue 88, which has the same cause ([Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)).
-
-**What happens:** if you delete a large file or many files, the next sync can take very long, and the bar doesn't move. A file of 4 GB has about 1000 blobs. Until the sync is done, you can't change the password or the primary storage. If you close the app, the next sync goes on where it stopped.
-
-**Why:** the app sends one command to rclone for each blob, one after another (`drain_pending_deletions` in `src-tauri/src/storage/cloud/sync.rs` and `delete_removed_blobs` in `src-tauri/src/storage/cloud/backup.rs`). Each one costs about a second. It is worst for a backup that had the mode "Accumulating" in version 0.1.10 or older, because its first sync has to delete everything that was ever deleted from the vault.
-
-**Suggested fix:** give rclone a list of all blobs at once (`rclone delete --files-from`), and show the progress. Don't only add a time limit: then a backup on a slow cloud can grow faster than it is cleaned up.
-
-**How to test:** delete a file with many blobs and sync. rclone must be started only a few times.
-
 ### 134. One open vault, and one way to lock it
 
 **What to build:** [Decision-014](architecture-decisions/014-one-open-vault.md). It says what the open vault holds, what a lock stops, and what it waits for.
@@ -1095,7 +1059,7 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **The last step of adding a file must not be stopped halfway:** the database works on another thread, which goes on when the work is dropped. It could then put the file on the list after the next unlock has removed its parts. So `add_file` in `src-tauri/src/auth/session/vault_files.rs` only stops the encryption, and the lock waits for the rest. The tests in `src-tauri/src/tests/scenarios_lock.rs` check it, and stay. Look for the same in the other commands.
 
-**Work that stands still must not hold back the automatic lock.** The decision says that the timer only counts while nothing is borrowed. But reading a file from a network drive that is gone can take forever without an error, and the vault would then stay open. So `add_file` counts each piece of data that arrives as activity, and the timer goes on in between. Finished parts aren't enough: a photo is read completely before its first part is done, which can take long on a slow drive. Tests check both. Do the same in `run`: a sync gets such signs from its connection (`while_it_moves` in `src-tauri/src/storage/cloud/movement.rs`), or from each blob that is done.
+**Work that stands still must not hold back the automatic lock.** The decision says that the timer only counts while nothing is borrowed. But reading a file from a network drive that is gone can take forever without an error, and the vault would then stay open. So `add_file` counts each piece of data that arrives as activity, and the timer goes on in between. Finished parts aren't enough: a photo is read completely before its first part is done, which can take long on a slow drive. Tests check both. Do the same in `run`: a sync gets such signs from its connection (`while_it_moves` in `src-tauri/src/storage/cloud/movement.rs`), or from each blob that is sent or deleted. A pause that a cloud asks for must count as a sign too (`Pause` in `src-tauri/src/storage/cloud/pause.rs`): it can be longer than the time after which the vault locks.
 
 **Look at each step that changes something in the cloud and notes it here:** a lock now stops it halfway, as a crash does. Making or removing the login of a share belongs in `finish` together with the note. Adding a file, a sync and "Pull & Sync" were stopped at every point, and no file was missing. A test does the same with a backup (`test_backup_that_a_lock_stops_anywhere_is_complete_after_the_next_one`). Sharing wasn't tried.
 
@@ -1133,19 +1097,6 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 **Why:** `list_local_directory` (`src-tauri/src/ui/file_commands.rs`) returns everything that isn't a folder as a file, and `encrypt_new_file` (`src-tauri/src/storage/vault_ops/upload_file.rs`) opens it. Opening a pipe waits until another program writes to it.
 
 **Suggested fix:** let `encrypt_new_file` refuse what isn't an ordinary file, with an error that names the reason. **How to test:** on Linux, add a pipe made with `mkfifo`. It must fail at once.
-
-### 140. Delete many files at once, and say when a cloud wants the app to wait
-
-**What to build:** rule C8 of [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md), and deleting in batches.
-
-- **Deleting:** `CloudTransport` gets one function that deletes many files and says for each one if it worked. It uses rclone's `job/batch`. The queue of a sync, a backup and the deletion of a vault use it, a few hundred at a time, so that the bar moves and a lock loses little. A file that isn't there counts as deleted. What fails stays in the queue.
-- **Waiting:** with the detailed log (`-vv`), rclone 1.76.1 writes this when OneDrive wants the app to wait: `DEBUG : Too many requests. Trying again in 35 seconds.` Look for that line. `pacer: Rate limited, increasing sleep to …` isn't enough, because rclone also writes that when there is no internet. The detailed log can have the login in it, so follow C10. The window says that the cloud wants the app to wait, and for how long.
-
-**A pause must not count as standing still:** the app gives up when nothing has moved for five minutes (`while_it_moves` in `src-tauri/src/storage/cloud/movement.rs`). A cloud can ask for a longer pause, so that function must know about it. Deleting many files in one command would look like standing still too: `moved_by` in `running_rclone.rs` only counts bytes and list entries, and must also count what was deleted. It also sees when something moves, which the window can show. The log of rclone is read and thrown away in `RunningRclone::start` (`src-tauri/src/storage/cloud/running_rclone.rs`), so look for the line there.
-
-**Measured:** 10,000 deletions, calculated from 21 with four at once: 4 minutes on Backblaze B2, 40 on Google Drive and 25 on OneDrive, instead of 3 to 8 hours.
-
-**How to test:** delete a file with many blobs and let one of them fail: only that one may be tried again. Let a mock cloud ask for a pause that is longer than five minutes: the window must say so, and the upload must go on. Measure a few hundred deletions on the real clouds.
 
 ### 141. The backend signs in to a cloud, and saves renewed logins
 
@@ -1216,6 +1167,40 @@ It only happens with the very first files of a vault, if both start within a few
 **Why:** the app puts the shared files in `<folder>/shared/<id>/`. But the key for the other person, and the place in the package, are for `shared/<id>/` at the top of the bucket (`make_b2_share_login` in `src-tauri/src/storage/cloud/share_login.rs`). The one for Google Drive adds the vault's folder.
 
 **Fix:** put the vault's folder in front in both. `path_prefix` in the package is then the whole way from the bucket. **How to test:** `test_b2_login_of_a_share_works_until_it_is_removed` with a folder for the vault. It needs a key for the whole account.
+
+### 147. After a pause that a cloud asks for, everything stays slow for several times as long
+
+**What happens:** a cloud can ask the app to wait, mostly OneDrive after many requests. After the pause, rclone doesn't go on as before: it leaves a gap between two requests that is nearly as long as the pause, and makes it a quarter shorter each time. The window says that it goes on slowly. Nothing is lost.
+
+**Tested** with an imitation of OneDrive: after a pause of 8 seconds, 12 deletions took 32 seconds in total. A pause of two minutes would cost about eight.
+
+**Why:** it is built into rclone (`Calculate` in its `lib/pacer/pacers.go`), and no option changes it.
+
+**Suggested fix:** when the pause is over, let the connection call `fscache/clear`. rclone then starts at full speed again, also in the test. But commands that are already running keep the old speed. Try first on the real OneDrive if it then asks for the next pause sooner, because the slow start could be what prevents that.
+
+**How to test:** send files to OneDrive until it asks for a pause, with and without the fix, and compare how many arrive in an hour. Issue 149 is about the same part.
+
+### 148. A cloud that wants the app to wait while a vault is created or fetched isn't shown
+
+**What happens:** if a cloud asks for a pause then, the window only shows its usual progress. The app waits and goes on, so nothing fails. It is rare, because only a few small files are sent or fetched.
+
+**Why:** the message comes from the connections of the open vault (`OpenConnections` in `src-tauri/src/storage/cloud/connection.rs`), and here none is open yet. The bar at the bottom, which shows it, isn't there either.
+
+**Suggested fix:** let these commands give their connection an `on_pause` too, and say it in the text of their progress. **How to test:** create a vault in `ImitatedOneDrive` (`src-tauri/src/tests/imitated_onedrive.rs`) while it asks for a pause.
+
+### 149. The app doesn't always know how long a pause of a cloud lasts
+
+**What happens:** the bar at the bottom can say for some minutes that a cloud wants the app to wait, or that it goes on slowly, although everything is fast again or the sync is done. The other way round, a pause can be missed. If it is longer than five minutes, the app then gives up as if the storage had stopped, and the next sync goes on. No files are lost.
+
+**Why:** the app only knows pauses from rclone's log (`src-tauri/src/storage/cloud/pause.rs`), and that doesn't say everything. Each of these was tried with the bundled rclone and an imitation of OneDrive:
+
+- **`fscache/clear` ends the slow time**, because rclone then begins anew. The app does that before each look at the storage (`forget_folders` in `src-tauri/src/storage/cloud/rclone.rs`), but keeps the old pause.
+- **A second, shorter pause hides what is left of the first.** rclone still waits for the longer gap that it had planned before. That only matters after a pause of about ten minutes.
+- **An error text with a line break** splits the line that the app looks for. No real cloud is known to send one together with a pause.
+
+**Suggested fix:** let `forget_folders` end the pause if no other command is running, and end it too when the last command is done. For the other two, keep the longest gap that rclone can still have, and join lines that don't begin with a time. Do it together with issue 147, which changes the same.
+
+**How to test:** with `ImitatedOneDrive` (`src-tauri/src/tests/imitated_onedrive.rs`), ask for a pause, look at the storage after it, and check that nothing says any more that the app waits.
 
 ## Ideas for later
 

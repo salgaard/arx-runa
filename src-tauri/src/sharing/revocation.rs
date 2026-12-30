@@ -2,8 +2,8 @@
 
 use crate::sharing::error::SharingError;
 use crate::sharing::store::SharingStore;
-use crate::storage::cloud::CloudTransportError;
 use crate::storage::cloud::connection::Connector;
+use crate::storage::cloud::deletions::Deletions;
 use crate::storage::cloud::destination_session::list_destination_sessions;
 use crate::storage::{CloudTransport, SqlCipherMetadataStore};
 
@@ -11,8 +11,8 @@ use crate::storage::{CloudTransport, SqlCipherMetadataStore};
 /// and marking the share row as revoked.
 ///
 /// Revocation is retryable on partial failure: `SharingError::RevocationPartial`
-/// is returned if a blob deletion fails, with the index of the first failed
-/// deletion. The caller may retry by invoking `revoke_share` again.
+/// is returned if blob deletions fail, with the number of blobs that are left.
+/// The caller may retry by invoking `revoke_share` again.
 /// `revoked_at` is only written after ALL blob deletions succeed.
 ///
 /// If no other active shares reference the same `file_share_id`, the shared
@@ -41,15 +41,13 @@ pub(crate) async fn revoke_share(
             .await
             .map_err(|error| SharingError::CloudOperation(error.to_string()))?;
 
-        for (index, blob_path) in blob_paths.iter().enumerate() {
-            match cloud.move_to_trash(blob_path).await {
-                Ok(()) | Err(CloudTransportError::NotFound) => {}
-                Err(_) => {
-                    return Err(SharingError::RevocationPartial {
-                        failed_index: index,
-                    });
-                }
-            }
+        let mut left = blob_paths.len();
+        let mut deletions = Deletions::new(cloud, blob_paths);
+        while deletions.next_deleted().await.is_some() {
+            left -= 1;
+        }
+        if left > 0 {
+            return Err(SharingError::RevocationPartial { left });
         }
     }
 
@@ -491,11 +489,8 @@ mod tests {
         let result = revoke_share("share-1", 9_999, &store, &cloud).await;
 
         assert!(
-            matches!(
-                result,
-                Err(SharingError::RevocationPartial { failed_index: 0 })
-            ),
-            "expected RevocationPartial at index 0"
+            matches!(result, Err(SharingError::RevocationPartial { left: 1 })),
+            "expected RevocationPartial with one blob left"
         );
 
         let share = store

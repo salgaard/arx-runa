@@ -173,6 +173,23 @@ describe("Loading states: vault creation", function () {
     );
   });
 
+  // The backend sends this event when a cloud asks for a pause. `test_pause_has_the_form_that_the_window_reads` checks
+  // that it has this form.
+  it("says that a cloud wants the app to wait, until that is over", async function () {
+    const textAfter = async (state, expected) => {
+      const payload = { id: 1, storage: "My cloud", state };
+      await browser.execute((sent) => window.__TAURI__.event.emit("cloud-pause", sent), payload);
+      const info = await browser.$('[data-testid="sync-info"]');
+      await browser.waitUntil(async () => expected.test(await info.getText()), {
+        timeout: 10000,
+        timeoutMsg: `the bar at the bottom never said ${expected}`,
+      });
+    };
+    await textAfter({ kind: "waiting", secondsLeft: 120 }, /^My cloud wants the app to wait until \d\d:\d\d\./);
+    await textAfter({ kind: "slowed" }, /^My cloud wanted the app to wait\./);
+    await textAfter({ kind: "over" }, /^(Last|Never) synced/);
+  });
+
   after(async function () {
     // Clean up: lock the vault so the next spec suite starts from the picker.
     try {

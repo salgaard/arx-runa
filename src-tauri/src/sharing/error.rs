@@ -59,9 +59,9 @@ pub enum SharingError {
     /// It is forwarded directly to the frontend as `IpcError::SharingNotSupported`.
     #[error("sharing not supported by this destination: {0}")]
     NotSupported(String),
-    /// Revocation blob deletion stopped mid-loop; caller retries by re-invoking `revoke_share`.
-    #[error("revocation partial: failed at blob index {failed_index}")]
-    RevocationPartial { failed_index: usize },
+    /// Some blobs of a revoked share couldn't be deleted; caller retries by re-invoking `revoke_share`.
+    #[error("revocation partial: {left} blobs are left")]
+    RevocationPartial { left: usize },
     /// The requested outgoing share row does not exist.
     #[error("share not found")]
     ShareNotFound,
@@ -221,11 +221,8 @@ mod tests {
     /// Verifies `RevocationPartial` has the expected display text.
     #[test]
     fn test_sharing_error_revocation_partial_formats_expected_message() {
-        let error = SharingError::RevocationPartial { failed_index: 3 };
-        assert_eq!(
-            error.to_string(),
-            "revocation partial: failed at blob index 3"
-        );
+        let error = SharingError::RevocationPartial { left: 3 };
+        assert_eq!(error.to_string(), "revocation partial: 3 blobs are left");
     }
 
     /// Verifies `ShareNotFound` has the expected display text.

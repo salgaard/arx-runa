@@ -7,15 +7,17 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use crate::auth::SessionManager;
 use crate::auth::ceremonies::test_support::*;
+use crate::auth::{SessionEvent, SessionManager};
 use crate::platform::application_directories::data_directory;
 use crate::storage::cloud::connection::Connector;
 use crate::storage::cloud::destination_session::{DestinationSession, insert_destination_session};
 use crate::storage::cloud::login::Login;
+use crate::storage::cloud::pause::Pause;
 use crate::storage::cloud::{CloudTransport, CloudTransportError};
 use crate::storage::{DestinationType, RcloneTransport};
 use crate::tests::bundled_rclone::bundled_rclone;
+use crate::tests::imitated_onedrive::ImitatedOneDrive;
 use crate::ui::AppState;
 use crate::ui::auth_commands::try_build_and_swap_rclone_transport;
 use crate::ui::commands_common::prepare_opened_vault;
@@ -63,6 +65,33 @@ fn cloud_in(folder: &Path, secret: &str) -> DestinationSession {
         is_primary: true,
         device_id: None,
     }
+}
+
+/// OneDrive can ask for minutes, and the window looked as if the sync hung.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pause_that_a_cloud_asks_for_is_told_with_the_name_of_the_storage() {
+    let vault = create_tier_one_vault().await;
+    let mut events = vault.session.subscribe();
+    let cloud = ImitatedOneDrive::start();
+    let mut destination = cloud_in(Path::new(""), "");
+    destination.login = cloud.login();
+    let connector = connector_of(&vault.session).await;
+    let storage = connector.connect(&destination).unwrap();
+
+    cloud.ask_for_pause(Duration::from_secs(6));
+    storage.move_to_trash("vault/a.blob").await.unwrap();
+
+    let mut pauses = Vec::new();
+    while pauses.last() != Some(&None) {
+        let event = tokio::time::timeout(Duration::from_secs(60), events.recv()).await;
+        if let SessionEvent::CloudPause(event) = event.unwrap().unwrap() {
+            assert_eq!(event.storage, "Cloud");
+            pauses.push(event.pause);
+        }
+    }
+    assert!(matches!(pauses[0], Some(Pause::Asked { .. })), "{pauses:?}");
+    assert_eq!(cloud.deleted(), ["a.blob"]);
+    vault.session.lock().await;
 }
 
 async fn connector_of(session: &SessionManager) -> Connector {

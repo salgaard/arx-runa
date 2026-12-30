@@ -15,7 +15,7 @@ paths:
 - All HPKE open failures (KEM decap, CTX commitment mismatch, stream decrypt) emit `SharingError::AuthenticationFailed` with no source context; error text must not include `enc`, ciphertext, or CTX tag bytes
 - `SharingError::AuthenticationFailed` → `IpcError::AuthenticationFailed` with fixed user-safe string; `ipc` adapters must never include KEM/CTX context bytes
 - Contacts CRUD in `storage::sharing`; do not colocate in `storage::sqlcipher` — mirror destination-session split
-- Revocation blob deletion: sequential loop; on failure return `SharingError::RevocationPartial { failed_index }` with `shares.revoked_at` unchanged (retryable)
+- Revocation blob deletion: with `Deletions`, like all blobs; if some are left, return `SharingError::RevocationPartial { left }` with `shares.revoked_at` unchanged (retryable)
 - Shares never contain the vault's own `file_key`: `sharing::cloud` re-encrypts under a fresh share key, so revocation doesn't rotate `file_key`
 - `create_share` stops with `StorageEmptied` if nothing of the vault is left in its storage (`is_storage_emptied`). The app tells the user to delete the new folder that rclone may have made, and a share there would go with it
 - `revoke_share` deletes the shared blobs and the `file_shares` snapshot only for the last active share of a `file_share_id`; before that, they stay for the other recipients

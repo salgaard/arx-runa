@@ -278,6 +278,9 @@ pub fn run() {
                                 seconds_remaining,
                             );
                         }
+                        Ok(SessionEvent::CloudPause(pause)) => {
+                            crate::ui::events::emit_cloud_pause(&session_app_handle, pause);
+                        }
                         // A slow listener dropped events; the next state read recovers.
                         Err(RecvError::Lagged(_)) => continue,
                         Err(RecvError::Closed) => break,

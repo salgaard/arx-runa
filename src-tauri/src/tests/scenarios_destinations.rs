@@ -322,6 +322,8 @@ pub(super) fn destination(destination_id: &str, is_primary: bool) -> Destination
     }
 }
 
+type Progress<'a> = dyn Fn(u32, u32, Option<&str>) + Send + Sync + 'a;
+
 /// A vault with a primary storage and one backup.
 struct VaultWithBackup {
     vault: TierOneVault,
@@ -392,6 +394,10 @@ impl VaultWithBackup {
     }
 
     async fn push(&self) -> Result<(), SyncError> {
+        self.push_with(None).await
+    }
+
+    async fn push_with(&self, progress: Option<&Progress<'_>>) -> Result<(), SyncError> {
         push_vault(
             &self.vault.vault_db_path,
             &self.sqlcipher_key,
@@ -401,7 +407,7 @@ impl VaultWithBackup {
             &self.vault.header,
             self.staging.path(),
             &SyncConfig::default(),
-            None,
+            progress,
         )
         .await
         .map(|_| ())
@@ -632,6 +638,33 @@ async fn test_deleted_files_go_to_the_trash_in_the_storage_and_the_backup() {
         assert!(storage.list_blobs("vault/").await.unwrap().is_empty());
         assert_eq!(storage.trash().await, paths_of(&[&blob_name]));
     }
+}
+
+/// A large file has hundreds of blobs, and the bar stood still until the last one was there or gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_progress_of_a_sync_counts_each_upload_and_each_deletion() {
+    let vault = VaultWithBackup::create().await;
+    let pending = vault.staging.path().join("pending");
+    let mut deleted = Vec::new();
+    for _ in 0..3 {
+        let (node_id, _) = stage_one_file(&vault.store, &vault.key_encryption_key, &pending).await;
+        deleted.push(node_id);
+    }
+    vault.push().await.unwrap();
+    for node_id in deleted {
+        vault.store.delete_node(node_id).await.unwrap();
+    }
+    vault.add_file().await;
+    vault.add_file().await;
+
+    let steps = std::sync::Mutex::new(Vec::new());
+    let note = |done, total, _: Option<&str>| steps.lock().unwrap().push((done, total));
+    vault.push_with(Some(&note)).await.unwrap();
+
+    let mut steps = steps.into_inner().unwrap();
+    steps.dedup();
+    let expected: Vec<_> = (0..=5).map(|done| (done, 5)).collect();
+    assert_eq!(steps, expected);
 }
 
 /// Up to version 0.1.10, a backup could keep the contents of deleted files, but nobody could open them.

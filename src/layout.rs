@@ -127,7 +127,8 @@ pub fn Header() -> impl IntoView {
 
 // ─── SessionStatusBar ────────────────────────────────────────────────────────
 
-/// Footer status bar showing the last-synced timestamp and a lock button.
+/// Footer status bar showing the last-synced timestamp and a lock button. While a cloud wants the app to wait, it says
+/// that instead.
 ///
 /// The lock button clears Vault and Sync state and the file names in messages immediately
 /// (those hold sensitive file-list data) then awaits `lock_session` IPC before clearing Session state. This ordering
@@ -154,12 +155,13 @@ pub fn SessionStatusBar() -> impl IntoView {
 
     view! {
         <footer class="flex justify-between items-center p-4 bg-stone border-t border-steel text-sm">
-            <span class="text-text-secondary">
+            <span class="text-text-secondary" data-testid="sync-info">
                 {move || {
                     let state = sync.read();
-                    match &state.last_synced_at {
-                        Some(ts) => format!("Last synced: {}", format_relative_time(ts)),
-                        None => "Never synced".to_string(),
+                    match (state.cloud_pauses.first(), &state.last_synced_at) {
+                        (Some((_, text)), _) => text.clone(),
+                        (None, Some(ts)) => format!("Last synced: {}", format_relative_time(ts)),
+                        (None, None) => "Never synced".to_string(),
                     }
                 }}
             </span>
