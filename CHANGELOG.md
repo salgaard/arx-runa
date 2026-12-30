@@ -4,6 +4,8 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 
 ## Unreleased
 
+## 0.2.0 (30 December 2026)
+
 **When you update**
 
 - Update Arx Runa on all your devices at the same time. Version 0.1.10 and older can't read the list of files that a newer version has synced, and replace it without asking.
@@ -71,7 +73,6 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - An upload, a download or a look into a very large backup was stopped after five minutes, also when it was still going on. On a slow connection, large lists of files never arrived. Now Arx Runa only gives up when nothing has moved for five minutes.
 - After your computer has slept, a sync no longer fails because the internet needs a few seconds to come back.
 - Errors from the cloud are short and readable. If the Google Drive API is turned off, the message links to the page where you turn it on.
-
 - The backup mode "Accumulating — retain deleted files" is gone, because it didn't do what it promised: the contents of deleted files were kept, but nobody could open them. All backups now work like "Mirror" did, and the form says that files you delete are also deleted there.
 
 **Security**
