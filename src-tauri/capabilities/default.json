@@ -24,11 +24,8 @@
     "allow-delete-directory",
     "allow-delete-file",
     "allow-get-file-content",
-    "allow-list-remote",
     "allow-sync-to-cloud",
-    "allow-recover-from-cloud",
     "allow-get-sync-status",
-    "allow-migrate-vault",
     "allow-sync-backup",
     "allow-pull-and-reconcile",
     "allow-get-backup-health",
@@ -69,8 +66,6 @@
     "allow-is-path-on-removable-drive",
     "allow-video-scheme-base-url",
     "allow-prefetch-video",
-    "allow-check-cloud-configured",
-    "allow-configure-cloud",
     "allow-select-oauth-drive"
   ]
 }

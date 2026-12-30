@@ -6,6 +6,7 @@
 //! concurrent runs never collide, and blobs are deleted before assertions so
 //! the folder stays clean even when a test fails.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use uuid::Uuid;
@@ -19,7 +20,7 @@ use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
 use crate::storage::{
-    CloudEndpoint, DestinationSessionPublic, DestinationType, MetadataStore, RcloneTransport,
+    DestinationSessionPublic, DestinationType, MetadataStore, RcloneTransport,
     SqlCipherMetadataStore, SyncConfig, decrypt_file, push_vault, upload_file,
 };
 use crate::tests::bundled_rclone::bundled_rclone;
@@ -82,18 +83,9 @@ fn build_b2_transport(
         is_primary: true,
     };
 
-    let endpoint = CloudEndpoint {
-        provider: "b2".to_owned(),
-        bucket: bucket.to_owned(),
-        region: String::new(),
-        endpoint: String::new(),
-        path_prefix: path_prefix.to_owned(),
-    };
-
     RcloneTransport::new(
         bundled_rclone(),
         config_path.to_path_buf(),
-        &endpoint,
         &destination,
         SyncConfig::default(),
     )
@@ -143,6 +135,10 @@ async fn delete_a_list_and_a_blob(transport: &RcloneTransport) {
     upload_text(transport, DELETED_LIST, "with the first password").await;
     upload_text(transport, DELETED_LIST, "with the second password").await;
     upload_text(transport, DELETED_BLOB, "blob").await;
+    // Nobody may lose their only copy because a provider shows a new file too late, or can't tell its size.
+    let paths = [DELETED_BLOB, "vault/none.blob", "none/none.blob"].map(str::to_owned);
+    let found = transport.look_up(&paths).await.unwrap();
+    assert_eq!(found, HashMap::from([(DELETED_BLOB.to_owned(), Some(4))]));
     transport.delete_for_good(DELETED_LIST).await.unwrap();
     transport.move_to_trash(DELETED_BLOB).await.unwrap();
 }
@@ -241,18 +237,9 @@ fn build_gdrive_transport(
         is_primary: true,
     };
 
-    let endpoint = CloudEndpoint {
-        provider: "drive".to_owned(),
-        bucket: String::new(),
-        region: String::new(),
-        endpoint: String::new(),
-        path_prefix: path_prefix.to_owned(),
-    };
-
     RcloneTransport::new(
         bundled_rclone(),
         config_path.to_path_buf(),
-        &endpoint,
         &destination,
         SyncConfig::default(),
     )
@@ -306,18 +293,9 @@ fn build_onedrive_transport(
         is_primary: true,
     };
 
-    let endpoint = CloudEndpoint {
-        provider: "onedrive".to_owned(),
-        bucket: String::new(),
-        region: String::new(),
-        endpoint: String::new(),
-        path_prefix: path_prefix.to_owned(),
-    };
-
     RcloneTransport::new(
         bundled_rclone(),
         config_path.to_path_buf(),
-        &endpoint,
         &destination,
         SyncConfig::default(),
     )

@@ -1,8 +1,10 @@
 //! Scenario test: a real rclone, with a local folder as the cloud. It needs no login.
 
+use std::collections::HashMap;
+
 use crate::storage::{
-    CloudEndpoint, CloudTransport, DestinationSessionPublic, DestinationType, RcloneTransport,
-    SyncConfig, delete_vault_from_cloud,
+    CloudTransport, DestinationSessionPublic, DestinationType, RcloneTransport, SyncConfig,
+    delete_vault_from_cloud,
 };
 use crate::tests::bundled_rclone::bundled_rclone;
 
@@ -33,13 +35,6 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         .expect("rclone config create should execute");
     assert!(status.success(), "rclone config create failed");
 
-    let endpoint = CloudEndpoint {
-        provider: "local".to_owned(),
-        bucket: "bucket".to_owned(),
-        region: String::new(),
-        endpoint: String::new(),
-        path_prefix: "vault".to_owned(),
-    };
     let destination = DestinationSessionPublic {
         destination_id: uuid::Uuid::new_v4().hyphenated().to_string(),
         label: "integration".to_owned(),
@@ -52,7 +47,6 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
     let transport = RcloneTransport::new(
         rclone,
         config_path.clone(),
-        &endpoint,
         &destination,
         SyncConfig {
             max_concurrent: 1,
@@ -67,6 +61,14 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         .await
         .expect("upload source should be written");
 
+    // The folder of the storage isn't there yet. For so many files, rclone lists it.
+    let many: Vec<String> = (0..300).map(|index| format!("vault/{index}")).collect();
+    let found = transport
+        .look_up(&many)
+        .await
+        .expect("a missing folder is no error");
+    assert!(found.is_empty());
+
     transport
         .upload_blob(&upload_source, "round-trip/test.blob")
         .await
@@ -76,6 +78,13 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         .await
         .expect("list should succeed");
     assert!(!listed.is_empty(), "list should include uploaded object");
+    let paths = ["round-trip/test.blob", "round-trip/none", "none/none"].map(str::to_owned);
+    let found = transport
+        .look_up(&paths)
+        .await
+        .expect("a missing file is no error");
+    let size = b"integration-bytes".len() as u64;
+    assert_eq!(found, HashMap::from([(paths[0].clone(), Some(size))]));
 
     transport
         .download_blob("round-trip/test.blob", &download_target)
@@ -85,6 +94,26 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         tokio::fs::read(&download_target).await.unwrap(),
         b"integration-bytes"
     );
+
+    // A list of files often replaces one of the same size, and some storages keep no times. rclone must copy
+    // it anyway, in both directions.
+    let sent_at = std::fs::metadata(&upload_source)
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(&upload_source, b"INTEGRATION-BYTES").unwrap();
+    let file = std::fs::File::options().write(true).open(&upload_source);
+    file.unwrap().set_modified(sent_at).unwrap();
+    transport
+        .upload_blob(&upload_source, "round-trip/test.blob")
+        .await
+        .expect("upload should succeed");
+    transport
+        .download_blob("round-trip/test.blob", &download_target)
+        .await
+        .expect("download should succeed");
+    let replaced = std::fs::read(&download_target).unwrap();
+    assert_eq!(replaced, b"INTEGRATION-BYTES");
 
     transport
         .delete_for_good("round-trip/test.blob")

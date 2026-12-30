@@ -123,7 +123,7 @@ fn init_tracing() {
         .init();
 }
 
-/// Starts the Arx Runa Tauri runtime with 63 commands via `generate_handler!` plus `video_stream` registered separately (64 total).
+/// Starts the Arx Runa Tauri runtime with all commands, and `video_stream` beside them.
 pub fn run() {
     init_tracing();
     if let Err(error) = crate::ui::video_stream::register(tauri::Builder::default())
@@ -132,10 +132,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(crate::ui::AppState::construct_default())
         .invoke_handler(tauri::generate_handler![
-            // Auth (17)
+            // Auth
             ui::auth_commands::authenticate,
-            ui::auth_commands::check_cloud_configured,
-            ui::auth_commands::configure_cloud,
             ui::auth_commands::create_vault,
             ui::auth_commands::list_vaults,
             ui::auth_commands::change_password,
@@ -150,7 +148,7 @@ pub fn run() {
             ui::auth_commands::recover_vault_from_cloud_with_phrase,
             ui::auth_commands::scan_for_key_file,
             ui::auth_commands::is_path_on_removable_drive,
-            // Files (10)
+            // Files
             ui::file_commands::list_directory,
             ui::file_commands::upload_file,
             ui::file_commands::download_file,
@@ -158,19 +156,16 @@ pub fn run() {
             ui::file_commands::delete_directory,
             ui::file_commands::get_file_content,
             ui::file_commands::prefetch_video,
-            ui::file_commands::list_remote,
             ui::file_commands::stat_local_path,
             ui::file_commands::list_local_directory,
             ui::file_commands::create_vault_directory,
-            // Sync (7)
+            // Sync
             ui::sync_commands::sync_to_cloud,
-            ui::sync_commands::recover_from_cloud,
             ui::sync_commands::pull_and_reconcile,
             ui::sync_commands::get_sync_status,
-            ui::sync_commands::migrate_vault,
             ui::sync_commands::sync_backup,
             ui::sync_commands::get_backup_health,
-            // Destinations (10)
+            // Destinations
             ui::destination_commands::add_destination,
             ui::destination_commands::list_destinations,
             ui::destination_commands::delete_destination,
@@ -181,7 +176,7 @@ pub fn run() {
             ui::destination_commands::poll_oauth_setup,
             ui::destination_commands::select_oauth_drive,
             ui::destination_commands::cancel_oauth_setup,
-            // Sharing (11)
+            // Sharing
             ui::sharing_commands::export_public_key,
             ui::sharing_commands::get_own_public_key_b64,
             ui::sharing_commands::add_contact,
@@ -196,11 +191,11 @@ pub fn run() {
             ui::sharing_commands::list_received_shares,
             ui::sharing_commands::set_gdrive_service_account,
             ui::sharing_commands::has_gdrive_service_account,
-            // Shell (3)
+            // Shell
             ui::shell_commands::reveal_in_explorer,
             ui::shell_commands::compose_email_with_attachment,
             ui::shell_commands::open_url,
-            // Video streaming (1)
+            // Video streaming
             ui::video_stream::video_scheme_base_url,
         ])
         .setup(|app| {

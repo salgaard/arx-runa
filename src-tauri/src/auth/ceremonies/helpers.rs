@@ -78,6 +78,7 @@ pub(super) fn map_storage_check_error(error: SyncError) -> AuthenticationError {
             AuthenticationError::KeyChangeUnfinishedElsewhere
         }
         SyncError::OldKeysSyncedElsewhere => AuthenticationError::OldKeysSyncedElsewhere,
+        SyncError::StorageEmptied => AuthenticationError::StorageEmptied,
         error => {
             tracing::warn!(error = %error, "could not check the storage folder; nothing was changed");
             AuthenticationError::StorageUnreachable

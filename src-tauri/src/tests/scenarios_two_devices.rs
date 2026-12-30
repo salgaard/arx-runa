@@ -4,6 +4,7 @@
 //! The device with the old keys can't read what is in the cloud any more. It must stop, and
 //! leave the cloud as it is.
 
+use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -34,7 +35,7 @@ use crate::ui::auth_commands::{
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
-use crate::ui::sync_commands::{copy_vault_to_new_primary, pull_and_reconcile};
+use crate::ui::sync_commands::pull_and_reconcile;
 
 /// Returns every file in the cloud with its contents.
 pub(super) async fn contents_of(cloud: &MockCloudTransport) -> BTreeMap<String, Vec<u8>> {
@@ -105,6 +106,8 @@ pub(super) enum Event {
     AnswerIsLost,
     /// Another device writes this to the cloud first.
     OtherDeviceSyncs(BTreeMap<String, Vec<u8>>),
+    /// Another device writes this to the cloud as soon as the file has arrived.
+    OtherDeviceSyncsAfterwards(BTreeMap<String, Vec<u8>>),
 }
 
 /// A cloud where something happens when a file is uploaded to a path with `path_prefix`.
@@ -129,6 +132,11 @@ impl CloudTransport for CloudWithEvent {
                     return Err(CloudTransportError::AuthenticationFailed);
                 }
                 Event::OtherDeviceSyncs(contents) => restore(&self.cloud, contents).await,
+                Event::OtherDeviceSyncsAfterwards(contents) => {
+                    self.cloud.upload_blob(local_path, remote_path).await?;
+                    restore(&self.cloud, contents).await;
+                    return Ok(());
+                }
             }
         }
         self.cloud.upload_blob(local_path, remote_path).await
@@ -148,6 +156,13 @@ impl CloudTransport for CloudWithEvent {
 
     async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
         self.cloud.move_to_trash(remote_path).await
+    }
+
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        self.cloud.look_up(remote_paths).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
@@ -307,7 +322,7 @@ async fn test_recovery_phrase_can_be_set_up_on_a_device_that_fetched_the_vault_a
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_is_stopped_when_both_devices_changed_the_password() {
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
-    let full_cloud = FullCloud;
+    let full_cloud = FullCloud::of(&second.cloud);
     change_test_password(&second, &full_cloud, None)
         .await
         .expect("the password must change while the upload fails");
@@ -323,7 +338,7 @@ async fn test_sync_is_stopped_when_both_devices_changed_the_password() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_replaces_old_keys_after_changes_with_failed_uploads() {
     let (first, second) = create_vault_on_two_devices(Tier::Two).await;
-    let full_cloud = FullCloud;
+    let full_cloud = FullCloud::of(&first.cloud);
     for _ in 0..2 {
         let (key_file, result) = rotate_test_key_file(&first, &full_cloud).await;
         result.expect("the key file must change while the upload fails");
@@ -348,7 +363,7 @@ async fn test_sync_replaces_old_keys_after_changes_with_failed_uploads() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_repair_that_stops_halfway_keeps_the_old_device_out() {
     let (first, second) = create_vault_on_two_devices(Tier::One).await;
-    change_test_password(&first, &FullCloud, None)
+    change_test_password(&first, &FullCloud::of(&first.cloud), None)
         .await
         .expect("the password must change while the upload fails");
     let failing = CloudWithEvent {
@@ -498,7 +513,7 @@ async fn test_files_synced_before_a_key_change_reaches_the_cloud_are_not_replace
                 &phrase,
                 first.key_drive.join("unused.key"),
                 &test_session_manager(),
-                &FullCloud,
+                &FullCloud::of(&first.cloud),
             )
             .await
             .expect("the phrase must open the vault");
@@ -507,7 +522,7 @@ async fn test_files_synced_before_a_key_change_reaches_the_cloud_are_not_replace
                 .await
                 .expect("the vault must open");
         } else {
-            change_test_password(&first, &FullCloud, None)
+            change_test_password(&first, &FullCloud::of(&first.cloud), None)
                 .await
                 .expect("the password must change while the upload fails");
         }
@@ -654,7 +669,7 @@ async fn test_recovery_phrase_from_after_an_interrupted_repair_opens_the_copy_in
     let vault = create_vault_on_disk(Tier::One).await;
     let blob_name = add_waiting_file(&vault).await;
     vault.sync_with(&vault.cloud).await.expect("sync");
-    change_test_password(&vault, &FullCloud, None)
+    change_test_password(&vault, &FullCloud::of(&vault.cloud), None)
         .await
         .expect("the password must change while the upload fails");
     let failing = CloudWithEvent {
@@ -702,7 +717,7 @@ async fn test_recovery_phrase_from_after_an_interrupted_repair_opens_the_copy_in
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_after_a_key_change_in_an_older_version_lets_the_user_choose() {
     let (vault, outdated) = create_vault_on_two_devices(Tier::One).await;
-    change_test_password(&vault, &FullCloud, None)
+    change_test_password(&vault, &FullCloud::of(&vault.cloud), None)
         .await
         .expect("the password must change while the upload fails");
     forget_replaced_salts(&vault).await;
@@ -864,7 +879,7 @@ async fn test_pull_after_a_password_change_on_another_device_says_so() {
 /// A folder with unknown keys can be an old backup. The vault on this computer is then the good
 /// one, so the user must not be told to delete it.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_move_to_a_folder_with_unknown_keys_is_refused_as_a_backup() {
+async fn test_backup_with_unknown_keys_can_not_become_the_primary_storage() {
     let (vault, other) = create_vault_on_two_devices(Tier::One).await;
     change_test_password(&other, &other.cloud, None)
         .await
@@ -873,26 +888,6 @@ async fn test_move_to_a_folder_with_unknown_keys_is_refused_as_a_backup() {
     let before = contents_of(&folder).await;
     let staging = vault.directory.join("staging");
 
-    let moved = copy_vault_to_new_primary(
-        &MockCloudTransport::new(),
-        &folder,
-        &*vault.open_store().await,
-        &[],
-        &vault.vault_db_path,
-        &vault.sqlcipher_key().await,
-        &vault.manifest_key().await,
-        &vault.vault_id,
-        &vault.saved_header(),
-        &staging,
-        &Channel::new(|_| Ok(())),
-    )
-    .await;
-
-    assert!(
-        matches!(&moved, Err(IpcError::InvalidInput(message))
-            if message.starts_with("A backup has this vault with another password")),
-        "{moved:?}"
-    );
     let missing_files = count_files_missing_from_backup(
         &*vault.open_store().await,
         &staging,
@@ -902,7 +897,7 @@ async fn test_move_to_a_folder_with_unknown_keys_is_refused_as_a_backup() {
     .await;
     assert!(
         matches!(missing_files, Err(SyncError::BackupHasUnknownKeys)),
-        "it may not become the primary storage either: {missing_files:?}"
+        "{missing_files:?}"
     );
     assert_unchanged(&folder, &before).await;
 }
@@ -918,9 +913,13 @@ async fn test_sync_repairs_the_cloud_after_an_interrupted_change_in_an_older_ver
             .expect("the recovery phrase must be set up");
         vault.sync_with(&vault.cloud).await.expect("sync");
         let old_header = vault.saved_header();
-        change_test_password(&vault, &FullCloud, Some(phrase.as_bytes()))
-            .await
-            .expect("the password must change while the upload fails");
+        change_test_password(
+            &vault,
+            &FullCloud::of(&vault.cloud),
+            Some(phrase.as_bytes()),
+        )
+        .await
+        .expect("the password must change while the upload fails");
         forget_replaced_salts(&vault).await;
         undo_the_last_step(&vault, &old_header).await;
         vault.session.lock().await;
@@ -951,7 +950,7 @@ async fn test_sync_repairs_the_cloud_after_an_interrupted_change_in_an_older_ver
 #[tokio::test(flavor = "multi_thread")]
 async fn test_deleted_header_is_replaced_before_the_files_are_uploaded() {
     let (vault, outdated) = create_vault_on_two_devices(Tier::One).await;
-    change_test_password(&vault, &FullCloud, None)
+    change_test_password(&vault, &FullCloud::of(&vault.cloud), None)
         .await
         .expect("the password must change while the upload fails");
     forget_replaced_salts(&vault).await;
@@ -1010,6 +1009,13 @@ impl CloudTransport for CloudThatChecksTheNote<'_> {
 
     async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
         self.cloud.move_to_trash(remote_path).await
+    }
+
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        self.cloud.look_up(remote_paths).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {

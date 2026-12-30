@@ -498,7 +498,6 @@ async fn test_photo_upload_of_damaged_file_returns_original_bytes() {
 mod sync_to_destination_tests {
     use std::collections::HashSet;
 
-    use tauri::ipc::Channel;
     use uuid::Uuid;
 
     use crate::auth::ceremonies::test_support::*;
@@ -511,7 +510,6 @@ mod sync_to_destination_tests {
         upload_vault_header,
     };
     use crate::storage::staging::ensure_staging_directory;
-    use crate::ui::sync_commands::copy_vault_to_new_primary;
 
     const DEST_ID: &str = "test-backup-dest";
 
@@ -657,71 +655,6 @@ mod sync_to_destination_tests {
                 .unwrap(),
             Some(other_header.vault_id),
             "the other vault's header must still be there"
-        );
-    }
-
-    /// Moving a vault writes a manifest and a header, so a folder that holds another vault
-    /// must be refused before anything is written.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_moving_a_vault_leaves_another_vaults_folder_alone() {
-        let ctx = setup().await;
-
-        let new_primary = MockCloudTransport::new();
-        let mut other_header = ctx.vault.header.clone();
-        other_header.vault_id = Uuid::new_v4().to_string();
-        upload_vault_header(&other_header, &new_primary, ctx.staging.path())
-            .await
-            .unwrap();
-
-        let blob_name = Uuid::new_v4().to_string();
-        let staged_blob = ctx.staging.path().join(format!("{blob_name}.blob"));
-        tokio::fs::write(&staged_blob, b"encrypted blob payload")
-            .await
-            .unwrap();
-        let empty_folder = MockCloudTransport::new();
-        let progress = Channel::new(|_| Ok(()));
-        let move_to = |folder: MockCloudTransport| {
-            let (ctx, blob_name, progress) = (&ctx, &blob_name, &progress);
-            async move {
-                copy_vault_to_new_primary(
-                    &MockCloudTransport::new(),
-                    &folder,
-                    &ctx.store,
-                    std::slice::from_ref(blob_name),
-                    &ctx.vault.vault_db_path,
-                    &ctx.sqlcipher_key,
-                    &ctx.manifest_key,
-                    &ctx.vault.vault_id,
-                    &ctx.vault.header,
-                    ctx.staging.path(),
-                    progress,
-                )
-                .await
-            }
-        };
-
-        let result = move_to(new_primary.clone()).await;
-        assert!(result.is_err(), "the move must be refused");
-        assert_eq!(
-            new_primary.list_blobs("").await.unwrap(),
-            [VAULT_HEADER_BLOB_NAME],
-            "nothing may be added to the other vault's folder"
-        );
-        assert_eq!(
-            read_cloud_vault_id(&new_primary, ctx.staging.path())
-                .await
-                .unwrap(),
-            Some(other_header.vault_id),
-            "the other vault's header must still be there"
-        );
-
-        move_to(empty_folder.clone())
-            .await
-            .expect("moving to an empty folder must work");
-        assert_eq!(
-            empty_folder.list_blobs("").await.unwrap().len(),
-            3,
-            "the blob, the manifest and the header must be in the new folder"
         );
     }
 

@@ -37,7 +37,7 @@ The one thing the cloud does learn is a lower bound on how much data you have â€
 
 ## Staging is local and temporary
 
-Before any chunk reaches the cloud, it passes through a local staging directory on your device. Chunks are encrypted and written to staging first, then uploaded by the sync layer, then deleted from staging once the upload is confirmed. The staging directory is never exposed to the cloud and is cleared of orphaned blobs on startup. The cloud receives only finished, encrypted blobs.
+Before any chunk reaches the cloud, it passes through a local staging directory on your device. Chunks are encrypted and written to staging first, then uploaded by the sync layer, then deleted from staging when the sync is done. The staging directory is never exposed to the cloud and is cleared of orphaned blobs on startup. The cloud receives only finished, encrypted blobs.
 
 ## Rclone as the transport layer
 
@@ -51,7 +51,7 @@ Cloud credentials are never written to disk in plaintext. They are stored as enc
 
 You can configure one primary destination and any number of backup destinations. Every sync first goes to the primary, and then copies what is new to the backups. It also compares each backup with the vault and copies files that are missing, for example after an interrupted sync. If something can't be copied, the backup shows a failure until it works. Files that you delete are also deleted from the backups, so a backup doesn't help against deleting a file by mistake. Because the blobs are already encrypted before they leave your device, copying them to a second cloud provider requires no re-encryption â€” the same XChaCha20-Poly1305 ciphertext lands verbatim on the backup. Losing your primary provider does not mean losing your data.
 
-Each vault needs its own folder, because two vaults in the same folder would overwrite each other. Arx Runa checks this before it creates, syncs, backs up or moves a vault, and before it changes the password, key file or recovery phrase. If the folder already holds another vault, it stops and changes nothing.
+Each vault needs its own folder, because two vaults in the same folder would overwrite each other. Arx Runa checks this before it creates, syncs or backs up a vault, and before it changes the password, key file or recovery phrase. If the folder already holds another vault, it stops and changes nothing.
 
 ## The vault header in the cloud
 
@@ -113,9 +113,22 @@ If two devices send their lists within the same few seconds, one list can still 
 
 Update Arx Runa on all your devices at the same time. Version 0.1.10 and older can't open a list that a newer version has synced, and replace it without asking.
 
+## When an upload doesn't arrive
+
+A provider can accept a file without an error, and still nobody can see it. On Google Drive, that can happen if the vault's folder is put in the trash during a sync. So Arx Runa looks for everything that it has sent, and reads the list of files and the vault header back. Your new files stay on this computer until all of that is in the cloud. If something is missing, the sync isn't done, and the app says so. The next sync only sends what isn't there yet.
+
+## When the vault's folder is gone
+
+You can delete, move or rename the vault's folder in the cloud by mistake, or its drive isn't connected. Arx Runa notices that nothing of the vault is there any more, and changes nothing. Until the folder is back, every sync stops with a message, and what you haven't synced stays on this computer. You can't share files or change the password until then either.
+
+- **The folder is in the trash:** if there is a new folder with the same name, delete that one first. Then restore the old one and sync again. Google Drive could otherwise have both, and Arx Runa would use the new one. The table above says how long a provider keeps deleted files.
+- **The files are gone for good:** Arx Runa doesn't keep synced files on this computer, so only a backup still has them. Make it the primary storage on the Destinations page. Without a backup, add another storage there and make that one the primary: the vault then goes on with the files that weren't synced yet, and the others can't be opened any more.
+
+Single files that somebody deletes in the folder aren't noticed until you open them. You can restore them from the trash in the same way.
+
 ## Sync sequence
 
-The diagram below shows a complete push and pull cycle, including conflict detection. All blob uploads are randomised in order and parallelised; the manifest backup is uploaded last, after all chunks are confirmed. If the cloud still has an old password or key file, the first two steps described above come before the chunks.
+The diagram below shows a complete push and pull cycle, including conflict detection. All blob uploads are randomised in order and parallelised; the manifest backup is uploaded last, after the cloud has shown all chunks. If the cloud still has an old password or key file, the first two steps described above come before the chunks.
 
 ```mermaid
 sequenceDiagram
@@ -151,37 +164,31 @@ sequenceDiagram
     Sync->>Meta: get all staged blob_names
     Sync->>Sync: Fisher-Yates shuffle(blob_list)
     
-    note over Sync,Cloud: Concurrent upload (4 Rclone processes via JoinSet)
-    
+    Sync->>RT: look_up(all blobs), so that those of a stopped sync aren't sent again
+    RT-->>Sync: names and sizes
+    note over Sync,Cloud: Concurrent upload with 4 Rclone processes at a time
+
     par Upload blob 1
         Sync->>RT: upload_blob(staging/uuid1.blob)
         RT->>Cloud: rclone copyto vault/uuid1.blob
         Cloud-->>RT: ok
         RT-->>Sync: ok
-        Sync->>Stage: delete staging/uuid1.blob
-    and Upload blob 2
+    and Upload blob 2 to 4
         Sync->>RT: upload_blob(staging/uuid2.blob)
         RT->>Cloud: rclone copyto vault/uuid2.blob
         Cloud-->>RT: ok
         RT-->>Sync: ok
-        Sync->>Stage: delete staging/uuid2.blob
-    and Upload blob 3
-        Sync->>RT: upload_blob(staging/uuid3.blob)
-        RT->>Cloud: rclone copyto vault/uuid3.blob
-        Cloud-->>RT: ok
-        RT-->>Sync: ok
-        Sync->>Stage: delete staging/uuid3.blob
-    and Upload blob 4
-        Sync->>RT: upload_blob(staging/uuid4.blob)
-        RT->>Cloud: rclone copyto vault/uuid4.blob
-        Cloud-->>RT: ok
-        RT-->>Sync: ok
-        Sync->>Stage: delete staging/uuid4.blob
     end
-    
-    note over Sync: Repeat for next batch until all blobs uploaded
+    note over Sync: Repeat until all blobs are uploaded
+    Sync->>RT: look_up(all blobs)
+    RT->>Cloud: rclone lsjson
+    Cloud-->>RT: names and sizes
+    RT-->>Sync: names and sizes
+    break a blob is missing or has another size
+        Sync-->>User: STOPPED - all blobs are still on this computer
+    end
     Sync->>RT: check the header and the manifest backup again
-    break another device has synced or changed the keys meanwhile
+    break nothing of the vault is left, or another device has synced or changed the keys
         Sync-->>User: CONFLICT or STOPPED - the list in the cloud isn't replaced
     end
     Sync->>Meta: increment_snapshot_counter() #45;#62; new_counter, new sync ID
@@ -190,9 +197,12 @@ sequenceDiagram
     Sync->>RT: upload_blob(temp, manifest/manifest-backup.blob)
     RT->>Cloud: rclone copyto
     Cloud-->>RT: ok
+    Sync->>RT: read the manifest backup back and compare it
     Sync->>RT: upload_blob(vault-header.json, vault-header.json)
     RT->>Cloud: rclone copyto
     Cloud-->>RT: ok
+    Sync->>RT: read the header back and compare it
+    Sync->>Stage: delete the blobs that were sent
     Sync-->>User: push complete (new_counter blobs synced)
 
     note over User,Cloud: Pull Flow (new-device recovery)
@@ -213,36 +223,14 @@ sequenceDiagram
     RT-->>Sync: temp file
     Sync->>Sync: decrypt manifest backup with manifest_key
     Sync->>Meta: import SQLCipher DB (keyed with sqlcipher_key)
-    Sync->>Meta: get all chunk rows #45;#62; (blob_name, blake3_checksum)
-    
-    note over Sync,Cloud: Concurrent download (4 Rclone processes via JoinSet)
-    
-    par Download blob 1
-        Sync->>RT: download_blob(vault/uuid1.blob)
-        RT->>Cloud: rclone copyto vault/uuid1.blob
-        Cloud-->>RT: uuid1.blob
-        RT-->>Sync: staging/uuid1.blob
-        Sync->>Sync: Verify BLAKE3 (delete + record failure on mismatch)
-    and Download blob 2
-        Sync->>RT: download_blob(vault/uuid2.blob)
-        RT->>Cloud: rclone copyto vault/uuid2.blob
-        Cloud-->>RT: uuid2.blob
-        RT-->>Sync: staging/uuid2.blob
-        Sync->>Sync: Verify BLAKE3
-    and Download blob 3
-        Sync->>RT: download_blob(vault/uuid3.blob)
-        RT->>Cloud: rclone copyto vault/uuid3.blob
-        Cloud-->>RT: uuid3.blob
-        RT-->>Sync: staging/uuid3.blob
-        Sync->>Sync: Verify BLAKE3
-    and Download blob 4
-        Sync->>RT: download_blob(vault/uuid4.blob)
-        RT->>Cloud: rclone copyto vault/uuid4.blob
-        Cloud-->>RT: uuid4.blob
-        RT-->>Sync: staging/uuid4.blob
-        Sync->>Sync: Verify BLAKE3
-    end
-    
-    note over Sync: Repeat for next batch until all blobs downloaded
-    Sync-->>User: pull complete (any failures reported)
+    Sync-->>User: the vault is open, without the blobs
+
+    note over User,Cloud: Later, when a file is opened
+    User->>Sync: open a file
+    Sync->>Meta: get the chunk rows of the file #45;#62; (blob_name, blake3_checksum)
+    Sync->>RT: download_blob(vault/uuid1.blob)
+    RT->>Cloud: rclone copyto vault/uuid1.blob
+    Cloud-->>RT: uuid1.blob
+    RT-->>Sync: staging/uuid1.blob
+    Sync->>Sync: Verify BLAKE3 (delete and stop on mismatch)
 ```

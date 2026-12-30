@@ -23,7 +23,7 @@ use crate::auth::{
     recover_with_phrase,
 };
 use crate::storage::cloud::mock::CloudTransportErrorKind;
-use crate::storage::cloud::{MANIFEST_BACKUP_BLOB_NAME, SyncError};
+use crate::storage::cloud::{CloudTransport, MANIFEST_BACKUP_BLOB_NAME, SyncError};
 use crate::storage::prepare_vault_storage;
 use crate::ui::auth_commands::delete_vault;
 use crate::ui::state::AppState;
@@ -866,7 +866,7 @@ async fn test_fetch_uses_the_header_of_an_interrupted_password_change() {
     let root = root_of(&vault).await;
     add_file(&vault, root, "waiting.txt").await;
     let old_header = vault.saved_header();
-    let full_cloud = super::scenarios_key_change::FullCloud;
+    let full_cloud = super::scenarios_key_change::FullCloud::of(&vault.cloud);
     let changed = change_test_password(&vault, &full_cloud, None).await;
     assert!(matches!(changed, Ok(false)), "{changed:?}");
     vault.session.lock().await;
@@ -889,6 +889,26 @@ async fn test_fetch_uses_the_header_of_an_interrupted_password_change() {
         .expect("the next sync must send the new keys");
 }
 
+/// Somebody has deleted the list in the cloud, but the one on this computer has everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_with_the_phrase_uses_the_copy_here_if_the_cloud_has_no_list() {
+    let mut vault = create_vault_on_disk(Tier::One).await;
+    let phrase = set_up_test_recovery(&vault, TEST_PASSWORD).await.unwrap();
+    let root = root_of(&vault).await;
+    add_file(&vault, root, "synced.txt").await;
+    vault.sync_with(&vault.cloud).await.expect("sync");
+    vault.session.lock().await;
+    std::fs::remove_file(&vault.header_path).unwrap();
+    let deletion = vault.cloud.delete_for_good(MANIFEST_BACKUP_BLOB_NAME).await;
+    deletion.expect("the list must be deleted");
+
+    let copy = fetch(&mut vault, Login::Phrase(&phrase, None)).await;
+
+    assert_eq!(copy.expect("fetch"), CopyOnThisComputer::Used);
+    let synced = files([("synced.txt", "synced.txt")]);
+    assert_eq!(open_all_files(&vault).await, synced);
+}
+
 /// The password was changed on two devices, and here that was interrupted. The cloud has the keys and files
 /// of the other device, so a recovery here may not claim that it has replaced them.
 #[tokio::test(flavor = "multi_thread")]
@@ -898,7 +918,7 @@ async fn test_fetch_with_the_phrase_does_not_replace_keys_that_another_device_ma
     vault.sync_with(&vault.cloud).await.expect("sync");
     let second = vault.fetch_on_second_device().await;
     let old_header = vault.saved_header();
-    let full_cloud = super::scenarios_key_change::FullCloud;
+    let full_cloud = super::scenarios_key_change::FullCloud::of(&vault.cloud);
     let changed = change_test_password(&vault, &full_cloud, Some(phrase.as_bytes())).await;
     assert!(matches!(changed, Ok(false)), "{changed:?}");
     let root = root_of(&vault).await;

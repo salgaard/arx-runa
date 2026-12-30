@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -34,6 +35,9 @@ pub const OLD_LISTS: &str = "old lists";
 /// Path for [`MockCloudTransport::inject_failure`] that lets emptying the trash fail.
 #[cfg(any(test, feature = "test-utils"))]
 pub const TRASH: &str = "trash";
+/// Path for [`MockCloudTransport::inject_failure`] that lets a look for files fail.
+#[cfg(any(test, feature = "test-utils"))]
+pub const LOOKS: &str = "looks";
 
 /// In-memory cloud transport backed by a `HashMap<String, Vec<u8>>`.
 #[derive(Debug, Default, Clone)]
@@ -47,6 +51,14 @@ pub struct MockCloudTransport {
     last_trash_start: Arc<Mutex<Option<Option<String>>>>,
     destination_id: Arc<OnceLock<String>>,
     largest_download: Arc<AtomicUsize>,
+    /// Uploads to paths that start with this go into the trash, without an error.
+    lost_prefix: Arc<Mutex<Option<String>>>,
+    /// How many looks don't show new files yet.
+    slow_looks: Arc<AtomicUsize>,
+    looks: Arc<AtomicUsize>,
+    hides_sizes: Arc<AtomicBool>,
+    /// The upload to this path takes a second.
+    slow_path: Arc<Mutex<Option<String>>>,
     #[cfg(any(test, feature = "test-utils"))]
     failure_paths: Arc<Mutex<HashMap<String, (CloudTransportErrorKind, usize)>>>,
 }
@@ -65,6 +77,32 @@ impl MockCloudTransport {
     /// Returns the paths of the files that still have an old version with other contents.
     pub async fn old_versions(&self) -> Vec<String> {
         self.old_versions.lock().await.iter().cloned().collect()
+    }
+
+    /// Lets uploads to paths that start with `prefix` go into the trash without an error, as Google Drive
+    /// does when rclone still remembers a folder that is there. `None` ends that.
+    pub async fn lose_uploads_to(&self, prefix: Option<&str>) {
+        *self.lost_prefix.lock().await = prefix.map(str::to_owned);
+    }
+
+    /// Lets the next `times` looks show nothing, as a provider that needs a moment to show new files.
+    pub fn show_nothing_for(&self, times: usize) {
+        self.slow_looks.store(times, Ordering::SeqCst);
+    }
+
+    /// Lets looks show no sizes, as some providers do.
+    pub fn hide_sizes(&self) {
+        self.hides_sizes.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets the upload to this path take a second. Others can fail meanwhile.
+    pub async fn slow_down_upload_to(&self, path: &str) {
+        *self.slow_path.lock().await = Some(path.to_owned());
+    }
+
+    /// Returns how often files were looked up.
+    pub fn looks(&self) -> usize {
+        self.looks.load(Ordering::SeqCst)
     }
 
     /// Returns how often the trash was emptied.
@@ -103,6 +141,17 @@ impl MockCloudTransport {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
+    /// Lets the next `times` downloads of `path` fail, but not its upload.
+    pub async fn inject_download_failures(
+        &self,
+        path: &str,
+        kind: CloudTransportErrorKind,
+        times: usize,
+    ) {
+        self.inject_failures(&download_of(path), kind, times).await;
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
     async fn check_failure(&self, path: &str) -> Result<(), CloudTransportError> {
         let maybe_kind = {
             let mut failure_paths = self.failure_paths.lock().await;
@@ -138,6 +187,11 @@ impl MockCloudTransport {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+fn download_of(path: &str) -> String {
+    format!("download of {path}")
+}
+
 #[async_trait]
 impl CloudTransport for MockCloudTransport {
     async fn upload_blob(
@@ -148,7 +202,15 @@ impl CloudTransport for MockCloudTransport {
         #[cfg(any(test, feature = "test-utils"))]
         self.check_failure(remote_path).await?;
 
+        if self.slow_path.lock().await.as_deref() == Some(remote_path) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         let bytes = tokio::fs::read(local_path).await?;
+        let lost_prefix = self.lost_prefix.lock().await.clone();
+        if lost_prefix.is_some_and(|prefix| remote_path.starts_with(&prefix)) {
+            self.trash.lock().await.insert(remote_path.to_owned());
+            return Ok(());
+        }
         let replaced = self
             .blobs
             .lock()
@@ -169,7 +231,10 @@ impl CloudTransport for MockCloudTransport {
         local_path: &Path,
     ) -> Result<(), CloudTransportError> {
         #[cfg(any(test, feature = "test-utils"))]
-        self.check_failure(remote_path).await?;
+        {
+            self.check_failure(remote_path).await?;
+            self.check_failure(&download_of(remote_path)).await?;
+        }
 
         let bytes = self
             .blobs
@@ -238,6 +303,29 @@ impl CloudTransport for MockCloudTransport {
         Ok(self.trash_position.lock().await.take())
     }
 
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        #[cfg(any(test, feature = "test-utils"))]
+        self.check_failure(LOOKS).await?;
+        let one_less = |times: usize| times.checked_sub(1);
+        let shows_nothing =
+            self.slow_looks
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        if shows_nothing.is_ok() {
+            return Ok(HashMap::new());
+        }
+        let blobs = self.blobs.lock().await;
+        let found = remote_paths.iter().filter_map(|path| {
+            let size = blobs.get(path)?.len() as u64;
+            let is_known = !self.hides_sizes.load(Ordering::SeqCst);
+            Some((path.clone(), is_known.then_some(size)))
+        });
+        Ok(found.collect())
+    }
+
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
         #[cfg(any(test, feature = "test-utils"))]
         self.check_failure(remote_prefix).await?;
@@ -271,17 +359,11 @@ impl CloudTransport for MockCloudTransport {
         let new_id = || uuid::Uuid::new_v4().to_string();
         Some(self.destination_id.get_or_init(new_id))
     }
-
-    async fn cleanup_session_artifacts(&self) -> Result<(), CloudTransportError> {
-        // No-op for mock; in-memory storage doesn't have artifacts to clean.
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::cloud::CloudEndpoint;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -581,37 +663,5 @@ mod tests {
 
         let result = transport.upload_blob(&missing_path, "vault/io").await;
         assert!(matches!(result, Err(CloudTransportError::IoError(_))));
-    }
-
-    #[test]
-    fn test_cloud_endpoint_serde_round_trip_preserves_all_fields() {
-        let endpoint = CloudEndpoint {
-            provider: "s3".to_string(),
-            bucket: "bucket-name".to_string(),
-            region: "".to_string(),
-            endpoint: "".to_string(),
-            path_prefix: "vaults/a".to_string(),
-        };
-
-        let json = serde_json::to_string(&endpoint).unwrap();
-        let decoded: CloudEndpoint = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, endpoint);
-    }
-
-    #[test]
-    fn test_cloud_endpoint_equality_differs_when_path_prefix_differs() {
-        let endpoint_a = CloudEndpoint {
-            provider: "s3".to_string(),
-            bucket: "bucket-name".to_string(),
-            region: "us-east-1".to_string(),
-            endpoint: "https://example.com".to_string(),
-            path_prefix: "vaults/a".to_string(),
-        };
-        let endpoint_b = CloudEndpoint {
-            path_prefix: "vaults/b".to_string(),
-            ..endpoint_a.clone()
-        };
-
-        assert_ne!(endpoint_a, endpoint_b);
     }
 }

@@ -1,5 +1,6 @@
 //! Production rclone-backed cloud transport implementation.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use super::remote_path::{
     compose_remote_root, validate_remote_name, validate_remote_path, validate_remote_prefix,
 };
 use super::storage_folder::StorageFolder;
-use super::{CloudEndpoint, CloudTransport, CloudTransportError, DestinationType, SyncConfig};
+use super::{CloudTransport, CloudTransportError, DestinationType, SyncConfig};
 use async_trait::async_trait;
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -27,6 +28,13 @@ const MOVE_TO_TRASH: [&str; 3] = [
     "--onedrive-hard-delete=false",
     "--b2-hard-delete=false",
 ];
+
+/// Up to this many files, `look_up` asks for each one. On Google Drive that takes 17 seconds for 256. Above,
+/// it lists the folder, which takes about a second for 1,000 files, also for those that nobody asked for.
+const MOST_SINGLE_LOOKS: usize = 256;
+/// How long that listing may take. Enough for a vault with a million blobs. If nothing arrives any more, rclone
+/// gives up by itself after five minutes.
+const LISTING_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// How often a limited download is started, as often as rclone does it for the others.
 const LIMITED_DOWNLOAD_TRIES: usize = 3;
@@ -123,7 +131,6 @@ impl RcloneTransport {
     pub fn new(
         binary_path: PathBuf,
         session_config_path: PathBuf,
-        _endpoint: &CloudEndpoint,
         destination: &DestinationSessionPublic,
         sync_config: SyncConfig,
     ) -> Result<Self, CloudTransportError> {
@@ -268,6 +275,69 @@ impl RcloneTransport {
 struct LsJsonEntry {
     #[serde(rename = "Path")]
     path: String,
+    /// `-1` if the provider can't tell it.
+    #[serde(rename = "Size", default)]
+    size: Option<i64>,
+}
+
+fn parse_lsjson(output: &str) -> Result<Vec<LsJsonEntry>, CloudTransportError> {
+    serde_json::from_str(output)
+        .map_err(|error| CloudTransportError::Other(format!("invalid lsjson output: {error}")))
+}
+
+impl RcloneTransport {
+    /// Looks for the files whose paths are in the file `names`, see [`CloudTransport::look_up`].
+    async fn look(
+        &self,
+        names: &Path,
+        option: Option<&str>,
+        limit: Duration,
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        let mut args = self.base_args();
+        args.push(OsString::from("lsjson"));
+        args.push(OsString::from(&self.remote_root));
+        args.push(OsString::from("--files-from-raw"));
+        args.push(names.as_os_str().to_os_string());
+        args.extend(option.map(OsString::from));
+        args.push(OsString::from("--recursive"));
+        args.push(OsString::from("--files-only"));
+        args.push(OsString::from("--no-mimetype"));
+        args.push(OsString::from("--no-modtime"));
+        let output = match self.runner.run(args, limit).await {
+            // Only a listing says that: the folder itself is gone.
+            Err(CloudTransportError::NotFound) => return Ok(HashMap::new()),
+            result => result?,
+        };
+        let found = parse_lsjson(&output)?.into_iter().map(|entry| {
+            let size = entry.size.and_then(|size| u64::try_from(size).ok());
+            (entry.path, size)
+        });
+        Ok(found.collect())
+    }
+
+    /// Copies one file to or from the storage, and replaces what is there.
+    async fn copy_file(
+        &self,
+        source: OsString,
+        target: OsString,
+    ) -> Result<(), CloudTransportError> {
+        let mut args = self.base_args();
+        args.push(OsString::from("copyto"));
+        args.push(source);
+        args.push(target);
+        args.push(OsString::from("--quiet"));
+        args.push(OsString::from("--no-traverse"));
+        // Otherwise rclone skips a file that looks the same, without an error. A new list often has the size
+        // of the old one, and some storages keep no times.
+        args.push(OsString::from("--ignore-times"));
+        self.runner
+            .run(
+                args,
+                Duration::from_secs(self.sync_config.operation_timeout_seconds),
+            )
+            .await
+            .map(|_| ())
+    }
 }
 
 #[async_trait]
@@ -277,22 +347,9 @@ impl CloudTransport for RcloneTransport {
         local_path: &Path,
         remote_path: &str,
     ) -> Result<(), CloudTransportError> {
-        let remote_path = validate_remote_path(remote_path)?;
-        let mut args = self.base_args();
-        args.push(OsString::from("copyto"));
-        args.push(local_path.as_os_str().to_os_string());
-        args.push(OsString::from(self.remote_target(remote_path)));
-        args.push(OsString::from("--quiet"));
-        args.push(OsString::from("--no-traverse"));
-
+        let target = self.remote_target(validate_remote_path(remote_path)?);
         tracing::debug!(remote_path = %remote_path, "rclone upload");
-        self.runner
-            .run(
-                args,
-                Duration::from_secs(self.sync_config.operation_timeout_seconds),
-            )
-            .await
-            .map(|_| ())
+        self.copy_file(local_path.into(), target.into()).await
     }
 
     async fn download_blob(
@@ -300,22 +357,9 @@ impl CloudTransport for RcloneTransport {
         remote_path: &str,
         local_path: &Path,
     ) -> Result<(), CloudTransportError> {
-        let remote_path = validate_remote_path(remote_path)?;
-        let mut args = self.base_args();
-        args.push(OsString::from("copyto"));
-        args.push(OsString::from(self.remote_target(remote_path)));
-        args.push(local_path.as_os_str().to_os_string());
-        args.push(OsString::from("--quiet"));
-        args.push(OsString::from("--no-traverse"));
-
+        let source = self.remote_target(validate_remote_path(remote_path)?);
         tracing::debug!(remote_path = %remote_path, "rclone download");
-        self.runner
-            .run(
-                args,
-                Duration::from_secs(self.sync_config.operation_timeout_seconds),
-            )
-            .await
-            .map(|_| ())
+        self.copy_file(source.into(), local_path.into()).await
     }
 
     /// rclone only reads the file here, and the app writes it. `copyto` writes whatever is in the cloud under
@@ -408,6 +452,28 @@ impl CloudTransport for RcloneTransport {
         }
     }
 
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        for remote_path in remote_paths {
+            validate_remote_path(remote_path)?;
+        }
+        // In a file, because a command line has a limit. The names tell nothing, and the cloud has them too.
+        let names = tempfile::NamedTempFile::new()?;
+        tokio::fs::write(names.path(), remote_paths.join("\n")).await?;
+        if remote_paths.len() <= MOST_SINGLE_LOOKS {
+            let limit = Duration::from_secs(self.sync_config.operation_timeout_seconds);
+            // Otherwise rclone lists the whole folder, which can have very many files.
+            match self.look(names.path(), Some("--no-traverse"), limit).await {
+                // Some providers can only find a file by listing its folder. Then one listing is quicker.
+                Err(CloudTransportError::Timeout) => {}
+                result => return result,
+            }
+        }
+        self.look(names.path(), None, LISTING_LIMIT).await
+    }
+
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
         let remote_prefix = validate_remote_prefix(remote_prefix)?;
         let mut args = self.base_args();
@@ -430,8 +496,7 @@ impl CloudTransport for RcloneTransport {
                 Duration::from_secs(self.sync_config.operation_timeout_seconds),
             )
             .await?;
-        let mut parsed: Vec<String> = serde_json::from_str::<Vec<LsJsonEntry>>(&output)
-            .map_err(|error| CloudTransportError::Other(format!("invalid lsjson output: {error}")))?
+        let mut parsed: Vec<String> = parse_lsjson(&output)?
             .into_iter()
             .map(|entry| {
                 if remote_prefix.is_empty() || entry.path.starts_with(remote_prefix) {
@@ -451,10 +516,6 @@ impl CloudTransport for RcloneTransport {
 
     fn destination_id(&self) -> Option<&str> {
         self.destination_id.as_deref()
-    }
-
-    async fn cleanup_session_artifacts(&self) -> Result<(), CloudTransportError> {
-        Ok(())
     }
 
     async fn ensure_folder(&self, remote_prefix: &str) -> Result<(), CloudTransportError> {
@@ -1144,6 +1205,58 @@ mod tests {
         )]);
         let result = transport.list_blobs("vault/").await.unwrap();
         assert_eq!(result, vec!["vault/a.blob", "vault/b.blob"]);
+    }
+
+    /// Verifies that a file without a known size is there, and that rclone doesn't read the whole folder.
+    #[tokio::test]
+    async fn test_look_up_returns_the_files_that_are_there() {
+        let rclone = StubRclone::from(vec![
+            Ok(
+                r#"[{"Path":"vault/a.blob","Size":7},{"Path":"vault/b.blob","Size":-1}]"#
+                    .to_owned(),
+            ),
+            Ok("[]".to_owned()),
+            Err(CloudTransportError::Timeout),
+            Ok(r#"[{"Path":"vault/a.blob","Size":7}]"#.to_owned()),
+        ]);
+        let transport = RcloneTransport::with_runner(
+            PathBuf::from("session.conf"),
+            &destination(),
+            SyncConfig::default(),
+            rclone.clone(),
+        )
+        .unwrap();
+        let paths = ["vault/a.blob", "vault/b.blob", "vault/c.blob"].map(str::to_owned);
+
+        let found = transport.look_up(&paths).await.unwrap();
+
+        let expected = [(paths[0].clone(), Some(7)), (paths[1].clone(), None)];
+        assert_eq!(found, HashMap::from(expected));
+        let calls = rclone.calls.lock().await;
+        assert!(calls[0].iter().any(|arg| arg == "--no-traverse"));
+
+        drop(calls);
+
+        let unsafe_path = ["../vault/a.blob".to_owned()];
+        assert!(transport.look_up(&unsafe_path).await.is_err());
+        let calls = rclone.calls.lock().await;
+        assert_eq!(calls.len(), 1, "rclone must not see such a path");
+        drop(calls);
+
+        // One listing is much faster for so many.
+        let many: Vec<String> = (0..=MOST_SINGLE_LOOKS)
+            .map(|index| format!("vault/{index}.blob"))
+            .collect();
+        assert!(transport.look_up(&many).await.unwrap().is_empty());
+        let calls = rclone.calls.lock().await;
+        assert!(!calls[1].iter().any(|arg| arg == "--no-traverse"));
+        drop(calls);
+
+        // It is also quicker if the provider has to list the folder for each file.
+        assert_eq!(transport.look_up(&paths[..1]).await.unwrap().len(), 1);
+        let calls = rclone.calls.lock().await;
+        assert!(calls[2].iter().any(|arg| arg == "--no-traverse"));
+        assert!(!calls[3].iter().any(|arg| arg == "--no-traverse"));
     }
 
     #[tokio::test]

@@ -263,22 +263,6 @@ pub struct RevokeShareRequest {
     pub share_id: String,
 }
 
-/// Argument payload for the `configure_cloud` Tauri command.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigureCloudRequest {
-    /// Cloud provider identifier (e.g. `"s3"`, `"b2"`, `"google_drive"`).
-    pub provider: String,
-    /// Storage bucket name.
-    pub bucket: String,
-    /// Cloud region identifier.
-    pub region: String,
-    /// Custom endpoint URL, or empty string for the provider default.
-    pub endpoint: String,
-    /// Path prefix within the bucket.
-    pub path_prefix: String,
-}
-
 /// Argument payload for the `import_share` Tauri command.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -13,8 +13,8 @@ use super::destination_session::{
 use super::remote_path::compose_remote_root;
 use super::storage_folder::{StorageFolder, StorageFolderError};
 use super::{
-    CloudEndpoint, CloudTransport, CloudTransportError, DestinationSessionPublic, RcloneTransport,
-    SyncConfig, VAULT_HEADER_BLOB_NAME,
+    CloudTransport, CloudTransportError, DestinationSessionPublic, RcloneTransport, SyncConfig,
+    VAULT_HEADER_BLOB_NAME,
 };
 use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::error::StorageError;
@@ -231,17 +231,9 @@ impl TemporaryConnection {
         staging::write_owner_only(&config.path(), login.as_bytes())
             .await
             .map_err(|error| CloudTransportError::IoError(std::io::Error::other(error)))?;
-        let endpoint = CloudEndpoint {
-            provider: String::new(),
-            bucket: destination.bucket.clone(),
-            region: String::new(),
-            endpoint: String::new(),
-            path_prefix: destination.path_prefix.clone(),
-        };
         let transport = RcloneTransport::new(
             rclone,
             config.path(),
-            &endpoint,
             &DestinationSessionPublic::from(destination),
             SyncConfig::default(),
         )?;

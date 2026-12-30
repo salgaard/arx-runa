@@ -21,28 +21,26 @@ pub mod video_stream;
 pub use error::IpcError;
 pub use state::AppState;
 
-// Auth commands (10)
+// Auth commands
 pub use auth_commands::{
     authenticate, change_password, create_vault, delete_vault, get_session_status,
     get_unlock_methods, lock_session, recover_vault_with_phrase, rotate_key_file, setup_recovery,
 };
 
-// File commands (6)
+// File commands
 pub use file_commands::{
-    delete_file, download_file, get_file_content, list_directory, list_remote, prefetch_video,
-    upload_file,
+    delete_file, download_file, get_file_content, list_directory, prefetch_video, upload_file,
 };
 
-// Sync commands (7)
+// Sync commands
 pub use sync_commands::{
-    get_backup_health, get_sync_status, migrate_vault, pull_and_reconcile, recover_from_cloud,
-    sync_backup, sync_to_cloud,
+    get_backup_health, get_sync_status, pull_and_reconcile, sync_backup, sync_to_cloud,
 };
 
-// Destination commands (3)
+// Destination commands
 pub use destination_commands::{add_destination, delete_destination, list_destinations};
 
-// Sharing commands (11)
+// Sharing commands
 pub use sharing_commands::{
     add_contact, export_public_key, get_own_public_key_b64, has_gdrive_service_account,
     import_share, list_contacts, list_received_shares, list_shares, revoke_share,

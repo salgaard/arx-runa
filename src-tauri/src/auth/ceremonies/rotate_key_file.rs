@@ -162,6 +162,8 @@ pub async fn rotate_key_file(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::super::test_support::*;
     use super::*;
     use async_trait::async_trait;
@@ -209,6 +211,13 @@ mod tests {
 
         async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
             Ok(())
+        }
+
+        async fn look_up(
+            &self,
+            _: &[String],
+        ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+            Ok(HashMap::new())
         }
 
         async fn list_blobs(

@@ -5,6 +5,7 @@
 //! with the old or the new password, because the computer can be lost right after that.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -29,7 +30,6 @@ use crate::storage::cloud::{
 };
 use crate::storage::sqlcipher::open_sqlcipher;
 use crate::storage::{SqlCipherMetadataStore, SyncError};
-use crate::ui::sync_commands::copy_vault_to_new_primary;
 
 /// A cloud that remembers what it held after every change. The connection can be lost at each of those
 /// moments, so each of them must be a copy that opens.
@@ -117,6 +117,13 @@ impl CloudTransport for CloudWithHistory {
         Ok(())
     }
 
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        self.cloud.look_up(remote_paths).await
+    }
+
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
         self.cloud.list_blobs(remote_prefix).await
     }
@@ -185,6 +192,14 @@ impl CloudTransport for CloudThatDisconnects {
     async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
         self.count_change()?;
         self.cloud.move_to_trash(remote_path).await
+    }
+
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        self.check_connection()?;
+        self.cloud.look_up(remote_paths).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
@@ -290,7 +305,7 @@ async fn test_copy_opens_at_every_moment_of_a_password_change() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_copy_opens_at_every_moment_of_a_sync_with_new_keys() {
     let (vault, blob_name) = create_synced_vault(Tier::One).await;
-    change_test_password(&vault, &FullCloud, None)
+    change_test_password(&vault, &FullCloud::of(&vault.cloud), None)
         .await
         .expect("the password must change while the upload fails");
     add_waiting_file(&vault).await;
@@ -321,41 +336,18 @@ async fn test_copy_opens_at_every_moment_of_a_change_after_an_interrupted_one() 
         .await;
 }
 
-/// A backup gets its new keys with the next sync. The same goes for an old backup that the vault is
-/// moved to.
+/// A backup gets its new keys with the next sync.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_copy_opens_at_every_moment_when_a_backup_gets_new_keys() {
     let (vault, blob_name) = create_synced_vault(Tier::One).await;
     let backup = MockCloudTransport::new();
     assert_eq!(back_up(&vault, &backup).await.expect("backup"), 0);
-    let with_old_keys = contents_of(&backup).await;
-    change_test_password(&vault, &FullCloud, None)
+    change_test_password(&vault, &FullCloud::of(&vault.cloud), None)
         .await
         .expect("the password must change");
 
     let cloud = CloudWithHistory::of(&backup);
     assert_eq!(back_up(&vault, &cloud).await.expect("backup"), 0);
-    cloud
-        .assert_always_opens(&OLD_LOGIN, &NEW_LOGIN, &blob_name)
-        .await;
-
-    restore(&backup, &with_old_keys).await;
-    let cloud = CloudWithHistory::of(&backup);
-    copy_vault_to_new_primary(
-        &vault.cloud,
-        &cloud,
-        &*vault.open_store().await,
-        &[],
-        &vault.vault_db_path,
-        &vault.sqlcipher_key().await,
-        &vault.manifest_key().await,
-        &vault.vault_id,
-        &vault.saved_header(),
-        &vault.directory.join("staging"),
-        &tauri::ipc::Channel::new(|_| Ok(())),
-    )
-    .await
-    .expect("the move must work");
     cloud
         .assert_always_opens(&OLD_LOGIN, &NEW_LOGIN, &blob_name)
         .await;
@@ -403,7 +395,7 @@ async fn test_interrupted_backup_of_new_keys_shows_a_failure_until_it_is_finishe
     let backup = MockCloudTransport::new();
     assert_eq!(back_up(&vault, &backup).await.expect("backup"), 0);
     let with_old_keys = contents_of(&backup).await;
-    change_test_password(&vault, &FullCloud, None)
+    change_test_password(&vault, &FullCloud::of(&vault.cloud), None)
         .await
         .expect("the password must change");
     let store = vault.open_store().await;
@@ -707,7 +699,7 @@ async fn test_old_keys_that_come_back_while_files_are_uploaded_are_not_replaced(
     second.sync_with(&second.cloud).await.expect("sync");
     let after_the_sync = contents_of(&first.cloud).await;
     restore(&first.cloud, &before).await;
-    change_test_password(&first, &FullCloud, None)
+    change_test_password(&first, &FullCloud::of(&first.cloud), None)
         .await
         .expect("the password must change while the upload fails");
     forget_the_storage(&first).await;

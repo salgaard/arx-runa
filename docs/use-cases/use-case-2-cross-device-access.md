@@ -12,7 +12,7 @@ An individual user wants to access and edit their encrypted files from multiple 
 ## Preconditions
 
 - User has Arx Runa installed on all devices
-- The secondary device has `cloud-config.json` already present (either copied from the primary device or produced by the new-device bootstrap — see Alternate Flow below)
+- The vault is already on the secondary device (otherwise see "First Time on This Device" below)
 - User has previously created a vault and pushed an encrypted manifest to cloud (see [use-case-1](use-case-1-personal-file-backup.md))
 - For Tier 2 vaults: the USB key file is available on the secondary device
 
@@ -35,11 +35,11 @@ _This describes ongoing use on a device that already has a local vault state (ma
 
 ### First Time on This Device
 
-**Trigger**: Secondary device has Arx Runa installed but has never accessed this vault (no local manifest, no `cloud-config.json`)
+**Trigger**: Secondary device has Arx Runa installed but has never accessed this vault (no local manifest)
 
 **Steps**:
 1. User clicks "Recover vault from cloud" on the vault picker screen
-2. User enters the cloud endpoint details (Rclone remote name, bucket, region), vault password, and (Tier 2) path to the USB key file on the recovery page; Arx Runa writes `cloud-config.json` to the local app data directory
+2. User chooses the storage of the vault and signs in to it, and enters the vault password and (Tier 2) the path to the USB key file
 3. Arx Runa downloads `vault-header.json` (plaintext) from the cloud root
 4. Arx Runa derives encryption keys and downloads `manifest/manifest-backup.blob` from cloud
 5. Arx Runa decrypts the manifest backup and writes the local SQLCipher database

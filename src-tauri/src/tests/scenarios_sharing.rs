@@ -3,6 +3,7 @@
 //! Tests the share package round trip: sender creates a package → recipient imports it →
 //! recipient can unwrap the original file key.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use crate::auth::ceremonies::test_support::{
     TEST_CHUNK_SIZE_BYTES, VaultOnDisk, create_vault_on_disk, temp_dir,
 };
 use crate::crypto::{FileId, KeyEncryptionKey, WrappedFileKey, generate_file_key, unwrap_file_key};
-use crate::sharing::cloud::{CreateShareRequest, create_share};
+use crate::sharing::cloud::{CreateShareOutput, CreateShareRequest, create_share};
 use crate::sharing::{
     Contact, ContactId, DisplayName, FileShareSnapshot, ReceivedFiles, ReceivedShare, ShareRecord,
     SharingError, SharingStore, X25519PublicKey, create_share_package, import_share_package,
@@ -27,6 +28,7 @@ use crate::sharing::{
 use crate::storage::cloud::mock::MockCloudTransport;
 use crate::storage::mock::MockMetadataStore;
 use crate::storage::{CloudTransport, MetadataStore, Node, NodeType, upload_file};
+use crate::tests::scenarios_two_devices::{contents_of, restore};
 use crate::ui::error::IpcError;
 use crate::ui::sharing_commands::{
     check_share_receipts, download_received_share, get_received_share_content, import_share,
@@ -604,6 +606,18 @@ async fn share_file_with(
     file_name: &str,
     contents: &[u8],
 ) -> Vec<u8> {
+    try_to_share_file(sender, receiver, file_name, contents)
+        .await
+        .expect("the file must be shared")
+        .wire_bytes
+}
+
+async fn try_to_share_file(
+    sender: &VaultOnDisk,
+    receiver: &VaultOnDisk,
+    file_name: &str,
+    contents: &[u8],
+) -> Result<CreateShareOutput, SharingError> {
     let now = 1_700_000_000;
     let store = sender.open_store().await;
     let key_encryption_key = sender
@@ -665,8 +679,24 @@ async fn share_file_with(
         &staging_directory,
     )
     .await
-    .expect("the file must be shared")
-    .wire_bytes
+}
+
+/// If the vault's folder is in the trash, the app tells the user to delete the new one that rclone has made. A
+/// share there would be lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_file_is_not_shared_from_a_storage_that_was_emptied() {
+    let sender = create_vault_on_disk(Tier::One).await;
+    let receiver = create_vault_on_disk(Tier::One).await;
+    // Before the first sync, the storage is empty too.
+    share_file_with(&sender, &receiver, "first.txt", b"first").await;
+    sender.sync_with(&sender.cloud).await.expect("sync");
+    restore(&sender.cloud, &BTreeMap::new()).await;
+
+    let result = try_to_share_file(&sender, &receiver, "second.txt", b"second").await;
+
+    let message = IpcError::from(result.err().expect("the storage is empty")).to_string();
+    assert!(message.contains("no longer in its storage"), "{message}");
+    assert!(contents_of(&sender.cloud).await.is_empty());
 }
 
 /// Returns the names of the files and folders in a folder.

@@ -93,6 +93,21 @@ const OLD_KEYS_SYNCED_ELSEWHERE: &str = "The cloud has another copy of this vaul
      delete vault-header.json in the storage folder, and sync again. To keep the old one: save the \
      files you have added here lately, delete the vault from this computer, and fetch it again.";
 
+/// Shown when an upload gave no error, but the storage doesn't show the files. The provider can be slow, or
+/// another device has just sent its list. The next sync finds out.
+const UPLOAD_MISSING: &str = "Your changes were sent, but your storage doesn't show them yet. They are still on this computer. \
+     Wait a few minutes, and sync again.";
+
+/// Shown when the files of the vault are gone from its storage. The text must fit in the message without
+/// scrolling.
+///
+/// rclone can have made a new folder with the same name. On Google Drive both can be there, and rclone then
+/// only sees the new one, so it must go first. Nothing is lost with it: no sync and no share uses it, so its
+/// files are still on this computer.
+const STORAGE_EMPTIED: &str = "This vault's files are no longer in its storage, so nothing was changed there. What you haven't synced is still on this computer. \
+     Connect the drive, or restore the vault's folder from the trash. If there is a new folder with the same name, delete that first. \
+     If the files are gone for good, make your backup the primary storage under Destinations, or add another one.";
+
 /// Shown when a recovery has replaced the files or the keys of the vault, but can't open it. Trying the
 /// recovery again is refused then, and an older copy can have been put aside.
 const RECOVERED_VAULT_IN_USE: &str = "Your vault was recovered, but another program has its files open. Close that program, and unlock \
@@ -126,6 +141,7 @@ impl From<crate::auth::AuthenticationError> for IpcError {
                 IpcError::InvalidInput(KEY_CHANGE_UNFINISHED_ELSEWHERE.into())
             }
             A::OldKeysSyncedElsewhere => IpcError::InvalidInput(OLD_KEYS_SYNCED_ELSEWHERE.into()),
+            A::StorageEmptied => IpcError::CloudError(STORAGE_EMPTIED.into()),
             A::CloudHasNewerFiles => IpcError::InvalidInput(
                 "Another device has synced newer files, so nothing was changed. Sync this computer \
                  first, and then try again."
@@ -231,6 +247,7 @@ impl From<crate::sharing::SharingError> for IpcError {
             Sh::CloudOperation(_) | Sh::RevocationPartial { .. } => {
                 IpcError::CloudError("Cloud share operation failed".into())
             }
+            Sh::StorageEmptied => IpcError::CloudError(STORAGE_EMPTIED.into()),
             Sh::NotSupported(msg) => IpcError::SharingNotSupported(msg),
             Sh::MalformedSharePackage(_)
             | Sh::InvalidJsonPayload(_)
@@ -266,7 +283,9 @@ impl From<crate::sharing::SharingError> for IpcError {
 impl From<crate::storage::SyncError> for IpcError {
     /// Maps sync errors to sanitised IPC error variants without leaking internal details.
     fn from(error: crate::storage::SyncError) -> Self {
+        use crate::storage::CloudTransportError as C;
         use crate::storage::SyncError as Sy;
+        use crate::storage::cloud::{ManifestBackupSyncError, VaultHeaderSyncError};
         tracing::debug!("sync error detail: {:?}", error);
         let ipc_error = match error {
             Sy::Conflict(_) => {
@@ -282,6 +301,7 @@ impl From<crate::storage::SyncError> for IpcError {
                 IpcError::InvalidInput(KEY_CHANGE_UNFINISHED_ELSEWHERE.into())
             }
             Sy::OldKeysSyncedElsewhere => IpcError::InvalidInput(OLD_KEYS_SYNCED_ELSEWHERE.into()),
+            Sy::StorageEmptied => IpcError::CloudError(STORAGE_EMPTIED.into()),
             Sy::BackupHasUnknownKeys => IpcError::InvalidInput(
                 "A backup has this vault with another password or key file, so nothing was changed \
                  there. If you are sure that it is an old copy, delete vault-header.json in its \
@@ -291,14 +311,25 @@ impl From<crate::storage::SyncError> for IpcError {
             Sy::Transport {
                 source: source @ crate::storage::CloudTransportError::GoogleDriveApiDisabled { .. },
             } => return IpcError::from(source),
+            Sy::Transport {
+                source: C::UploadMissing,
+            }
+            | Sy::PushManifestBackupFailed {
+                source: ManifestBackupSyncError::Transport(C::UploadMissing),
+            }
+            | Sy::VaultHeaderUploadFailed {
+                source: VaultHeaderSyncError::Transport(C::UploadMissing),
+            }
+            | Sy::PushUploadFailed {
+                source: C::UploadMissing,
+            } => return IpcError::from(C::UploadMissing),
             Sy::CloudManifestUnreadable { .. } => {
                 IpcError::CloudError("Cloud manifest unreadable — vault may need recovery".into())
             }
             Sy::PushUploadFailed { .. } => IpcError::CloudError("Cloud upload failed".into()),
             Sy::Transport { .. }
             | Sy::PushManifestBackupFailed { .. }
-            | Sy::VaultHeaderUploadFailed { .. }
-            | Sy::PullIncomplete { .. } => IpcError::CloudError("Cloud operation failed".into()),
+            | Sy::VaultHeaderUploadFailed { .. } => IpcError::CloudError("Cloud operation failed".into()),
             Sy::Io(_) => IpcError::InternalError("Sync I/O error".into()),
             Sy::ManifestBackup { .. } => IpcError::InternalError("Manifest backup error".into()),
             Sy::RollbackFailed { .. } => IpcError::InternalError(
@@ -335,6 +366,7 @@ impl From<crate::storage::CloudTransportError> for IpcError {
             C::Timeout => IpcError::CloudError(
                 "Cloud connection timed out — check your network and retry".into(),
             ),
+            C::UploadMissing => IpcError::CloudError(UPLOAD_MISSING.into()),
             C::TooLarge => IpcError::CloudError("A file in the cloud is too large".into()),
             C::IoError(_) => IpcError::CloudError("Cloud local I/O error".into()),
             C::RcloneProcessFailed { .. } => IpcError::CloudError(

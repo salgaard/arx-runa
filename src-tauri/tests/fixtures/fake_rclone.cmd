@@ -2,19 +2,6 @@
 setlocal
 
 set "command=%~1"
-if /I "%command%"=="config" (
-  if /I "%~2"=="create" (
-    echo If your browser doesn't open automatically, go to the following link: https://example.com/oauth
-    exit /B 0
-  )
-  if /I "%~2"=="dump" (
-    echo {"remote":{"type":"drive"}}
-    exit /B 0
-  )
-  >&2 echo unknown config subcommand
-  exit /B 2
-)
-
 if /I "%command%"=="ok" (
   if "%~2"=="" (
     echo ok

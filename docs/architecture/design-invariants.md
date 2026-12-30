@@ -60,7 +60,7 @@ These are the rules the code must always follow. This page is kept up to date wi
 
 - A file that the user saves from the vault, in the folder they chose.
 - The key file, where the user chose to save it, but never in the folder with the vaults.
-- Cloud logins for rclone, only while they are needed: `rclone.conf` while the vault is open (issue 18 in [Known Issues](../known-issues.md)), and temporary files when you sign in, fetch a vault, back up, move the vault or share.
+- Cloud logins for rclone, only while they are needed: `rclone.conf` while the vault is open (issue 18 in [Known Issues](../known-issues.md)), and temporary files when you sign in, fetch a vault, back up or share.
 
 The code breaks this in one place: some of the temporary login files can stay there after a crash (issue 60).
 
@@ -92,7 +92,7 @@ The code breaks this in one place: some of the temporary login files can stay th
 
 **Code**: `storage/sqlcipher.rs` (`delete_node`), `storage/cloud/sync.rs` (`drain_pending_deletions`)
 
-**Tests**: `test_delete_node_transaction_commits_pending_deletions_and_cascades`, `test_pull_vault_pending_deletion_delete_failure_preserves_queue_for_retry`
+**Tests**: `test_delete_node_transaction_commits_pending_deletions_and_cascades`, `test_failed_deletion_stays_in_the_queue`
 
 ### 11) Share package/import key-handling contract
 
@@ -190,7 +190,7 @@ A list sent in the seconds between the second check and the upload can still be 
 
 Backblaze B2 keeps every version of every file forever, and a deleted file is only hidden. So there the app does more:
 
-- **Old headers and lists** are removed by whoever has sent new ones, as soon as both are there: a sync, a backup, a key change, a recovery with the phrase, or a move to another storage. What fails, or doesn't fit in 30 seconds, is tried again at the next sync.
+- **Old headers and lists** are removed by whoever has sent new ones, as soon as both are there: a sync, a backup, a key change or a recovery with the phrase. What fails, or doesn't fit in 30 seconds, is tried again at the next sync.
 - **Deleted blobs** are removed 30 days after they were hidden, once a day, at the end of a sync or backup. This goes by B2's time, because the computer's clock can be wrong. It takes at most a minute, and the next sync goes on where it stopped.
 - **The newest version of a file is only deleted after all others.** B2 would show the one before it again. rclone's `--b2-hard-delete` only deletes the newest one, so never use it.
 
@@ -199,6 +199,18 @@ Backblaze B2 keeps every version of every file forever, and a deleted file is on
 **Code**: `storage/cloud/mod.rs` (`CloudTransport`), `storage/cloud/rclone.rs`, `storage/cloud/b2_versions.rs`, `storage/cloud/old_versions.rs`
 
 **Tests**: all in `storage/cloud/b2_versions.rs` and `storage/cloud/old_versions.rs`, `test_nothing_that_the_old_password_opens_is_left_after_a_password_change`, `test_nothing_that_the_old_password_opens_is_left_after_a_recovery`, `test_a_backup_keeps_no_old_lists`, `test_deleted_files_go_to_the_trash_in_the_storage_and_the_backup`, `test_a_file_that_cannot_be_deleted_for_good_goes_to_the_trash`, and on the real clouds those with `deleted_list_is_gone` and `test_b2_nothing_that_the_old_password_opens` in their name
+
+### 23) An upload only counts when the storage shows it
+
+**Invariant**: An upload without an error isn't enough. If the vault's folder was put in the trash meanwhile, a file can go there without an error, or into a new folder without the older files. So the copies of blobs on this computer stay until the sync is done: the storage has shown all of them after the last upload, each with the right size, and has the new list and header. Each blob has a name of its own and never changes, so its size is enough. A list of files or a header replaces an older one, often of the same size, so it is read back and must have the same contents. Whoever looks always asks the provider, and never answers from memory.
+
+**A storage that was filled is never used as a new one**: if the vault has seen its list in its storage (`last_seen_manifest`), and there is neither a list nor a header now, every sync, pull, key change and new share stops with `StorageEmptied`, before anything is written. If only one of the two is missing, the next sync sends it again. It stays so until the folder is back or the user chooses another storage. The app tells the user to delete the new folder that rclone may have made, so its files must still be on this computer.
+
+**Limits**: If the folder goes in the seconds between the last check and sending the list or the header, the new folder gets it, and the app doesn't notice. The files are then in the trash. That was accepted because it is so rare. A copy in a backup isn't looked up after each upload: the next backup lists the folder, and sends what is missing. Backups that were emptied are filled again (issue 72 in [Known Issues](../known-issues.md)). Shared files aren't looked up.
+
+**Code**: `storage/cloud/confirmed_upload.rs`, `storage/cloud/folder_check.rs` (`check_folder_before_writing`, `is_storage_emptied`), `storage/cloud/sync.rs` (`push_vault`, `send_blobs`), `look_up` in `storage/cloud/mod.rs` (`CloudTransport`)
+
+**Tests**: all of `tests/scenarios_folder_in_trash.rs` and `storage/cloud/confirmed_upload.rs`, `test_send_blobs_only_sends_what_is_not_there_yet`, `test_send_blobs_finishes_what_has_begun_after_a_failure`, `test_backup_that_does_not_show_its_files_is_a_failure_until_it_does`, `test_file_is_not_shared_from_a_storage_that_was_emptied`, `test_fetch_with_the_phrase_uses_the_copy_here_if_the_cloud_has_no_list`
 
 ---
 

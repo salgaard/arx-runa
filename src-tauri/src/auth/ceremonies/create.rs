@@ -285,6 +285,8 @@ pub async fn create_vault(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::super::test_support::*;
     use super::*;
     use async_trait::async_trait;
@@ -327,6 +329,13 @@ mod tests {
 
         async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
             Ok(())
+        }
+
+        async fn look_up(
+            &self,
+            _: &[String],
+        ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+            Ok(HashMap::new())
         }
 
         async fn list_blobs(
@@ -700,6 +709,13 @@ mod tests {
 
             async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
                 self.0.move_to_trash(remote_path).await
+            }
+
+            async fn look_up(
+                &self,
+                remote_paths: &[String],
+            ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+                self.0.look_up(remote_paths).await
             }
 
             async fn list_blobs(

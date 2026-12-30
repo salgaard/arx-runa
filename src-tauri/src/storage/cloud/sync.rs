@@ -4,9 +4,10 @@
 //! `docs/architecture/designs/cloud-synchronisation/design.md`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::stream::StreamExt;
 #[cfg(test)]
 use rand::RngExt;
 use rand::TryRng;
@@ -16,6 +17,7 @@ use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
 use super::backup::queue_for_backups;
+use super::confirmed_upload::{WaitingBlob, confirm, find_unsent};
 use super::folder_check::{
     FolderContents, ManifestContents, check_folder_before_writing, remember_seen_manifest,
 };
@@ -91,17 +93,6 @@ pub struct PushReport {
     pub duration_seconds: f64,
 }
 
-/// Pull-flow completion report.
-#[derive(Debug, Clone)]
-pub struct PullReport {
-    /// Number of blobs downloaded and verified.
-    pub blobs_downloaded: usize,
-    /// Number of blobs skipped because they already existed in staging.
-    pub blobs_skipped_present: usize,
-    /// Total pull duration in seconds.
-    pub duration_seconds: f64,
-}
-
 /// Best-effort cloud deletion report.
 #[derive(Debug, Clone)]
 pub struct CloudDeletionReport {
@@ -142,14 +133,13 @@ pub enum SyncError {
     /// Cloud manifest backup exists but cannot be decrypted or integrity-checked.
     #[error("cloud manifest backup could not be decrypted or verified: {reason}")]
     CloudManifestUnreadable { reason: ManifestBackupSyncError },
-    /// Push failed while uploading blob payloads.
-    #[error("push failed during blob upload: {first_error}")]
-    PushUploadFailed {
-        /// First encountered upload error.
-        first_error: Box<CloudTransportError>,
-        /// Blob names uploaded successfully before failure.
-        successful_uploads: Vec<String>,
-    },
+    /// The files of this vault were in its storage, and are gone. The folder can be in the trash, or its drive
+    /// isn't connected. What wasn't synced is still on this computer.
+    #[error("the storage of the vault was emptied")]
+    StorageEmptied,
+    /// Push failed while uploading blob payloads. All of them are still on this computer.
+    #[error("push failed during blob upload: {source}")]
+    PushUploadFailed { source: CloudTransportError },
     /// Push failed while uploading manifest backup.
     #[error("push failed during manifest backup upload: {source}")]
     PushManifestBackupFailed { source: ManifestBackupSyncError },
@@ -164,14 +154,6 @@ pub enum SyncError {
     /// Push failed while uploading the vault header.
     #[error("vault header upload failed: {source}")]
     VaultHeaderUploadFailed { source: VaultHeaderSyncError },
-    /// Pull finished with one or more per-blob failures.
-    #[error("pull completed with failures")]
-    PullIncomplete {
-        /// Blob names that failed checksum verification.
-        verification_failures: Vec<String>,
-        /// Transport failures keyed by blob name.
-        transport_failures: Vec<(String, CloudTransportError)>,
-    },
     /// Cloud transport failure.
     #[error("cloud transport operation failed: {source}")]
     Transport {
@@ -315,164 +297,123 @@ fn unbiased_index(
     }
 }
 
-enum DownloadTaskError {
-    Verification(String),
-    Transport(String, CloudTransportError),
-}
-
-async fn upload_blob_task(
-    blob_name: String,
-    cloud_transport: &dyn CloudTransport,
-    staging_dir: &Path,
-) -> Result<String, CloudTransportError> {
-    let remote_path = build_blob_remote_path(&blob_name).map_err(|error| {
-        if let SyncError::Transport { source } = error {
-            source
-        } else {
-            CloudTransportError::Other(error.to_string())
-        }
-    })?;
-    let local_path = pending_blob_path(staging_dir, &blob_name);
-    let upload_result = cloud_transport.upload_blob(&local_path, &remote_path).await;
-    let upload_result = if matches!(upload_result, Err(CloudTransportError::Timeout)) {
-        tracing::warn!(blob_name = %blob_name, "upload timed out; retrying");
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        cloud_transport.upload_blob(&local_path, &remote_path).await
-    } else {
-        upload_result
-    };
-    upload_result?;
-    remove_file_if_present(&local_path)
-        .await
-        .map_err(CloudTransportError::IoError)?;
-    Ok(blob_name)
-}
-
+/// Downloads a blob, and removes it again if it isn't the one on the list of files.
 async fn download_blob_task(
     chunk: SyncChunkRecord,
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
-) -> Result<(), DownloadTaskError> {
+) -> Result<(), SyncError> {
     let blob_name = chunk.blob_name;
-    let remote_path = build_blob_remote_path(&blob_name).map_err(|error| {
-        DownloadTaskError::Transport(
-            blob_name.clone(),
-            CloudTransportError::Other(error.to_string()),
-        )
-    })?;
+    let remote_path = build_blob_remote_path(&blob_name)?;
     let local_path = cache_blob_path(staging_dir, &blob_name);
-    let download_result = cloud_transport
+    let mut result = cloud_transport
         .download_blob(&remote_path, &local_path)
         .await;
-    let download_result = if matches!(download_result, Err(CloudTransportError::Timeout)) {
+    if matches!(result, Err(CloudTransportError::Timeout)) {
         tracing::warn!(blob_name = %blob_name, "download timed out; retrying");
         tokio::time::sleep(Duration::from_secs(3)).await;
-        cloud_transport
+        result = cloud_transport
             .download_blob(&remote_path, &local_path)
-            .await
-    } else {
-        download_result
-    };
-    download_result.map_err(|error| DownloadTaskError::Transport(blob_name.clone(), error))?;
+            .await;
+    }
+    result?;
     let checksum_matches = verify_blob_checksum(&local_path, &chunk.blake3_checksum)
         .await
-        .map_err(|error| {
-            DownloadTaskError::Transport(blob_name.clone(), CloudTransportError::IoError(error))
-        })?;
+        .map_err(CloudTransportError::IoError)?;
     if !checksum_matches {
         let _ = remove_file_if_present(&local_path).await;
-        return Err(DownloadTaskError::Verification(blob_name));
+        return Err(SyncError::Transport {
+            source: CloudTransportError::Other(format!(
+                "Blob checksum mismatch after download: {blob_name}"
+            )),
+        });
     }
     Ok(())
 }
 
-/// Drives push upload operations for staged blobs.
-pub(crate) async fn drive_blob_uploads(
-    blobs: Vec<String>,
-    cloud_transport: &dyn CloudTransport,
+/// Returns the blobs that wait on this computer to be uploaded.
+async fn list_waiting_blobs(
+    metadata_store: &SqlCipherMetadataStore,
     staging_dir: &Path,
-    max_concurrent: usize,
-) -> Result<Vec<String>, (Box<CloudTransportError>, Vec<String>)> {
-    let concurrency_limit = max_concurrent.max(1);
-    let mut pending = blobs.into_iter();
-    let mut in_flight = FuturesUnordered::new();
-    let mut successful_uploads = Vec::new();
-    let mut first_error: Option<Box<CloudTransportError>> = None;
-
-    for _ in 0..concurrency_limit {
-        if let Some(blob_name) = pending.next() {
-            in_flight.push(upload_blob_task(blob_name, cloud_transport, staging_dir));
+) -> Result<Vec<(String, WaitingBlob)>, SyncError> {
+    let mut waiting = Vec::new();
+    for chunk in metadata_store.list_sync_chunks().await? {
+        let remote_path = build_blob_remote_path(&chunk.blob_name)?;
+        let local_path = pending_blob_path(staging_dir, &chunk.blob_name);
+        match tokio::fs::metadata(&local_path).await {
+            Ok(metadata) => {
+                let blob = WaitingBlob {
+                    local_path,
+                    remote_path,
+                    size: metadata.len(),
+                };
+                waiting.push((chunk.blob_name, blob));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
-
-    while let Some(result) = in_flight.next().await {
-        match result {
-            Ok(blob_name) => {
-                successful_uploads.push(blob_name);
-                if first_error.is_none()
-                    && let Some(blob_name) = pending.next()
-                {
-                    in_flight.push(upload_blob_task(blob_name, cloud_transport, staging_dir));
-                }
-            }
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(Box::new(error));
-                }
-            }
-        }
-    }
-
-    if let Some(first_error) = first_error {
-        Err((first_error, successful_uploads))
-    } else {
-        Ok(successful_uploads)
-    }
+    Ok(waiting)
 }
 
-/// Drives pull download operations, collecting verification and transport
-/// failures.
-pub(crate) async fn drive_blob_downloads(
-    chunks_to_fetch: Vec<SyncChunkRecord>,
+/// Sends blobs, `max_concurrent` at the same time, and returns when the storage shows all of them.
+///
+/// Those that an earlier sync has sent aren't sent again. The copies on this computer stay, because the list
+/// of files isn't there yet: only [`push_vault`] knows when a sync is done.
+async fn send_blobs(
+    blobs: &[WaitingBlob],
     cloud_transport: &dyn CloudTransport,
-    staging_dir: &Path,
     max_concurrent: usize,
-) -> Result<usize, (Vec<String>, Vec<(String, CloudTransportError)>)> {
-    let concurrency_limit = max_concurrent.max(1);
-    let mut pending = chunks_to_fetch.into_iter();
-    let mut in_flight = FuturesUnordered::new();
-    let mut downloaded = 0usize;
-    let mut verification_failures = Vec::new();
-    let mut transport_failures = Vec::new();
+) -> Result<(), CloudTransportError> {
+    let has_failed = AtomicBool::new(false);
+    // Made first, because the compiler can't tell that a closure in the stream may move between threads.
+    let uploads: Vec<_> = find_unsent(cloud_transport, blobs)
+        .await?
+        .into_iter()
+        .map(|blob| send_unless(&has_failed, blob, cloud_transport))
+        .collect();
+    let results: Vec<_> = futures_util::stream::iter(uploads)
+        .buffer_unordered(max_concurrent.max(1))
+        .collect()
+        .await;
+    results.into_iter().collect::<Result<(), _>>()?;
+    // All of them, and not only the new ones: if the folder went into the trash on the way, those from
+    // before are gone too.
+    confirm(cloud_transport, blobs).await
+}
 
-    for _ in 0..concurrency_limit {
-        if let Some(chunk) = pending.next() {
-            in_flight.push(download_blob_task(chunk, cloud_transport, staging_dir));
-        }
+/// Sends a blob, or does nothing if another one has failed. Those that have begun are finished, because rclone
+/// leaves a part behind in the storage when it is stopped.
+async fn send_unless(
+    has_failed: &AtomicBool,
+    blob: &WaitingBlob,
+    cloud_transport: &dyn CloudTransport,
+) -> Result<(), CloudTransportError> {
+    if has_failed.load(Ordering::Relaxed) {
+        return Ok(());
     }
+    let result = send_blob(blob, cloud_transport).await;
+    if result.is_err() {
+        has_failed.store(true, Ordering::Relaxed);
+    }
+    result
+}
 
-    while let Some(result) = in_flight.next().await {
-        match result {
-            Ok(()) => {
-                downloaded += 1;
-            }
-            Err(DownloadTaskError::Verification(blob_name)) => {
-                verification_failures.push(blob_name);
-            }
-            Err(DownloadTaskError::Transport(blob_name, error)) => {
-                transport_failures.push((blob_name, error));
-            }
-        }
-        if let Some(chunk) = pending.next() {
-            in_flight.push(download_blob_task(chunk, cloud_transport, staging_dir));
-        }
+async fn send_blob(
+    blob: &WaitingBlob,
+    cloud_transport: &dyn CloudTransport,
+) -> Result<(), CloudTransportError> {
+    let result = cloud_transport
+        .upload_blob(&blob.local_path, &blob.remote_path)
+        .await;
+    if matches!(result, Err(CloudTransportError::Timeout)) {
+        tracing::warn!(remote_path = %blob.remote_path, "upload timed out; retrying");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        return cloud_transport
+            .upload_blob(&blob.local_path, &blob.remote_path)
+            .await;
     }
-
-    if verification_failures.is_empty() && transport_failures.is_empty() {
-        Ok(downloaded)
-    } else {
-        Err((verification_failures, transport_failures))
-    }
+    result
 }
 
 /// Downloads any blobs required to decrypt `node_id` that are missing from `staging_dir`.
@@ -525,15 +466,7 @@ pub(crate) async fn fetch_missing_file_blobs(
             cloud_transport,
             staging_dir,
         )
-        .await
-        .map_err(|e| match e {
-            DownloadTaskError::Transport(_, err) => SyncError::Transport { source: err },
-            DownloadTaskError::Verification(name) => SyncError::Transport {
-                source: CloudTransportError::Other(format!(
-                    "Blob checksum mismatch after download: {name}"
-                )),
-            },
-        })?;
+        .await?;
         done += 1;
         if let Some(cb) = on_blob_downloaded {
             cb(done, total);
@@ -586,15 +519,17 @@ pub async fn push_vault(
         staging_dir,
     };
 
-    let stored_copy = check_folder_before_writing(
-        cloud_transport,
-        staging_dir,
-        vault_header,
-        metadata_store,
-        manifest_key,
-        sqlcipher_key,
-    )
-    .await?;
+    let check_folder = || {
+        check_folder_before_writing(
+            cloud_transport,
+            staging_dir,
+            vault_header,
+            metadata_store,
+            manifest_key,
+            sqlcipher_key,
+        )
+    };
+    let stored_copy = check_folder().await?;
     match &stored_copy.manifest {
         ManifestContents::Newer(cloud_state) => {
             return Err(conflict_with(cloud_state, metadata_store).await?);
@@ -614,67 +549,48 @@ pub async fn push_vault(
             .await?;
     }
 
-    let chunks = metadata_store.list_sync_chunks().await?;
-    let mut upload_blobs = Vec::new();
-    for chunk in chunks {
-        validate_blob_name_uuid_v4(&chunk.blob_name)?;
-        let local_path = pending_blob_path(staging_dir, &chunk.blob_name);
-        if tokio::fs::try_exists(&local_path).await? {
-            upload_blobs.push(chunk.blob_name);
-        }
+    let (blob_names, mut waiting): (Vec<String>, Vec<WaitingBlob>) =
+        list_waiting_blobs(metadata_store, staging_dir)
+            .await?
+            .into_iter()
+            .unzip();
+    queue_for_backups(metadata_store, &blob_names).await?;
+    fisher_yates_shuffle_with_system_rng(&mut waiting)?;
+    let blobs_total = waiting.len() as u32;
+    if let Some(cb) = progress {
+        cb(0, blobs_total, None);
     }
-
-    queue_for_backups(metadata_store, &upload_blobs).await?;
-    fisher_yates_shuffle_with_system_rng(&mut upload_blobs)?;
-    let total_upload_blobs = upload_blobs.len();
-    if !upload_blobs.is_empty() {
+    if !waiting.is_empty() {
         cloud_transport
             .ensure_folder("vault")
             .await
             .map_err(|source| SyncError::Transport { source })?;
+        let sent = send_blobs(
+            &waiting,
+            cloud_transport,
+            sync_config.max_concurrent as usize,
+        )
+        .await;
+        if let Err(source) = sent {
+            if matches!(source, CloudTransportError::UploadMissing) {
+                // If the whole folder is gone, the user must know that.
+                check_folder().await?;
+            }
+            return Err(SyncError::PushUploadFailed { source });
+        }
     }
     if let Some(cb) = progress {
-        cb(0, total_upload_blobs as u32, None);
-    }
-    let successful_uploads = drive_blob_uploads(
-        upload_blobs,
-        cloud_transport,
-        staging_dir,
-        sync_config.max_concurrent as usize,
-    )
-    .await
-    .map_err(
-        |(first_error, successful_uploads)| SyncError::PushUploadFailed {
-            first_error,
-            successful_uploads,
-        },
-    )?;
-    if let Some(cb) = progress {
-        cb(
-            successful_uploads.len() as u32,
-            total_upload_blobs as u32,
-            None,
-        );
+        cb(blobs_total, blobs_total, None);
     }
 
-    if !successful_uploads.is_empty() {
+    if !waiting.is_empty() {
         // The upload can take hours, so another device can have synced or changed the keys meanwhile.
-        let stored_copy = check_folder_before_writing(
-            cloud_transport,
-            staging_dir,
-            vault_header,
-            metadata_store,
-            manifest_key,
-            sqlcipher_key,
-        )
-        .await?;
+        let stored_copy = check_folder().await?;
         if stored_copy.header == FolderContents::ReplacedKeys {
             // They weren't there before the upload, so a device with those keys has synced since.
             return Err(SyncError::OldKeysSyncedElsewhere);
         }
         if let ManifestContents::Newer(cloud_state) = &stored_copy.manifest {
-            // The files that were just sent no longer wait here, but a pull keeps them: the other list
-            // doesn't say that they were deleted.
             return Err(conflict_with(cloud_state, metadata_store).await?);
         }
     }
@@ -708,6 +624,12 @@ pub async fn push_vault(
     upload_vault_header(vault_header, cloud_transport, staging_dir)
         .await
         .map_err(|source| SyncError::VaultHeaderUploadFailed { source })?;
+    // Only now is the sync done. Until here, every error leaves the files on this computer.
+    for blob in &waiting {
+        if let Err(error) = remove_file_if_present(&blob.local_path).await {
+            tracing::warn!(%error, "a file that was synced stays here until the next sync");
+        }
+    }
     // The cloud now has everything with the current keys.
     if let Err(error) = metadata_store
         .set_meta(PENDING_POST_RECOVERY_PUSH_META_KEY, "0")
@@ -721,88 +643,8 @@ pub async fn push_vault(
     empty_trash_once_a_day(cloud_transport, metadata_store).await;
 
     Ok(PushReport {
-        blobs_uploaded: successful_uploads.len(),
+        blobs_uploaded: waiting.len(),
         snapshot_counter_after: new_counter,
-        duration_seconds: started.elapsed().as_secs_f64(),
-    })
-}
-
-/// Pulls vault blobs described by an already-imported local manifest.
-///
-/// The optional `progress` callback is invoked with
-/// `(blobs_done, blobs_total, None)` immediately before blob downloads begin
-/// (with `blobs_done = 0`) and again after all downloads complete.
-/// Pass `None` to suppress progress reporting.  The callback MUST NOT import
-/// or depend on `tauri::`.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub async fn pull_vault(
-    _vault_db_path: &Path,
-    _sqlcipher_key: &SqlcipherKey,
-    _manifest_key: &ManifestKey,
-    metadata_store_after_import: &SqlCipherMetadataStore,
-    cloud_transport: &dyn CloudTransport,
-    staging_dir: &Path,
-    sync_config: &SyncConfig,
-    progress: Option<&(dyn Fn(u32, u32, Option<&str>) + Send + Sync)>,
-) -> Result<PullReport, SyncError> {
-    sync_config
-        .validate()
-        .map_err(|source| SyncError::Transport { source })?;
-    let started = Instant::now();
-    let chunks = metadata_store_after_import.list_sync_chunks().await?;
-    let mut chunks_to_fetch = Vec::new();
-    let mut blobs_skipped_present = 0usize;
-
-    for chunk in chunks {
-        validate_blob_name_uuid_v4(&chunk.blob_name)?;
-        let cache_path = cache_blob_path(staging_dir, &chunk.blob_name);
-        if tokio::fs::try_exists(&cache_path).await? {
-            if verify_blob_checksum(&cache_path, &chunk.blake3_checksum).await? {
-                blobs_skipped_present += 1;
-            } else {
-                remove_file_if_present(&cache_path).await?;
-                chunks_to_fetch.push(chunk);
-            }
-            continue;
-        }
-        // Also check the pending directory: blobs staged locally for upload but not yet on
-        // cloud (e.g. device B's changes after a conflict). If the checksum matches they are
-        // already correct on-disk and don't need to be downloaded.
-        let pending_path = pending_blob_path(staging_dir, &chunk.blob_name);
-        if tokio::fs::try_exists(&pending_path).await?
-            && let Ok(true) = verify_blob_checksum(&pending_path, &chunk.blake3_checksum).await
-        {
-            blobs_skipped_present += 1;
-            continue;
-        }
-        chunks_to_fetch.push(chunk);
-    }
-
-    let total_to_fetch = chunks_to_fetch.len();
-    if let Some(cb) = progress {
-        cb(0, total_to_fetch as u32, None);
-    }
-    let blobs_downloaded = drive_blob_downloads(
-        chunks_to_fetch,
-        cloud_transport,
-        staging_dir,
-        sync_config.max_concurrent as usize,
-    )
-    .await
-    .map_err(
-        |(verification_failures, transport_failures)| SyncError::PullIncomplete {
-            verification_failures,
-            transport_failures,
-        },
-    )?;
-    if let Some(cb) = progress {
-        cb(blobs_downloaded as u32, total_to_fetch as u32, None);
-    }
-    drain_pending_deletions(metadata_store_after_import, cloud_transport).await?;
-
-    Ok(PullReport {
-        blobs_downloaded,
-        blobs_skipped_present,
         duration_seconds: started.elapsed().as_secs_f64(),
     })
 }
@@ -917,6 +759,11 @@ pub(crate) async fn verify_blob_checksum(
     path: &Path,
     expected_checksum: &[u8; 32],
 ) -> Result<bool, std::io::Error> {
+    Ok(checksum_of_file(path).await? == *expected_checksum)
+}
+
+/// Returns the checksum of a file, without reading all of it into memory at once.
+pub(super) async fn checksum_of_file(path: &Path) -> Result<blake3::Hash, std::io::Error> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0u8; 8 * 1024];
@@ -927,8 +774,7 @@ pub(crate) async fn verify_blob_checksum(
         }
         hasher.update(&buffer[..read]);
     }
-    let checksum = hasher.finalize();
-    Ok(checksum.as_bytes() == expected_checksum)
+    Ok(hasher.finalize())
 }
 
 pub(crate) async fn drain_pending_deletions(
@@ -1510,8 +1356,63 @@ mod tests {
         );
     }
 
+    /// Verifies that a sync goes on where the last one stopped.
     #[tokio::test]
-    async fn test_drive_blob_downloads_records_verification_failure_and_deletes_file() {
+    async fn test_send_blobs_only_sends_what_is_not_there_yet() {
+        let temp = tempdir().unwrap();
+        let cloud = MockCloudTransport::new();
+        let blobs: Vec<WaitingBlob> = ["first", "second", "third"]
+            .map(|name| WaitingBlob {
+                local_path: temp.path().join(name),
+                remote_path: format!("vault/{name}"),
+                size: 4,
+            })
+            .into();
+        for blob in &blobs {
+            std::fs::write(&blob.local_path, "blob").unwrap();
+        }
+        let failure = CloudTransportErrorKind::AuthenticationFailed;
+        cloud.inject_failure("vault/third", failure.clone()).await;
+        assert!(send_blobs(&blobs, &cloud, 1).await.is_err());
+        // Another upload of the first two would fail now.
+        for path in ["vault/first", "vault/second"] {
+            cloud.inject_failure(path, failure.clone()).await;
+        }
+
+        send_blobs(&blobs, &cloud, 1).await.unwrap();
+
+        assert_eq!(cloud.list_blobs("vault/").await.unwrap().len(), 3);
+        assert!(blobs.iter().all(|blob| blob.local_path.exists()));
+    }
+
+    /// Verifies that a failure doesn't cut off uploads that have begun, and that no others begin.
+    #[tokio::test(start_paused = true)]
+    async fn test_send_blobs_finishes_what_has_begun_after_a_failure() {
+        let temp = tempdir().unwrap();
+        let cloud = MockCloudTransport::new();
+        let blobs = ["slow", "failing", "later"].map(|name| WaitingBlob {
+            local_path: temp.path().join(name),
+            remote_path: format!("vault/{name}"),
+            size: 4,
+        });
+        for blob in &blobs {
+            std::fs::write(&blob.local_path, "blob").unwrap();
+        }
+        cloud.slow_down_upload_to("vault/slow").await;
+        let failure = CloudTransportErrorKind::AuthenticationFailed;
+        cloud.inject_failure("vault/failing", failure).await;
+
+        let result = send_blobs(&blobs, &cloud, 2).await;
+
+        assert!(matches!(
+            result,
+            Err(CloudTransportError::AuthenticationFailed)
+        ));
+        assert_eq!(cloud.list_blobs("vault/").await.unwrap(), ["vault/slow"]);
+    }
+
+    #[tokio::test]
+    async fn test_downloaded_blob_with_another_checksum_is_deleted() {
         let temp = tempdir().expect("tempdir should be created");
         let cloud = MockCloudTransport::new();
         let blob_name = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned();
@@ -1528,18 +1429,14 @@ mod tests {
             .await
             .expect("cache dir should be created");
 
-        let result = drive_blob_downloads(
-            vec![SyncChunkRecord {
-                blob_name: blob_name.clone(),
-                blake3_checksum: [0xCD; 32],
-            }],
-            &cloud,
-            temp.path(),
-            1,
-        )
-        .await;
+        let chunk = SyncChunkRecord {
+            blob_name: blob_name.clone(),
+            blake3_checksum: [0xCD; 32],
+        };
+        let result = download_blob_task(chunk, &cloud, temp.path()).await;
 
-        assert!(matches!(result, Err((verification, _)) if verification == vec![blob_name]));
+        let message = result.expect_err("the blob is another one").to_string();
+        assert!(message.contains("checksum mismatch"), "{message}");
         assert!(!cache_blob_path(temp.path(), "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").exists());
     }
 
@@ -1583,7 +1480,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pull_vault_pending_deletion_delete_failure_preserves_queue_for_retry() {
+    async fn test_failed_deletion_stays_in_the_queue() {
         let temp = tempdir().expect("tempdir should be created");
         let db_path = temp.path().join("manifest.db");
         let key_bytes = [21u8; 32];
@@ -1609,18 +1506,9 @@ mod tests {
             )
             .await;
 
-        pull_vault(
-            temp.path(),
-            &SqlcipherKey::from_bytes([1; 32]),
-            &ManifestKey::from_bytes([2; 32]),
-            &store,
-            &cloud,
-            temp.path(),
-            &SyncConfig::default(),
-            None,
-        )
-        .await
-        .expect("pull should succeed");
+        drain_pending_deletions(&store, &cloud)
+            .await
+            .expect("a failed deletion is no error");
 
         assert_eq!(
             store
@@ -1632,7 +1520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pull_vault_pending_deletion_retries_eventually_clear_queue() {
+    async fn test_deletion_that_works_later_leaves_the_queue() {
         let temp = tempdir().expect("tempdir should be created");
         let db_path = temp.path().join("manifest.db");
         let key_bytes = [22u8; 32];
@@ -1658,18 +1546,9 @@ mod tests {
             )
             .await;
 
-        pull_vault(
-            temp.path(),
-            &SqlcipherKey::from_bytes([1; 32]),
-            &ManifestKey::from_bytes([2; 32]),
-            &store,
-            &cloud,
-            temp.path(),
-            &SyncConfig::default(),
-            None,
-        )
-        .await
-        .expect("first pull should succeed");
+        drain_pending_deletions(&store, &cloud)
+            .await
+            .expect("a failed deletion is no error");
         assert_eq!(
             store
                 .list_pending_deletions(10)
@@ -1678,18 +1557,9 @@ mod tests {
             vec!["dddddddd-dddd-4ddd-8ddd-dddddddddddd".to_owned()]
         );
 
-        pull_vault(
-            temp.path(),
-            &SqlcipherKey::from_bytes([1; 32]),
-            &ManifestKey::from_bytes([2; 32]),
-            &store,
-            &cloud,
-            temp.path(),
-            &SyncConfig::default(),
-            None,
-        )
-        .await
-        .expect("second pull should succeed");
+        drain_pending_deletions(&store, &cloud)
+            .await
+            .expect("the deletion should work");
         assert!(
             store
                 .list_pending_deletions(10)
@@ -1700,7 +1570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pull_vault_pending_deletion_not_found_in_cloud_clears_queue() {
+    async fn test_deletion_of_a_blob_that_is_not_there_leaves_the_queue() {
         // Scenario: file deleted locally before first sync. The blob was never
         // uploaded, so the cloud returns NotFound. drain_pending_deletions must
         // treat this as idempotent success and clear the row.
@@ -1729,18 +1599,9 @@ mod tests {
             )
             .await;
 
-        pull_vault(
-            temp.path(),
-            &SqlcipherKey::from_bytes([1; 32]),
-            &ManifestKey::from_bytes([2; 32]),
-            &store,
-            &cloud,
-            temp.path(),
-            &SyncConfig::default(),
-            None,
-        )
-        .await
-        .expect("pull should succeed");
+        drain_pending_deletions(&store, &cloud)
+            .await
+            .expect("a failed deletion is no error");
 
         assert!(
             store
@@ -1749,56 +1610,6 @@ mod tests {
                 .expect("pending deletions should load")
                 .is_empty(),
             "NotFound from cloud should clear the pending deletion row"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_pull_vault_skips_cloud_download_for_blob_present_in_pending_directory() {
-        // Scenario: device B has a locally-staged blob in pending/ that was never uploaded
-        // (conflict detected before push). After a pull both device B's and
-        // device A's chunk records coexist in the DB. pull_vault must recognise device B's
-        // own pending blob by falling back to pending_blob_path so it does not attempt a
-        // cloud download that would fail (the blob has never been uploaded).
-        let temp = tempdir().expect("tempdir should be created");
-        let db_path = temp.path().join("manifest.db");
-        let key_bytes = [30u8; 32];
-        let store = setup_store(&db_path, &key_bytes)
-            .await
-            .expect("store should be created");
-        let cloud = MockCloudTransport::new();
-        let payload = b"locally-staged-blob";
-        let blob_name = "ffffffff-ffff-4fff-8fff-ffffffffffff";
-        let _file_id = insert_single_chunk(&store, blob_name, payload)
-            .await
-            .expect("chunk insert should succeed");
-
-        tokio::fs::create_dir_all(temp.path().join("pending"))
-            .await
-            .expect("pending dir should be created");
-        tokio::fs::write(pending_blob_path(temp.path(), blob_name), payload)
-            .await
-            .expect("pending blob should be written");
-
-        let report = pull_vault(
-            &db_path,
-            &SqlcipherKey::from_bytes([1; 32]),
-            &ManifestKey::from_bytes([2; 32]),
-            &store,
-            &cloud,
-            temp.path(),
-            &SyncConfig::default(),
-            None,
-        )
-        .await
-        .expect("pull should succeed without attempting cloud download for pending blob");
-
-        assert_eq!(
-            report.blobs_downloaded, 0,
-            "pending blob should not be downloaded from cloud"
-        );
-        assert_eq!(
-            report.blobs_skipped_present, 1,
-            "pending blob should be counted as already present"
         );
     }
 
