@@ -40,6 +40,13 @@ Run from the repo root. Without `--workspace`, cargo skips the whole backend (`s
 - Rust definitions, callers and types → the LSP tool. The first lookup after a start can come back empty: try again, and check an empty answer with Grep.
 - Text and docs → Grep
 
+## Compact instructions
+When the conversation is summarized, always keep:
+- what the user decided and why, and what they said no to
+- the limits and risks that the work must take into account
+- what is done, what is left, and what isn't tested
+- problems that aren't fixed or written down yet
+
 ## Replies
 - Simple, precise and short: no filler, sycophantic openers, closing fluff, preamble before tool calls, or summaries nobody needs
 - Use plain words, and explain technical terms
