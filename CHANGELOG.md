@@ -11,7 +11,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - On a Mac, you need macOS 13 or newer. On macOS 12, the app still opens, but it can't reach the cloud any more.
 - If the path of a storage folder or a backup has wide characters such as `：` or `？`, look next to it before you sync. If there is a folder with an extra `‛` in its name, your files are in that one. Move everything from there to the folder that you chose.
 - If you have a recovery phrase and changed your password or key file without typing the 24 words, the phrase no longer works. You can see it on the device where you made that change: if "Recovery Phrase" under "Change Password" in Settings says "optional", set up a new one there. If you use the vault on more devices, sync that device last.
-- If you have a backup with the mode "Accumulating", the next sync removes the contents of deleted files from it. They couldn't be opened, because their keys are deleted together with the files. If there are thousands of them, that can take hours. You can close Arx Runa in the meantime, and the next sync goes on where it stopped.
+- If you have a backup with the mode "Accumulating", the next sync removes the contents of deleted files from it. They couldn't be opened, because their keys are deleted together with the files. If there are thousands of them, that can take an hour or more. You can close Arx Runa in the meantime, and the next sync goes on where it stopped.
 - Check the JPEG photos that you uploaded with an older version, while you still have the originals. A few kinds were destroyed by the upload (see below), and Arx Runa can't repair them.
 
 **New**
@@ -23,6 +23,9 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - "Custom (Rclone)" has fields for a bucket and a folder. Without them, storages such as Amazon S3 couldn't be used.
 - You can still change the folder name after you have signed in to OneDrive or Google Drive.
 - Everything in the cloud starts faster, because the program that talks to it (rclone) now stays ready while the vault is open.
+- After you delete many files, the next sync is much faster, because it deletes several of them in the cloud at the same time. Before, thousands of files could take hours. Stopping a share is faster too.
+- The bar on the "Sync" button moves with every part of a file that is uploaded or deleted. Before, it stood still until all of them were done.
+- If a cloud asks Arx Runa to wait after many requests, as OneDrive does, the bottom of the window says until when. Before, it looked as if the sync hung.
 
 **Fixed: problems that could lose files or lock you out**
 

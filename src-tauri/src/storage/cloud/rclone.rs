@@ -18,9 +18,7 @@ use super::key_upload::{MANIFEST_FOLDER, is_next_manifest};
 use super::login::Login;
 use super::manifest_backup::MANIFEST_BACKUP_BLOB_NAME;
 use super::remote_path::{compose_storage_path, validate_remote_path, validate_remote_prefix};
-use super::running_rclone::{
-    RunningRclone, in_storage, in_storage_with, next_part, on_this_computer,
-};
+use super::running_rclone::{RunningRclone, in_storage, in_storage_with, on_this_computer};
 use super::share_login::b2_key;
 use super::storage_folder::StorageFolder;
 use super::vault_header_io::VAULT_HEADER_BLOB_NAME;
@@ -122,6 +120,8 @@ fn split_path(remote_path: &str) -> (&str, &str) {
 pub struct RcloneTransport {
     /// `None` for the cloud of somebody who has shared a file. That isn't one of the vault's destinations.
     destination_id: Option<String>,
+    /// What the user calls this storage.
+    name: String,
     pub(super) connection: Connection,
     /// The folders that are known to be there, relative to the vault's own folder.
     ///
@@ -181,6 +181,7 @@ impl RcloneTransport {
         let login = destination.login.clone();
         Ok(Self {
             destination_id: Some(destination.destination_id.clone()),
+            name: destination.label.clone(),
             connection: Connection::new(binary_path, login, folder),
             known_folders: tokio::sync::Mutex::default(),
             sharing_config: None,
@@ -192,6 +193,7 @@ impl RcloneTransport {
     pub(crate) fn new_for_share(binary_path: PathBuf, login: Login, folder: String) -> Self {
         Self {
             destination_id: None,
+            name: "The other person's cloud".to_owned(),
             connection: Connection::new(binary_path, login, folder),
             known_folders: tokio::sync::Mutex::default(),
             sharing_config: None,
@@ -205,6 +207,11 @@ impl RcloneTransport {
     pub fn with_sharing_config(mut self, config: Option<serde_json::Value>) -> Self {
         self.sharing_config = config;
         self
+    }
+
+    /// Returns what the user calls this storage.
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
     /// Stops all work with this connection, and returns when rclone has ended. It can't be used any more.
@@ -345,7 +352,7 @@ impl RcloneTransport {
         let file = tokio::fs::File::create(&part.0).await?;
         let mut file = tokio::io::BufWriter::with_capacity(DOWNLOAD_BUFFER_BYTES, file);
         let mut size = 0;
-        while let Some(bytes) = next_part(&mut answer).await? {
+        while let Some(bytes) = rclone.next_part(&mut answer).await? {
             let bytes = bytes.as_ref();
             size += bytes.len() as u64;
             if size > largest_size {
@@ -741,9 +748,9 @@ mod tests {
     /// new version of rclone can know another storage with a trash.
     #[tokio::test]
     async fn test_trash_settings_are_those_that_rclone_has() {
-        let rclone = RunningRclone::start(&bundled_rclone(), &Login::for_folder(), "")
-            .await
-            .unwrap();
+        let (binary_path, login) = (bundled_rclone(), Login::for_folder());
+        let start = RunningRclone::start(&binary_path, &login, "", |_| {});
+        let rclone = start.await.unwrap();
         let answer = rclone.call("config/providers", json!({})).await.unwrap();
         let mut found = Vec::new();
         for provider in answer["providers"].as_array().unwrap() {

@@ -10,9 +10,11 @@ use crate::events::on_tauri_event;
 use crate::invoke::{invoke_command, invoke_command_with_channel};
 use crate::ipc_channel::IpcChannel;
 use crate::ipc_types::{
-    DestinationHealth, ReconcileResult, SyncProgressUpdate, SyncResult, SyncStatus,
+    CloudPause, CloudPauseState, DestinationHealth, ReconcileResult, SyncProgressUpdate,
+    SyncResult, SyncStatus,
 };
 use crate::state::vault_context::VaultActions;
+use crate::utils::time_of_day_in;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,9 +41,33 @@ pub struct SyncState {
     pub backup_health: Vec<DestinationHealth>,
     /// Overall sync progress 0–100 while in-flight; `None` when idle.
     pub sync_percent: Option<u8>,
+    /// The connections to a cloud that holds the app back, each with a text that says so.
+    pub cloud_pauses: Vec<(u32, String)>,
+}
+
+/// Says what a pause means for the user, or `None` if it is over.
+fn describe_pause(pause: &CloudPause, time_after: impl Fn(u32) -> String) -> Option<String> {
+    let storage = &pause.storage;
+    match pause.state {
+        CloudPauseState::Waiting { seconds_left } => Some(format!(
+            "{storage} wants the app to wait until {}. It goes on by itself.",
+            time_after(seconds_left)
+        )),
+        CloudPauseState::Slowed => Some(format!(
+            "{storage} wanted the app to wait. It goes on slowly now, and then gets faster."
+        )),
+        CloudPauseState::Over => None,
+    }
 }
 
 impl SyncState {
+    fn note_pause(&mut self, pause: CloudPause, time_after: impl Fn(u32) -> String) {
+        self.cloud_pauses.retain(|(id, _)| *id != pause.id);
+        if let Some(text) = describe_pause(&pause, time_after) {
+            self.cloud_pauses.push((pause.id, text));
+        }
+    }
+
     /// Wipes all fields to defaults. Called on lock to satisfy Zero-Trace.
     pub fn clear(&mut self) {
         self.syncing = false;
@@ -52,6 +78,7 @@ impl SyncState {
         self.error = None;
         self.backup_health = Vec::new();
         self.sync_percent = None;
+        self.cloud_pauses = Vec::new();
     }
 }
 
@@ -259,5 +286,43 @@ pub fn SyncProvider(children: Children) -> impl IntoView {
         set_state.update(|s| s.pending_changes = status.pending_changes);
     });
 
+    on_tauri_event::<CloudPause, _>("cloud-pause", move |pause| {
+        set_state.update(|s| s.note_pause(pause, time_of_day_in));
+    });
+
     children()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pause_of(id: u32, storage: &str, state: CloudPauseState) -> CloudPause {
+        CloudPause {
+            id,
+            storage: storage.to_owned(),
+            state,
+        }
+    }
+
+    #[test]
+    fn test_pause_is_shown_for_its_storage_until_it_is_over() {
+        let mut state = SyncState::default();
+        let time_after = |seconds: u32| format!("12:{:02}", seconds / 60);
+        let waiting = CloudPauseState::Waiting { seconds_left: 120 };
+        state.note_pause(pause_of(1, "OneDrive", waiting), time_after);
+        // Another storage with the same name.
+        state.note_pause(pause_of(2, "OneDrive", CloudPauseState::Slowed), time_after);
+        state.note_pause(pause_of(2, "OneDrive", CloudPauseState::Over), time_after);
+        let texts: Vec<_> = state.cloud_pauses.iter().map(|(_, text)| &**text).collect();
+        assert_eq!(
+            texts,
+            ["OneDrive wants the app to wait until 12:02. It goes on by itself."]
+        );
+        state.note_pause(pause_of(1, "OneDrive", CloudPauseState::Slowed), time_after);
+        assert_eq!(state.cloud_pauses.len(), 1);
+        assert!(state.cloud_pauses[0].1.contains("slowly"));
+        state.clear();
+        assert!(state.cloud_pauses.is_empty());
+    }
 }

@@ -1,4 +1,5 @@
 pub(crate) mod bundled_rclone;
+pub(crate) mod imitated_onedrive;
 mod scenarios_auth;
 mod scenarios_backup;
 mod scenarios_destinations;

@@ -1,8 +1,8 @@
 //! The connection to one storage: an rclone that starts when it is needed first, and stops at a lock.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use super::CloudTransportError;
 use super::destination_session::DestinationSession;
 use super::login::Login;
+use super::pause::Pause;
 use super::rclone::RcloneTransport;
 use super::running_rclone::RunningRclone;
 
@@ -24,6 +25,9 @@ const WAITS_FOR_THE_INTERNET: [Duration; 2] = if cfg!(test) {
 /// just replaced the file on B2. The others only cost the user a second.
 const SHORT_WAITS: [Duration; 2] = [Duration::from_millis(200), Duration::from_secs(1)];
 
+/// Gets the ID of an rclone, and its new pause or `None` when that is over.
+type OnPauseOfRclone = dyn Fn(u32, Option<Pause>) + Send + Sync;
+
 /// One storage, and the only rclone that has its login.
 pub(super) struct Connection {
     binary_path: PathBuf,
@@ -36,6 +40,8 @@ pub(super) struct Connection {
     /// Whether the last command reached the storage. If it didn't, the next one doesn't wait for the internet: a backup without
     /// internet would otherwise wait for each of its files.
     is_answering: AtomicBool,
+    /// Gets the pauses that the cloud asks for, if somebody wants to know them.
+    on_pause: OnceLock<Arc<OnPauseOfRclone>>,
 }
 
 impl Connection {
@@ -47,6 +53,7 @@ impl Connection {
             folder,
             rclone: tokio::sync::Mutex::default(),
             is_answering: AtomicBool::new(true),
+            on_pause: OnceLock::new(),
         }
     }
 
@@ -134,7 +141,16 @@ impl Connection {
             return Ok(Arc::clone(rclone));
         }
         let login = self.login()?;
-        let rclone = RunningRclone::start(&self.binary_path, &login, &self.folder).await?;
+        static LAST_ID: AtomicU32 = AtomicU32::new(0);
+        let id = LAST_ID.fetch_add(1, Ordering::Relaxed);
+        let on_pause = self.on_pause.get().cloned();
+        let on_pause = move |pause| {
+            if let Some(on_pause) = &on_pause {
+                on_pause(id, pause);
+            }
+        };
+        let start = RunningRclone::start(&self.binary_path, &login, &self.folder, on_pause);
+        let rclone = start.await?;
         Ok(Arc::clone(running.insert(Arc::new(rclone))))
     }
 
@@ -166,11 +182,33 @@ impl Connection {
 ///
 /// Whoever still has this after the lock can't make new ones, also when a vault is open again.
 #[derive(Clone)]
-pub(crate) struct OpenConnections(Arc<Mutex<Option<Vec<Weak<RcloneTransport>>>>>);
+pub(crate) struct OpenConnections {
+    /// `None` after the lock.
+    connections: Arc<Mutex<Option<Vec<Weak<RcloneTransport>>>>>,
+    on_pause: Arc<OnPause>,
+}
+
+/// Says that a cloud wants the app to wait, or no longer does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudPause {
+    /// Belongs to one rclone. Several storages can have the same name, and one can get a new rclone during a pause.
+    pub id: u32,
+    /// What the user calls the storage.
+    pub storage: String,
+    /// `None` when the pause is over.
+    pub pause: Option<Pause>,
+}
+
+type OnPause = dyn Fn(CloudPause) + Send + Sync;
 
 impl OpenConnections {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(Some(Vec::new()))))
+    /// `on_pause` is called whenever a pause of one of the connections begins, changes or ends, but never after
+    /// [`Self::close`]. It must be quick, and not use the connections.
+    pub(crate) fn new(on_pause: impl Fn(CloudPause) + Send + Sync + 'static) -> Self {
+        Self {
+            connections: Arc::new(Mutex::new(Some(Vec::new()))),
+            on_pause: Arc::new(on_pause),
+        }
     }
 
     /// Lets the lock close this connection. Before this, it must not be used for the open vault.
@@ -182,18 +220,40 @@ impl OpenConnections {
         connection: RcloneTransport,
     ) -> Result<Arc<RcloneTransport>, CloudTransportError> {
         let connection = Arc::new(connection);
-        let mut connections = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let connections = connections
             .as_mut()
             .ok_or(CloudTransportError::ConnectionClosed)?;
         connections.retain(|other| other.strong_count() > 0);
         connections.push(Arc::downgrade(&connection));
+        let storage = connection.name().to_owned();
+        let open_connections = Arc::clone(&self.connections);
+        let on_pause = Arc::clone(&self.on_pause);
+        let on_pause = move |id, pause| {
+            // Held during the call, so that nothing is said after a lock: the window would keep it for the next vault.
+            let open = open_connections
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if open.is_some() {
+                let storage = storage.clone();
+                on_pause(CloudPause { id, storage, pause });
+            }
+        };
+        // rclone only starts when the connection is used, so nothing is missed. And it is new, so it has none yet.
+        let _ = connection.connection.on_pause.set(Arc::new(on_pause));
         Ok(connection)
     }
 
     /// Closes all connections, and returns when each rclone has ended.
     pub(crate) async fn close(&self) {
-        let connections = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let connections = connections.unwrap_or_default();
         let open = connections.iter().filter_map(Weak::upgrade);
         futures_util::future::join_all(open.map(|connection| async move {
@@ -342,6 +402,27 @@ mod tests {
         });
         assert!(result.await.is_err());
         assert_eq!(tries.into_inner(), 4);
+    }
+
+    /// The window would keep it, and show it in the next vault.
+    #[tokio::test]
+    async fn test_nothing_is_said_about_a_pause_after_a_lock() {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let connections = OpenConnections::new({
+            let said = Arc::clone(&said);
+            move |pause: CloudPause| said.lock().unwrap().push(pause.pause)
+        });
+        let (login, folder) = (Login::for_folder(), String::new());
+        let connection = RcloneTransport::new_for_share(bundled_rclone(), login, folder);
+        let connection = connections.add(connection).unwrap();
+        let on_pause = connection.connection.on_pause.get().unwrap();
+        on_pause(1, None);
+
+        // The log can still have a line that nobody has read yet.
+        connections.close().await;
+        on_pause(1, None);
+
+        assert_eq!(said.lock().unwrap().len(), 1);
     }
 
     /// rclone needs a moment to start, and the user can lock the vault in between.

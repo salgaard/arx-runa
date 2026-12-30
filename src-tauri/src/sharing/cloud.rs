@@ -23,6 +23,7 @@ use crate::sharing::store::{FileShareSnapshot, ReceivedShare, ShareRecord, Shari
 use crate::sharing::types::ContactId;
 use crate::storage::CloudTransport;
 use crate::storage::cloud::connection::Connector;
+use crate::storage::cloud::deletions::Deletions;
 use crate::storage::cloud::folder_check::is_storage_emptied;
 use crate::storage::cloud::{CloudTransportError, RcloneTransport};
 use crate::storage::metadata_store::MetadataStore;
@@ -315,18 +316,14 @@ async fn build_new_file_share(
 
         if let Err(error) = tokio::fs::write(&local_path, &blob).await {
             let _ = tokio::fs::remove_file(&local_path).await;
-            for remote in &uploaded_remote_paths {
-                let _ = cloud.move_to_trash(remote).await;
-            }
+            discard_uploaded(cloud, uploaded_remote_paths).await;
             return Err(SharingError::CloudOperation(format!(
                 "share blob staging write failed (chunk {index}): {error}"
             )));
         }
         if let Err(error) = cloud.upload_blob(&local_path, &remote_path).await {
             let _ = tokio::fs::remove_file(&local_path).await;
-            for remote in &uploaded_remote_paths {
-                let _ = cloud.move_to_trash(remote).await;
-            }
+            discard_uploaded(cloud, uploaded_remote_paths).await;
             return Err(SharingError::CloudOperation(format!(
                 "share blob upload failed (chunk {index}): {error}"
             )));
@@ -351,6 +348,12 @@ async fn build_new_file_share(
     };
 
     Ok((snapshot, share_file_key))
+}
+
+/// Deletes the blobs of a share that couldn't be completed. What fails is left behind.
+async fn discard_uploaded(cloud: &dyn CloudTransport, remote_paths: Vec<String>) {
+    let mut deletions = Deletions::new(cloud, remote_paths);
+    while deletions.next_deleted().await.is_some() {}
 }
 
 /// Ensures every physical vault blob backing `chunks` is present in `staging_directory`,

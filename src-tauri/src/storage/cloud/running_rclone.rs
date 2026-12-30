@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 use super::CloudTransportError;
 use super::login::Login;
 use super::movement::while_it_moves;
+use super::pause::{LastPause, Pause, follow_pauses};
 use super::rclone_error::error_from;
 use crate::platform::program_of_the_app::ProgramOfTheApp;
 
@@ -45,16 +46,19 @@ pub(super) struct RunningRclone {
     client: reqwest::Client,
     /// Ends when rclone does.
     log: JoinHandle<()>,
+    last_pause: LastPause,
     /// How many commands there were. Each one gets its number as a name, to ask how much it has moved.
     commands: AtomicU64,
 }
 
 impl RunningRclone {
-    /// Starts rclone and gives it the login. `folder` is the vault's own folder in the storage.
+    /// Starts rclone and gives it the login. `folder` is the vault's own folder in the storage. `on_pause`
+    /// gets each pause that the cloud asks for, and `None` when it is over.
     pub(super) async fn start(
         binary_path: &Path,
         login: &Login,
         folder: &str,
+        on_pause: impl Fn(Option<Pause>) + Send + 'static,
     ) -> Result<Self, CloudTransportError> {
         let password = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
         let arguments = [
@@ -104,16 +108,15 @@ impl RunningRclone {
             .pool_max_idle_per_host(0)
             .build()
             .map_err(|error| CloudTransportError::Other(error.to_string()))?;
+        let last_pause = LastPause::default();
         let rclone = Self {
             program,
             address: format!("http://127.0.0.1:{port}"),
             password,
             client,
-            // Never saved or shown, because the log can have the login in it. But it must be read, or rclone
-            // would stop at a full pipe.
-            log: tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut log, &mut tokio::io::sink()).await;
-            }),
+            // It must also be read because rclone would stop at a full pipe.
+            log: tokio::spawn(follow_pauses(log, last_pause.clone(), on_pause)),
+            last_pause,
             commands: AtomicU64::new(0),
         };
 
@@ -121,6 +124,9 @@ impl RunningRclone {
         let folder = Login::new("alias", [("remote", &format!("{STORAGE}:{folder}"))]);
         rclone.add_storage(FOLDER, &folder).await?;
         rclone.add_storage(COMPUTER, &Login::for_folder()).await?;
+        // Only the detailed log names the pauses. Not from the start, because it would have the login in it.
+        let detailed_log = json!({ "main": { "LogLevel": "DEBUG" } });
+        rclone.send("options/set", &detailed_log).await?;
         Ok(rclone)
     }
 
@@ -170,7 +176,7 @@ impl RunningRclone {
         let number = self.commands.fetch_add(1, Ordering::Relaxed);
         let group = format!("arx-runa-{number}");
         input["_group"] = json!(group);
-        let answer = while_it_moves(self.send(command, &input), || self.moved_by(&group));
+        let answer = self.while_it_moves(self.send(command, &input), || self.moved_by(&group));
         serde_json::from_slice(&answer.await?)
             .map_err(|_| CloudTransportError::Other("rclone gives another answer".to_owned()))
     }
@@ -187,6 +193,15 @@ impl RunningRclone {
         let moved = self.send("core/stats", &input).await.ok()?;
         let moved: Moved = serde_json::from_slice(&moved).ok()?;
         Some((moved.bytes, moved.listed))
+    }
+
+    /// Waits for `work` as long as something moves, or the cloud wants the app to wait.
+    async fn while_it_moves<T, Look: Future<Output: PartialEq>>(
+        &self,
+        work: impl Future<Output = Result<T, CloudTransportError>>,
+        moved: impl Fn() -> Look,
+    ) -> Result<T, CloudTransportError> {
+        while_it_moves(work, moved, || self.last_pause.is_going_on()).await
     }
 
     async fn send(
@@ -228,13 +243,23 @@ impl RunningRclone {
             .basic_auth(USER, Some(self.password.as_str()))
             .send();
         let answer = async { answer.await.map_err(|_| CloudTransportError::RcloneGone) };
-        let answer = while_it_moves(answer, || ready(())).await?;
+        let answer = self.while_it_moves(answer, || ready(())).await?;
         let status = answer.status();
         if status.is_success() {
             return Ok(answer);
         }
         let body = answer.bytes().await.map_err(interrupted)?;
         Err(error_from_answer(status, &body))
+    }
+
+    /// Returns the next part of a download that [`Self::read`] has started, or `None` at its end. Each part is
+    /// movement.
+    pub(super) async fn next_part(
+        &self,
+        answer: &mut reqwest::Response,
+    ) -> Result<Option<impl AsRef<[u8]> + use<>>, CloudTransportError> {
+        let part = async { answer.chunk().await.map_err(interrupted) };
+        self.while_it_moves(part, || ready(())).await
     }
 
     /// Returns whether rclone has ended by itself.
@@ -267,14 +292,6 @@ pub(super) fn on_this_computer(folder: &Path) -> Result<String, CloudTransportEr
         .to_str()
         .ok_or_else(|| CloudTransportError::Other("the path isn't valid text".to_owned()))?;
     Ok(format!("{COMPUTER}:{folder}"))
-}
-
-/// Returns the next part of a download, or `None` at its end. Each part is movement.
-pub(super) async fn next_part(
-    answer: &mut reqwest::Response,
-) -> Result<Option<impl AsRef<[u8]> + use<>>, CloudTransportError> {
-    let part = async { answer.chunk().await.map_err(interrupted) };
-    while_it_moves(part, || ready(())).await
 }
 
 /// The answer has begun, but didn't end.
@@ -323,9 +340,10 @@ fn error_from_answer(status: StatusCode, body: &[u8]) -> CloudTransportError {
 mod tests {
     use super::*;
     use crate::tests::bundled_rclone::bundled_rclone;
+    use crate::tests::imitated_onedrive::ImitatedOneDrive;
 
     async fn start_with(login: &Login) -> RunningRclone {
-        RunningRclone::start(&bundled_rclone(), login, "")
+        RunningRclone::start(&bundled_rclone(), login, "", |_| {})
             .await
             .unwrap()
     }
@@ -439,6 +457,36 @@ mod tests {
         let list = json!({ "fs": folder, "remote": "", "_group": "list" });
         rclone.send("operations/list", &list).await.unwrap();
         assert_eq!(rclone.moved_by("list").await, Some((0, 2)));
+    }
+
+    /// The app goes by two lines of rclone's log, and a new version could write them in another way.
+    #[tokio::test]
+    async fn test_rclone_says_when_the_cloud_asks_for_a_pause_and_when_it_is_over() {
+        let cloud = ImitatedOneDrive::start();
+        let (sender, mut pauses) = tokio::sync::mpsc::unbounded_channel();
+        let on_pause = move |pause| sender.send(pause).unwrap();
+        let (binary_path, login) = (bundled_rclone(), cloud.login());
+        let start = RunningRclone::start(&binary_path, &login, "", on_pause);
+        let rclone = start.await.unwrap();
+        cloud.ask_for_pause(Duration::from_secs(6));
+        let input = json!({ "fs": in_storage("vault"), "remote": "a.blob" });
+        let started = tokio::time::Instant::now();
+
+        rclone.call("operations/deletefile", input).await.unwrap();
+
+        assert_eq!(cloud.deleted(), ["a.blob"]);
+        let mut next = async || {
+            let told = tokio::time::timeout(Duration::from_secs(60), pauses.recv()).await;
+            told.expect("rclone's log must name the pause").unwrap()
+        };
+        let Some(Pause::Asked { until }) = next().await else {
+            panic!("the first thing must be the pause");
+        };
+        assert!((6..=60).contains(&until.duration_since(started).as_secs()));
+        assert_eq!(next().await, None);
+        // Not only because nothing more happened, which takes half a minute.
+        assert!(!rclone.last_pause.is_going_on());
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[tokio::test]

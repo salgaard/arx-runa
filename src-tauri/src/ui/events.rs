@@ -9,6 +9,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter as _};
 
 use crate::storage::MetadataStore as _;
+use crate::storage::cloud::connection::CloudPause;
+use crate::storage::cloud::pause::Pause;
 use crate::ui::AppState;
 use crate::ui::types::SyncStatus;
 
@@ -18,6 +20,8 @@ pub(crate) const SESSION_CHANGED_EVENT: &str = "session-changed";
 pub(crate) const SESSION_TIMEOUT_WARNING_EVENT: &str = "session-timeout-warning";
 /// Event name for sync-status updates (pending changes, last sync).
 pub(crate) const SYNC_STATUS_CHANGED_EVENT: &str = "sync-status-changed";
+/// Event name for a cloud that wants the app to wait, or no longer does.
+pub(crate) const CLOUD_PAUSE_EVENT: &str = "cloud-pause";
 
 /// Payload for the `session-changed` event.
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +37,64 @@ pub(crate) struct SessionChangedPayload {
 pub(crate) struct SessionTimeoutWarningPayload {
     /// Seconds remaining before the session locks automatically.
     pub seconds_remaining: u64,
+}
+
+/// Payload for the `cloud-pause` event.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CloudPausePayload {
+    /// Belongs to one rclone. Several storages can have the same name.
+    pub id: u32,
+    /// What the user calls the storage.
+    pub storage: String,
+    pub state: CloudPauseState,
+}
+
+/// How a cloud holds the app back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
+pub(crate) enum CloudPauseState {
+    /// The cloud has asked the app to wait.
+    Waiting { seconds_left: u64 },
+    /// The pause is over, but the app is still slow.
+    Slowed,
+    /// Everything is as usual.
+    Over,
+}
+
+impl From<CloudPause> for CloudPausePayload {
+    fn from(pause: CloudPause) -> Self {
+        Self {
+            id: pause.id,
+            storage: pause.storage,
+            state: pause.pause.into(),
+        }
+    }
+}
+
+impl From<Option<Pause>> for CloudPauseState {
+    fn from(pause: Option<Pause>) -> Self {
+        match pause {
+            Some(Pause::Asked { until }) => Self::Waiting {
+                seconds_left: until
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_secs(),
+            },
+            Some(Pause::Slowed { .. }) => Self::Slowed,
+            None => Self::Over,
+        }
+    }
+}
+
+/// Emits a `cloud-pause` event.
+pub(crate) fn emit_cloud_pause(app: &AppHandle, pause: CloudPause) {
+    if let Err(error) = app.emit(CLOUD_PAUSE_EVENT, CloudPausePayload::from(pause)) {
+        tracing::warn!("cloud-pause emit failed: {error}");
+    }
 }
 
 /// Emits a `session-changed` event signalling that the session has locked.
@@ -73,5 +135,36 @@ pub(crate) async fn emit_sync_status(state: &AppState) {
     let status = current_sync_status(state).await;
     if let Err(error) = app.emit(SYNC_STATUS_CHANGED_EVENT, status) {
         tracing::warn!("sync-status-changed emit failed: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::*;
+
+    /// The window reads this form, and ignores an event that it doesn't know. The e2e test sends it the same.
+    #[tokio::test(start_paused = true)]
+    async fn test_pause_has_the_form_that_the_window_reads() {
+        let until = Instant::now() + Duration::from_secs(120);
+        for (pause, expected) in [
+            (
+                Some(Pause::Asked { until }),
+                r#"{"kind":"waiting","secondsLeft":120}"#,
+            ),
+            (Some(Pause::Slowed { until }), r#"{"kind":"slowed"}"#),
+            (None, r#"{"kind":"over"}"#),
+        ] {
+            let payload = CloudPausePayload::from(CloudPause {
+                id: 7,
+                storage: "My cloud".to_owned(),
+                pause,
+            });
+            let expected = format!(r#"{{"id":7,"storage":"My cloud","state":{expected}}}"#);
+            assert_eq!(serde_json::to_string(&payload).unwrap(), expected);
+        }
     }
 }

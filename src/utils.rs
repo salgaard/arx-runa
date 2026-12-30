@@ -39,6 +39,13 @@ pub fn format_relative_time(iso_timestamp: &str) -> String {
     }
 }
 
+/// Returns the time of day that a clock here shows after `seconds`, rounded up to a minute, such as `14:32`.
+pub fn time_of_day_in(seconds: u32) -> String {
+    let later = js_sys::Date::now() + f64::from(seconds) * 1000.0 + 59_999.0;
+    let later = js_sys::Date::new(&later.into());
+    format!("{:02}:{:02}", later.get_hours(), later.get_minutes())
+}
+
 /// Calculates the fingerprint from a base64-encoded 32-byte public key.
 ///
 /// The fingerprint is the first 8 bytes of SHA-256(public_key), rendered as 16 lowercase hex characters.

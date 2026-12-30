@@ -1,5 +1,6 @@
 mod auth_response;
 mod chosen_storage;
+mod cloud_pause;
 mod contact_entry;
 mod destination_entry;
 mod destination_health;
@@ -29,6 +30,7 @@ mod vault_summary;
 
 pub use auth_response::AuthResponse;
 pub use chosen_storage::{ChosenLogin, ChosenStorage};
+pub use cloud_pause::{CloudPause, CloudPauseState};
 pub use contact_entry::ContactEntry;
 pub use destination_entry::DestinationEntry;
 pub use destination_health::DestinationHealth;
