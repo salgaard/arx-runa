@@ -269,10 +269,16 @@ async fn test_lock_stops_packing_after_the_current_blob_and_no_file_is_lost() {
         let session = Arc::clone(&session);
         async move { pack_small_files(&session).await }
     });
+    // The blob file appears before it is written and before it is saved in the database. A lock that
+    // comes then has nothing to wait for. So wait until the save has the database, which only it uses
+    // after the file is there.
     let pending = app.vault.directory.join("staging/pending");
-    while std::fs::read_dir(&pending).unwrap().count() == 0 {
+    let store = session.get_metadata_store().await.unwrap();
+    while std::fs::read_dir(&pending).unwrap().count() == 0 || !store.is_in_use() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // The lock would wait for this too.
+    drop(store);
 
     let mut lock = tokio::spawn({
         let session = Arc::clone(&session);

@@ -944,6 +944,12 @@ impl SqlCipherMetadataStore {
         .await
     }
 
+    /// Whether something is using the connection now.
+    #[cfg(test)]
+    pub(crate) fn is_in_use(&self) -> bool {
+        self.database.connection.try_lock().is_err()
+    }
+
     /// Executes a blocking SQLite closure without stalling the async runtime.
     pub(crate) async fn with_connection_blocking<T, F>(
         &self,
