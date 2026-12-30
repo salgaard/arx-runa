@@ -50,7 +50,7 @@ With several issues, do them one at a time, the most important first. If one tha
    - a scenario test, for a whole flow in the backend (`add-scenario-test`)
    - a test on a real cloud, if a mock can't show the problem (`add-scenario-test`)
    - an e2e test, if only the window can show it (`add-e2e-test`)
-2. **The riskiest part first**, if other code will use it. Test it, and run `/code-review` on its files, before the rest uses it.
+2. **The riskiest part first**, if other code will use it. Test it, and run `/code-review high` on its files, before the rest uses it.
 3. **Fix the cause**, and look for the same mistake in other places. Only delete a test if the user has agreed in step 3 that what it checks goes.
 4. **Run all tests.** If the window is affected, also run e2e, and look at the result with `run-app`.
 
@@ -67,7 +67,7 @@ If you now see a better design, go back to step 3.
 
 ## 6. Review
 
-Run `/code-review`, and sort what it finds before you fix anything:
+Run `/code-review high`, and sort what it finds before you fix anything:
 
 1. **Group it by cause.** If three findings have the same cause, the design of that part is wrong. Go back to step 3 with it, instead of fixing them one by one.
 2. **Fix** what is real, important and part of this issue, with a test for each.
