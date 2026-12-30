@@ -48,15 +48,13 @@ flowchart TD
     R["Route decision<br/>(size vs chunk_size_bytes)"]:::proc
     STA["Immediate standalone upload<br/>(large file)"]:::io
     STG["Stage plaintext in DB<br/>(epoch_buffer table — SQLCipher)"]:::proc
-    CHK{"Total staged bytes<br/>≥ chunk_size_bytes?"}:::proc
+    WAIT["Wait for the next sync"]:::proc
     FLUSH["Epoch flush"]:::crypto
-    WAIT["Wait for next file"]:::proc
 
     R -->|size >= chunk_size| STA
     R -->|size < chunk_size| STG
-    STG --> CHK
-    CHK -->|Yes| FLUSH
-    CHK -->|No| WAIT
+    STG --> WAIT
+    WAIT --> FLUSH
 
     classDef io fill:#16a34a,stroke:#166534,color:#fff
     classDef proc fill:#2563eb,stroke:#1e40af,color:#fff
@@ -65,17 +63,17 @@ flowchart TD
 
 1. **Stage**: The file is loaded into memory (it is small by definition — less than `chunk_size_bytes`). The plaintext is written to the `epoch_buffer` table inside the SQLCipher database — never as a standalone plaintext file on disk. SQLCipher encrypts the entire database, so the plaintext is at rest only in encrypted form.
 
-2. **Check flush trigger**: After staging, Arx Runa checks whether the total bytes in `epoch_buffer` have reached `chunk_size_bytes`.
+2. **Wait for a sync**: The file stays in the database until the next sync, also when the vault is locked. You can open, save and share it meanwhile.
 
-3. **Flush**: When the threshold is reached, all staged plaintexts are concatenated into a single buffer, zero-padded to exactly `chunk_size_bytes`, and encrypted as one blob using `encrypt_chunk`. A BLAKE3 checksum is computed over the encrypted epoch blob and stored alongside it.
+3. **Flush**: The sync puts the waiting files into groups that fit into `chunk_size_bytes`. The files of a group are concatenated into a single buffer, zero-padded to exactly `chunk_size_bytes`, and encrypted as one blob using `encrypt_chunk`. A BLAKE3 checksum is computed over the encrypted epoch blob and stored alongside it.
 
-4. **Commit**: `commit_epoch_flush` runs as a single atomic transaction: it inserts the `epoch_blobs` row, creates chunk rows for each file with `byte_offset` and `byte_length` that record where that file's data sits within the epoch blob, and clears the `epoch_buffer` table.
+4. **Commit**: `commit_epoch_flush` runs as a single atomic transaction: it inserts the `epoch_blobs` row, creates chunk rows for each file with `byte_offset` and `byte_length` that record where that file's data sits within the epoch blob, and removes the files of the group from the `epoch_buffer` table.
 
 5. **Upload**: The epoch blob is uploaded as a single cloud object — one API call regardless of how many files it contains.
 
 ### Decrypting a file stored in an epoch blob
 
-When you download a file that was stored in an epoch blob, Arx Runa:
+A file that still waits in the `epoch_buffer` table is read straight from the database. When you download a file that was stored in an epoch blob, Arx Runa:
 
 1. Looks up the file's chunk record in the manifest — it has `epoch_blob_id` set instead of `blob_name`
 2. Fetches the `EpochBlobRecord` and unwraps the epoch file key
@@ -98,7 +96,7 @@ Epoch buffering does not weaken the zero-knowledge guarantee:
 
 | | Standalone path | Epoch buffer path |
 |---|---|---|
-| Files per blob | 1 | Many (up to flush threshold) |
+| Files per blob | 1 | Many (up to `chunk_size_bytes`) |
 | Padding overhead | Full `chunk_size_bytes` per file | Shared across files in one epoch |
 | Cloud API calls | 1 per chunk | 1 per epoch blob |
 | Plaintext on disk | Never | Never (staged in SQLCipher) |

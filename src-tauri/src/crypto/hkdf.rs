@@ -3,7 +3,6 @@
 use crate::crypto::error::CryptoError;
 use crate::crypto::types::{KeyEncryptionKey, ManifestKey, SqlcipherKey};
 use hkdf::Hkdf;
-use secrecy::SecretBox;
 use sha2::Sha256;
 
 /// Fixed HKDF-SHA256 salt used for all vault-level derivations.
@@ -45,34 +44,16 @@ fn expand_vault_key_into(
 /// Derives vault keys from 32 bytes of master key material.
 ///
 /// # Errors
-/// Returns `CryptoError::KeyDerivationFailed` if HKDF expansion fails.
+/// Returns `CryptoError::KeyDerivationFailed` if HKDF expansion fails, and `CryptoError::MemoryLockFailed` if the
+/// memory for the keys can't be locked.
 pub fn derive_vault_keys(master_key_bytes: &[u8; 32]) -> Result<VaultKeys, CryptoError> {
+    let key_for =
+        |info| move |key: &mut [u8; 32]| expand_vault_key_into(master_key_bytes, info, key);
     Ok(VaultKeys {
-        key_encryption_key: KeyEncryptionKey::from_secret_box(expand_into_secret_box(
-            master_key_bytes,
-            HKDF_INFO_KEY_ENCRYPTION,
-        )?),
-        sqlcipher_key: SqlcipherKey::from_secret_box(expand_into_secret_box(
-            master_key_bytes,
-            HKDF_INFO_SQLCIPHER,
-        )?),
-        manifest_key: ManifestKey::from_secret_box(expand_into_secret_box(
-            master_key_bytes,
-            HKDF_INFO_MANIFEST_BACKUP,
-        )?),
+        key_encryption_key: KeyEncryptionKey::new(key_for(HKDF_INFO_KEY_ENCRYPTION))?,
+        sqlcipher_key: SqlcipherKey::new(key_for(HKDF_INFO_SQLCIPHER))?,
+        manifest_key: ManifestKey::new(key_for(HKDF_INFO_MANIFEST_BACKUP))?,
     })
-}
-
-/// Runs HKDF-SHA256 expand into a fresh `SecretBox` heap buffer.
-fn expand_into_secret_box(
-    master_key_bytes: &[u8; 32],
-    info: &[u8],
-) -> Result<SecretBox<[u8; 32]>, CryptoError> {
-    let mut expand_result = Ok(());
-    let secret_box = SecretBox::<[u8; 32]>::init_with_mut(|buffer| {
-        expand_result = expand_vault_key_into(master_key_bytes, info, buffer);
-    });
-    expand_result.map(|()| secret_box)
 }
 
 #[cfg(test)]

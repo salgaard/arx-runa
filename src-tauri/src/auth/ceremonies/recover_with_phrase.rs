@@ -16,8 +16,8 @@ use crate::auth::kdf::derive_master_key_into;
 use crate::auth::session::{SessionKeys, SessionManager};
 use crate::auth::{local_header, staging};
 use crate::crypto::{
-    ManifestKey, RecoveryKey, SqlcipherKey, VaultId, WrappedMasterKey,
-    unwrap_master_key_from_recovery, wrap_master_key_for_recovery,
+    RecoveryKey, VaultId, WrappedMasterKey, unwrap_master_key_from_recovery,
+    wrap_master_key_for_recovery,
 };
 use crate::storage::cloud::pull::take_over_newer_list;
 use crate::storage::cloud::vault_header::{VaultHeader, VaultHeaderTrustPolicy};
@@ -263,16 +263,9 @@ pub async fn recover_with_phrase(
         },
     };
     // Before the vault is open, there is often no connection to the cloud. Then the first sync sends
-    // the new keys, and also when the vault is being locked already. Otherwise the lock waits.
-    if let Ok(_operation_guard) = session_manager.begin_operation() {
-        upload_changed_keys(
-            &header,
-            &request.vault_db_path,
-            session_manager,
-            cloud_transport,
-            &vault_id,
-        )
-        .await;
+    // the new keys, and also when a lock stops this.
+    if let Ok(vault) = session_manager.vault() {
+        send_changed_keys(&vault, &header, cloud_transport, &vault_id).await;
     }
 
     drop(new_salt);
@@ -364,9 +357,9 @@ async fn take_over_newer_files(
         vault_db_path,
         &vault_directory.join("staging"),
         header,
-        &key_encryption_key_from_array(keys.key_encryption_key.expose()),
-        &ManifestKey::from_secret_box(secret_box_from_array(keys.manifest_key.expose())),
-        &SqlcipherKey::from_slice(keys.sqlcipher_key.expose()),
+        &keys.key_encryption_key,
+        &keys.manifest_key,
+        &keys.sqlcipher_key,
         cloud_transport,
     )
     .await
@@ -473,11 +466,10 @@ mod tests {
             current_key_source: None,
             argon2_params: Argon2Params::DEFAULT,
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         setup_recovery(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -910,7 +902,7 @@ mod tests {
         let derived_keys = SessionKeys::from_master_key_bytes(&derived_master).unwrap();
         let sqlcipher_arr: [u8; 32] = *derived_keys.sqlcipher_key.expose();
         let opens = tokio::task::spawn_blocking(move || {
-            let key = SqlcipherKey::from_slice(&sqlcipher_arr);
+            let key = crate::crypto::SqlcipherKey::from_slice(&sqlcipher_arr);
             match open_sqlcipher(&new_db_path, &key) {
                 Ok(conn) => conn
                     .query_row("SELECT id FROM vault_identity WHERE id = 1", [], |row| {
@@ -1001,10 +993,12 @@ mod tests {
         let mut master: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
         derive_master_key_into(TEST_NEW_PASSWORD, None, &salt, &params, &mut master).unwrap();
         let keys = SessionKeys::from_master_key_bytes(&master).unwrap();
-        let store =
-            crate::storage::SqlCipherMetadataStore::open(db_path, keys.sqlcipher_key.expose())
-                .await
-                .expect("rekeyed DB must open with new sqlcipher key");
+        let store = crate::storage::SqlCipherMetadataStore::open(
+            db_path,
+            &crate::crypto::SqlcipherKey::from_slice(keys.sqlcipher_key.expose()),
+        )
+        .await
+        .expect("rekeyed DB must open with new sqlcipher key");
         let flag = store
             .get_meta(crate::storage::cloud::PENDING_POST_RECOVERY_PUSH_META_KEY)
             .await
@@ -1142,7 +1136,7 @@ mod tests {
         let derived_keys = SessionKeys::from_master_key_bytes(&derived_master).unwrap();
         let sqlcipher_arr: [u8; 32] = *derived_keys.sqlcipher_key.expose();
         let opens = tokio::task::spawn_blocking(move || {
-            let key = SqlcipherKey::from_slice(&sqlcipher_arr);
+            let key = crate::crypto::SqlcipherKey::from_slice(&sqlcipher_arr);
             match open_sqlcipher(&new_db_path, &key) {
                 Ok(conn) => conn
                     .query_row("SELECT id FROM vault_identity WHERE id = 1", [], |row| {

@@ -75,11 +75,17 @@ fn spawn_update_check(app_handle: tauri::AppHandle) {
             return;
         }
 
-        if let Err(error) = update
-            .download_and_install(|_chunk, _total| {}, || {})
-            .await
-        {
-            tracing::warn!(error = %error, "update download/install failed");
+        let installer = match update.download(|_chunk, _total| {}, || {}).await {
+            Ok(installer) => installer,
+            Err(error) => {
+                tracing::warn!(error = %error, "update download failed");
+                return;
+            }
+        };
+        // On Windows, the installer ends the app itself, without `RunEvent::Exit`.
+        app_handle.state::<AppState>().session_manager.lock().await;
+        if let Err(error) = update.install(installer) {
+            tracing::warn!(error = %error, "update install failed");
             return;
         }
 
@@ -126,7 +132,7 @@ fn init_tracing() {
 /// Starts the Arx Runa Tauri runtime with all commands, and `video_stream` beside them.
 pub fn run() {
     init_tracing();
-    if let Err(error) = crate::ui::video_stream::register(tauri::Builder::default())
+    let app = crate::ui::video_stream::register(tauri::Builder::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -203,10 +209,11 @@ pub fn run() {
 
             let state = app.state::<AppState>();
             let app_handle = app.handle().clone();
-            let active_vault_id = state.active_vault_id.clone();
 
             // Store the AppHandle for event emission.
             let _ = state.app_handle.set(app_handle.clone());
+            let rclone = crate::ui::commands_common::rclone_binary_path(Some(&app_handle));
+            state.session_manager.use_rclone(rclone);
 
             // Best-effort: check for an application update on startup and offer to
             // install it. Never blocks launch — see `spawn_update_check`.
@@ -294,42 +301,6 @@ pub fn run() {
                 let _ = window.set_icon(icon.clone());
             }
 
-            // On window close: lock the session (zeroizes keys + stops every rclone),
-            // wipe staging/cache, then programmatically destroy the window.
-            // `prevent_close()` + async spawn is required because `lock()` is async
-            // and `on_window_event` is synchronous.
-            if let Some(window) = app.get_webview_window("main") {
-                let session_manager = state.session_manager.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-
-                        // Snapshot active vault for cache wipe (non-blocking try_read).
-                        let cache_dir = active_vault_id
-                            .try_read()
-                            .ok()
-                            .and_then(|g| g.clone())
-                            .map(|vault_id| {
-                                crate::ui::vault_paths::vault_staging_dir(&vault_id).join("cache")
-                            });
-
-                        let sm = session_manager.clone();
-                        tauri::async_runtime::spawn(async move {
-                            // lock() zeroizes all keys and stops every rclone.
-                            let _ = sm.lock().await;
-
-                            // Wipe preview cache blobs (fast, directory-entries only).
-                            if let Some(dir) = cache_dir {
-                                let _ = std::fs::remove_dir_all(&dir);
-                            }
-
-                            // Exit the process — window is already prevented from closing.
-                            std::process::exit(0);
-                        });
-                    }
-                });
-            }
-
             #[cfg(debug_assertions)]
             if let Some(window) = app.get_webview_window("main") {
                 window.open_devtools();
@@ -337,8 +308,16 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-    {
-        eprintln!("error while running tauri application: {error}");
+        .build(tauri::generate_context!());
+    match app {
+        Ok(app) => app.run(|app, event| {
+            // Every end of the app comes here: the window is closed, the user quits, or an update restarts it. So
+            // nothing of the vault is left in memory, in a running rclone or in the folder with downloads.
+            if let tauri::RunEvent::Exit = event {
+                let state = app.state::<AppState>();
+                tauri::async_runtime::block_on(state.session_manager.lock());
+            }
+        }),
+        Err(error) => eprintln!("error while running tauri application: {error}"),
     }
 }

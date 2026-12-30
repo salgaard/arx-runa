@@ -407,7 +407,11 @@ mod tests {
             Ok(self.received_shares.lock().await.clone())
         }
 
-        async fn insert_share(&self, _share: &ShareRecord) -> Result<(), SharingError> {
+        async fn insert_share(
+            &self,
+            _share: &ShareRecord,
+            _new_snapshot: Option<&crate::sharing::FileShareSnapshot>,
+        ) -> Result<(), SharingError> {
             unimplemented!()
         }
 
@@ -436,6 +440,10 @@ mod tests {
             unimplemented!()
         }
 
+        async fn remove_unshared_snapshot(&self, _share_id: &str) -> Result<bool, SharingError> {
+            unimplemented!()
+        }
+
         async fn set_share_revoked_at(
             &self,
             _share_id: &str,
@@ -444,21 +452,10 @@ mod tests {
             unimplemented!()
         }
 
-        async fn insert_file_share(
-            &self,
-            _snapshot: &crate::sharing::FileShareSnapshot,
-        ) -> Result<(), SharingError> {
-            unimplemented!()
-        }
-
         async fn get_file_share(
             &self,
             _file_share_id: &str,
         ) -> Result<Option<crate::sharing::FileShareSnapshot>, SharingError> {
-            unimplemented!()
-        }
-
-        async fn delete_file_share(&self, _file_share_id: &str) -> Result<(), SharingError> {
             unimplemented!()
         }
     }

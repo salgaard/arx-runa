@@ -123,6 +123,16 @@ pub trait MetadataStore: Send + Sync {
     /// Returns all entries currently staged in the epoch buffer.
     async fn get_epoch_buffer_entries(&self) -> Result<Vec<EpochBufferEntry>, StorageError>;
 
+    /// Returns the contents of a small file that waits in the epoch buffer, or `None` if it doesn't.
+    async fn get_waiting_contents(
+        &self,
+        node_id: Uuid,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+        let entries = self.get_epoch_buffer_entries().await?;
+        let entry = entries.into_iter().find(|entry| entry.node_id == node_id);
+        Ok(entry.map(|entry| entry.plaintext))
+    }
+
     /// Returns the node IDs of all entries currently staged in the epoch buffer.
     ///
     /// Returns an empty vector when the epoch buffer is empty.

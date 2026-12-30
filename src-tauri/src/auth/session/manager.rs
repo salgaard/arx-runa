@@ -1,40 +1,34 @@
-use std::path::PathBuf;
+//! Opens vaults, one at a time, and lends the open one to those who work with it.
+
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::sleep;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use zeroize::Zeroizing;
 
+use super::activity::Activity;
 use super::keys::SessionKeys;
-use super::open_vault::{OpenVault, UnlockMethods};
+use super::open_vault::{OpenVault, UnlockMethods, VaultDescription};
+#[cfg(test)]
+use super::place::PRE_WARNING_SECONDS;
+use super::place::{Place, TimeLimit};
+use super::vault_handle::VaultHandle;
 use crate::auth::KeySource;
 use crate::auth::config;
 use crate::auth::error::{AuthenticationError, KeySourceError};
 use crate::auth::kdf::Argon2Params;
-use crate::storage::cloud::connection::{CloudPause, OpenConnections};
+use crate::storage::cloud::connection::{CloudPause, Connector, OpenConnections};
 use crate::storage::{SqlCipherMetadataStore, StorageError};
 use crate::ui::vault_paths::vault_db_path;
 
-const PRE_WARNING_SECONDS: u64 = 60;
-const BROADCAST_CHANNEL_CAPACITY: usize = 16;
-
-/// Unified gate and counter state: the two highest bits close the gate, the others are the counter.
-const GATE_CLOSED_FLAG: u32 = 0x8000_0000;
-/// Closes the gate for a timeout. Separate, because activity takes back a timeout that still
-/// waits for an operation, but never a lock that the user asked for.
-const GATE_CLOSED_BY_TIMEOUT_FLAG: u32 = 0x4000_0000;
-const GATE_CLOSED_MASK: u32 = GATE_CLOSED_FLAG | GATE_CLOSED_BY_TIMEOUT_FLAG;
-const COUNTER_MASK: u32 = !GATE_CLOSED_MASK;
-
-/// Session lifecycle state for authentication and timeout transitions.
+/// Whether a vault is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleState {
     /// No session has been established yet.
     NoSession,
-    /// Session keys are currently resident in locked memory.
+    /// A vault is open, or is just being locked.
     Active,
     /// A prior session has been locked and keys were dropped.
     Expired,
@@ -51,81 +45,13 @@ pub enum SessionEvent {
     CloudPause(CloudPause),
 }
 
-type SharedSession = Arc<RwLock<Option<SessionKeys>>>;
-
-/// Handle to an in-flight timer task.
-struct TimerHandle {
-    cancel: oneshot::Sender<()>,
-    join: JoinHandle<()>,
-}
-
-/// Captures resources consumed by the timeout task.
-struct TimerContext {
-    event_sender: broadcast::Sender<SessionEvent>,
-    session: SharedSession,
-    lifecycle: Arc<RwLock<LifecycleState>>,
-    counter: watch::Receiver<u32>,
-    gate_and_counter: Arc<AtomicU32>,
-    stoppable_work: watch::Sender<()>,
-    open_vault: Arc<RwLock<Option<OpenVault>>>,
-    vault_db_path: Arc<RwLock<Option<PathBuf>>>,
-    connections: Arc<RwLock<Option<OpenConnections>>>,
-}
-
-/// Owns session lifecycle transitions, timeout management, and operation gating.
+/// Opens vaults, one at a time. See Decision-014.
 pub struct SessionManager {
-    session: SharedSession,
-    lifecycle: Arc<RwLock<LifecycleState>>,
-    timeout: Duration,
-    pre_warning_duration: Duration,
+    place: Arc<Place>,
     authenticate_gate: Arc<Semaphore>,
-    timer: Arc<tokio::sync::Mutex<Option<TimerHandle>>>,
-    operation_counter_sender: watch::Sender<u32>,
-    operation_counter_receiver: watch::Receiver<u32>,
-    gate_and_counter: Arc<AtomicU32>,
-    /// Tells the work in `run_until_locked` to stop. Each has a receiver until it is dropped.
-    stoppable_work: watch::Sender<()>,
-    /// Small files are only packed by one at a time, so that none ends up in two blobs.
-    pub(super) packing: tokio::sync::Mutex<()>,
-    failed_attempts: Arc<AtomicU32>,
-    backoff_deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
-    event_sender: broadcast::Sender<SessionEvent>,
-    /// The open vault, populated on session install and cleared on lock.
-    open_vault: Arc<RwLock<Option<OpenVault>>>,
-    /// Path to the vault database file, populated on session install and cleared on lock.
-    vault_db_path: Arc<RwLock<Option<PathBuf>>>,
-    /// The connections of the open vault, each with its own rclone that has a login. A lock closes them.
-    connections: Arc<RwLock<Option<OpenConnections>>>,
-}
-
-/// RAII guard that decrements the operation counter on drop.
-#[must_use = "dropping the guard decrements the operation counter"]
-pub struct OperationGuard {
-    sender: watch::Sender<u32>,
-}
-
-/// Short work on the open vault. The lock waits until this is dropped.
-#[must_use = "the lock only waits until this is dropped"]
-pub(crate) struct VaultOperation {
-    store: Arc<SqlCipherMetadataStore>,
-    guard: OperationGuard,
-}
-
-impl VaultOperation {
-    /// The vault's database.
-    pub(crate) fn store(&self) -> &SqlCipherMetadataStore {
-        &self.store
-    }
-
-    /// Keeps the database for longer work. The lock doesn't wait for that.
-    pub(crate) fn into_store(self) -> Arc<SqlCipherMetadataStore> {
-        self.store
-    }
-
-    /// Lets go of the database, so that its file can be replaced. The lock still waits.
-    pub(crate) fn close_store(self) -> OperationGuard {
-        self.guard
-    }
+    failed_attempts: AtomicU32,
+    backoff_deadline: Mutex<Option<tokio::time::Instant>>,
+    rclone_binary_path: OnceLock<PathBuf>,
 }
 
 /// Reservation token for ceremony-driven session installation.
@@ -137,14 +63,6 @@ pub(crate) struct SessionInstallReservation {
     _permit: OwnedSemaphorePermit,
 }
 
-impl Drop for OperationGuard {
-    /// Decrements the operation counter when an operation scope exits.
-    fn drop(&mut self) {
-        self.sender
-            .send_modify(|count| *count = count.saturating_sub(1));
-    }
-}
-
 impl SessionManager {
     /// Constructs a manager using timeout values from local config.
     pub fn from_config() -> Self {
@@ -153,72 +71,72 @@ impl SessionManager {
 
     /// Constructs a manager with an explicit timeout.
     pub fn with_timeout(timeout: Duration) -> Self {
-        let (operation_counter_sender, operation_counter_receiver) = watch::channel(0u32);
-        let (event_sender, _) = broadcast::channel(BROADCAST_CHANNEL_CAPACITY);
-        Self {
-            session: Arc::new(RwLock::new(None)),
-            lifecycle: Arc::new(RwLock::new(LifecycleState::NoSession)),
-            timeout,
-            pre_warning_duration: Duration::from_secs(PRE_WARNING_SECONDS),
-            authenticate_gate: Arc::new(Semaphore::new(1)),
-            timer: Arc::new(tokio::sync::Mutex::new(None)),
-            operation_counter_sender,
-            operation_counter_receiver,
-            gate_and_counter: Arc::new(AtomicU32::new(GATE_CLOSED_FLAG)),
-            stoppable_work: watch::Sender::new(()),
-            packing: tokio::sync::Mutex::new(()),
-            failed_attempts: Arc::new(AtomicU32::new(0)),
-            backoff_deadline: Arc::new(Mutex::new(None)),
-            event_sender,
-            open_vault: Arc::new(RwLock::new(None)),
-            vault_db_path: Arc::new(RwLock::new(None)),
-            connections: Arc::new(RwLock::new(None)),
-        }
+        Self::with_time_limit(TimeLimit::new(timeout))
     }
 
     /// Constructs a manager with explicit timeout and warning durations.
     #[cfg(test)]
     fn with_timeout_and_warning(timeout: Duration, pre_warning_duration: Duration) -> Self {
-        let (operation_counter_sender, operation_counter_receiver) = watch::channel(0u32);
-        let (event_sender, _) = broadcast::channel(BROADCAST_CHANNEL_CAPACITY);
+        Self::with_time_limit(TimeLimit {
+            until_lock: timeout,
+            warning: pre_warning_duration,
+        })
+    }
+
+    fn with_time_limit(time_limit: TimeLimit) -> Self {
         Self {
-            session: Arc::new(RwLock::new(None)),
-            lifecycle: Arc::new(RwLock::new(LifecycleState::NoSession)),
-            timeout,
-            pre_warning_duration,
+            place: Place::new(time_limit),
             authenticate_gate: Arc::new(Semaphore::new(1)),
-            timer: Arc::new(tokio::sync::Mutex::new(None)),
-            operation_counter_sender,
-            operation_counter_receiver,
-            gate_and_counter: Arc::new(AtomicU32::new(GATE_CLOSED_FLAG)),
-            stoppable_work: watch::Sender::new(()),
-            packing: tokio::sync::Mutex::new(()),
-            failed_attempts: Arc::new(AtomicU32::new(0)),
-            backoff_deadline: Arc::new(Mutex::new(None)),
-            event_sender,
-            open_vault: Arc::new(RwLock::new(None)),
-            vault_db_path: Arc::new(RwLock::new(None)),
-            connections: Arc::new(RwLock::new(None)),
+            failed_attempts: AtomicU32::new(0),
+            backoff_deadline: Mutex::new(None),
+            rclone_binary_path: OnceLock::new(),
         }
+    }
+
+    /// Says where the rclone is that vaults use from now on. Without this, it is the one of the system.
+    pub(crate) fn use_rclone(&self, binary_path: PathBuf) {
+        // It is only told once, at the start of the app.
+        let _ = self.rclone_binary_path.set(binary_path);
     }
 
     /// Returns the current lifecycle state.
     pub async fn state(&self) -> LifecycleState {
-        *self.lifecycle.read().await
+        self.place.state()
     }
 
     /// Returns a broadcast receiver for session events.
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
-        self.event_sender.subscribe()
+        self.place.events.subscribe()
     }
 
-    /// Returns the connections of a vault that is opened. Their pauses become events.
-    fn new_connections(&self) -> OpenConnections {
-        let events = self.event_sender.clone();
-        OpenConnections::new(move |pause| {
-            // Nobody has to listen.
-            let _ = events.send(SessionEvent::CloudPause(pause));
-        })
+    /// Lets somebody work with the open vault. That they ask counts as activity.
+    ///
+    /// # Errors
+    /// [`AuthenticationError::SessionNotActive`] if no vault is open, or a lock has begun.
+    pub(crate) fn vault(&self) -> Result<VaultHandle, AuthenticationError> {
+        let vault = self.open_vault()?;
+        vault.note_activity();
+        Ok(VaultHandle::new(&vault))
+    }
+
+    fn open_vault(&self) -> Result<Arc<OpenVault>, AuthenticationError> {
+        let vault = self.place.vault();
+        vault.ok_or(AuthenticationError::SessionNotActive)
+    }
+
+    /// Locks the vault, and returns when nothing of it is in use any more: no key, not the database, and no login.
+    ///
+    /// Work in [`VaultHandle::run`] is stopped, and work in [`VaultHandle::finish`] is finished first. A lock that has
+    /// begun always ends, also if this is dropped. If no vault is open, nothing happens.
+    pub async fn lock(&self) {
+        self.place.lock().await;
+    }
+
+    /// Restarts inactivity timeout when a session-scoped command is executed.
+    pub async fn reset_timer(&self) {
+        if let Some(vault) = self.place.vault() {
+            vault.note_activity();
+        }
     }
 
     /// Authenticates and installs derived keys into the active session.
@@ -228,7 +146,7 @@ impl SessionManager {
         key_source: Option<&(dyn KeySource + Send + Sync)>,
         salt: &[u8; 32],
         parameters: &Argon2Params,
-        vault: OpenVault,
+        vault: VaultDescription,
     ) -> Result<(), AuthenticationError> {
         let _authenticate_permit = self
             .authenticate_gate
@@ -240,6 +158,8 @@ impl SessionManager {
                 AuthenticationError::InvalidCredentials
             })?;
 
+        // A lock that has begun must be done first, because it still works in the vault's folder.
+        self.place.until_locked().await;
         // Fast-path: programming error — return immediately, no sleep.
         if self.state().await == LifecycleState::Active {
             return Err(AuthenticationError::SessionAlreadyActive);
@@ -285,7 +205,7 @@ impl SessionManager {
         })
         .await;
 
-        let mut derived = match raw {
+        let derived = match raw {
             Err(join_error) => {
                 tracing::error!(
                     ?join_error,
@@ -301,7 +221,7 @@ impl SessionManager {
             })?,
         };
 
-        if !Self::derived_keys_are_initialized(&derived) {
+        if !derived.are_initialized() {
             tracing::error!("derived session keys contain an all-zero key buffer");
             self.record_failed_attempt();
             return Err(AuthenticationError::InvalidCredentials);
@@ -312,214 +232,41 @@ impl SessionManager {
         // backoff_deadline is only written via this same unwrap pattern.
         *self.backoff_deadline.lock().unwrap() = None;
 
-        // Open SQLCipher database with derived key after keys are validated.
         let db_path = vault_db_path(&vault.id);
-        let metadata_store = if db_path.exists() {
-            match SqlCipherMetadataStore::open(&db_path, derived.sqlcipher_key.expose()).await {
-                Ok(store) => {
-                    tracing::info!("opened vault metadata database for vault_id={}", vault.id);
-                    Some(Arc::new(store))
-                }
-                Err(error) => {
-                    tracing::error!(?error, "failed to open SQLCipher database: {}", error);
-                    self.record_failed_attempt();
-                    return Err(AuthenticationError::InvalidCredentials);
-                }
-            }
-        } else {
-            tracing::debug!(
-                "vault database not found at {:?}, continuing without metadata store",
-                db_path
-            );
-            None
-        };
-
-        derived.metadata_store = metadata_store;
-
-        {
-            let mut session_guard = self.session.write().await;
-            *session_guard = Some(derived);
-        }
-        // Before the gate opens, so that no operation starts with the ID of the last vault.
-        {
-            let mut open_vault_guard = self.open_vault.write().await;
-            *open_vault_guard = Some(vault);
-        }
-        *self.connections.write().await = Some(self.new_connections());
-        {
-            let mut vault_db_path_guard = self.vault_db_path.write().await;
-            *vault_db_path_guard = Some(db_path);
-        }
-        {
-            let mut lifecycle_guard = self.lifecycle.write().await;
-            *lifecycle_guard = LifecycleState::Active;
-        }
-        self.gate_and_counter
-            .fetch_and(!GATE_CLOSED_MASK, Ordering::SeqCst);
-        self.restart_timer().await;
+        let store = open_store(&db_path, &derived).await.map_err(|error| {
+            tracing::error!(?error, "failed to open SQLCipher database");
+            self.record_failed_attempt();
+            AuthenticationError::InvalidCredentials
+        })?;
+        self.install(derived, vault, db_path, store).await;
         Ok(())
     }
 
-    /// Locks the session, waiting for active operations before key drop.
-    pub async fn lock(&self) {
-        if self.state().await != LifecycleState::Active {
-            return;
-        }
-
-        self.gate_and_counter
-            .fetch_or(GATE_CLOSED_FLAG, Ordering::SeqCst);
-        self.cancel_timer().await;
-        stop_work(&self.stoppable_work).await;
-
-        let mut waiter = self.operation_counter_receiver.clone();
-        if let Err(error) = waiter.wait_for(|count| *count == 0).await {
-            tracing::error!(?error, "operation counter channel closed during lock");
-        }
-
-        // Close SQLCipher connection before zeroizing session keys.
-        // The metadata store reference is dropped, releasing the connection handle.
-        {
-            let mut session_guard = self.session.write().await;
-            if let Some(mut keys) = session_guard.take() {
-                keys.metadata_store = None;
-                tracing::info!("closed vault metadata database connection");
-            }
-        }
-
-        close_connections(&self.connections).await;
-
-        {
-            let mut session_guard = self.session.write().await;
-            *session_guard = None;
-        }
-        {
-            let mut lifecycle_guard = self.lifecycle.write().await;
-            if *lifecycle_guard != LifecycleState::Active {
-                return;
-            }
-            *lifecycle_guard = LifecycleState::Expired;
-        }
-        {
-            let mut open_vault_guard = self.open_vault.write().await;
-            *open_vault_guard = None;
-        }
-        {
-            let mut vault_db_path_guard = self.vault_db_path.write().await;
-            *vault_db_path_guard = None;
-        }
-
-        let _ = self.event_sender.send(SessionEvent::Locked);
-    }
-
-    /// Restarts inactivity timeout when a session-scoped command is executed.
-    pub async fn reset_timer(&self) {
-        if self.state().await != LifecycleState::Active {
-            return;
-        }
-
-        self.restart_timer().await;
-    }
-
-    /// Starts an operation scope that blocks timeout lock until dropped.
-    ///
-    /// Fails if the vault is locked, or if a lock has begun: it wouldn't wait for this one.
-    pub fn begin_operation(&self) -> Result<OperationGuard, AuthenticationError> {
-        let mut backoff_us = 1u64;
-        loop {
-            // Load current state atomically
-            let state = self.gate_and_counter.load(Ordering::SeqCst);
-
-            // Check if gate is closed
-            if (state & GATE_CLOSED_MASK) != 0 {
-                return Err(AuthenticationError::SessionNotActive);
-            }
-
-            // Extract current counter and compute new counter with increment
-            let current_counter = state & COUNTER_MASK;
-            let new_counter = current_counter.saturating_add(1);
-            let new_state = new_counter;
-
-            // CAS loop: try to increment counter
-            match self.gate_and_counter.compare_exchange(
-                state,
-                new_state,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => {
-                    // CAS succeeded; now update the watch channel counter
-                    self.operation_counter_sender
-                        .send_modify(|count| *count = count.saturating_add(1));
-
-                    // Defensive re-check: verify gate is still open
-                    if (self.gate_and_counter.load(Ordering::SeqCst) & GATE_CLOSED_MASK) != 0 {
-                        // Gate closed after our increment; undo the increment
-                        self.operation_counter_sender
-                            .send_modify(|count| *count = count.saturating_sub(1));
-                        return Err(AuthenticationError::SessionNotActive);
-                    }
-
-                    // Gate still open; return guard with sender to allow decrement on drop
-                    return Ok(OperationGuard {
-                        sender: self.operation_counter_sender.clone(),
-                    });
-                }
-                Err(_) => {
-                    // CAS failed; apply exponential backoff with jitter before retry
-                    let jitter_range = backoff_us / 2;
-                    let jitter = rand::random::<u64>() % (jitter_range + 1);
-                    let sleep_us = backoff_us + jitter;
-                    sleep(Duration::from_micros(sleep_us));
-                    backoff_us = (backoff_us * 2).min(100);
-                    continue;
-                }
-            }
-        }
-    }
-
-    /// Returns whether a lock has begun that the user asked for. It waits for all operations, so a long one must
-    /// stop. A timeout only waits, and doesn't count here.
-    pub(super) fn is_locking(&self) -> bool {
-        self.gate_and_counter.load(Ordering::SeqCst) & GATE_CLOSED_FLAG != 0
-    }
-
-    /// Starts short work that must not run in a locked vault, such as saving a login.
-    ///
-    /// Fails if this vault was locked, also when another one has been opened since.
-    pub(crate) async fn begin_vault_operation(
+    /// Makes the vault complete, and only then lets others borrow it.
+    async fn install(
         &self,
-        vault_id: &str,
-    ) -> Result<VaultOperation, AuthenticationError> {
-        let guard = self.begin_operation()?;
-        if self.active_vault_id().await.as_deref() != Some(vault_id) {
-            return Err(AuthenticationError::SessionNotActive);
-        }
-        let store = self.get_metadata_store().await;
-        Ok(VaultOperation {
-            store: store.ok_or(AuthenticationError::SessionNotActive)?,
-            guard,
-        })
-    }
-
-    /// Runs slow work that the lock must not wait for, and drops it when the vault is locked.
-    ///
-    /// The lock goes on when the work has been dropped, so files that the work removes on drop
-    /// are gone once the vault is locked.
-    pub(crate) async fn run_until_locked<T>(
-        &self,
-        work: impl Future<Output = T>,
-    ) -> Result<T, AuthenticationError> {
-        // Lives longer than the work, because the lock waits until it is dropped.
-        let mut stop = self.stoppable_work.subscribe();
-        // A lock closes the gate before it sends the signal, so one of the two is always seen.
-        if self.gate_and_counter.load(Ordering::SeqCst) & GATE_CLOSED_MASK != 0 {
-            return Err(AuthenticationError::SessionNotActive);
-        }
-        tokio::select! {
-            biased;
-            _ = stop.changed() => Err(AuthenticationError::SessionNotActive),
-            result = work => Ok(result),
-        }
+        keys: SessionKeys,
+        description: VaultDescription,
+        database_path: PathBuf,
+        store: Option<SqlCipherMetadataStore>,
+    ) {
+        let activity = Arc::new(Activity::default());
+        let events = self.place.events.clone();
+        let on_pause = move |pause| {
+            // Nobody has to listen.
+            let _ = events.send(SessionEvent::CloudPause(pause));
+        };
+        let on_sign = {
+            let activity = Arc::clone(&activity);
+            move || activity.note()
+        };
+        let rclone_binary_path = self.rclone_binary_path.get().cloned();
+        let connector = Connector {
+            rclone_binary_path: rclone_binary_path.unwrap_or_else(|| "rclone".into()),
+            connections: OpenConnections::new(on_pause, on_sign),
+        };
+        let vault = OpenVault::new(description, database_path, keys, store, connector, activity);
+        self.place.open(vault.await);
     }
 
     /// Reserves exclusive rights to install a session for ceremony flows.
@@ -538,6 +285,8 @@ impl SessionManager {
                 tracing::error!(?error, "session install gate unexpectedly closed");
                 AuthenticationError::InvalidCredentials
             })?;
+        // As in `authenticate`.
+        self.place.until_locked().await;
         if self.state().await == LifecycleState::Active {
             return Err(AuthenticationError::SessionAlreadyActive);
         }
@@ -558,72 +307,30 @@ impl SessionManager {
     pub(crate) async fn finalize_session_install(
         &self,
         _reservation: SessionInstallReservation,
-        mut keys: SessionKeys,
-        vault: OpenVault,
-        vault_db_path: &std::path::Path,
+        keys: SessionKeys,
+        vault: VaultDescription,
+        vault_db_path: &Path,
     ) -> Result<(), AuthenticationError> {
-        if !Self::derived_keys_are_initialized(&keys) {
+        if !keys.are_initialized() {
             tracing::error!("install_session received an all-zero session key buffer");
             return Err(AuthenticationError::InvalidCredentials);
         }
         if self.state().await == LifecycleState::Active {
             return Err(AuthenticationError::SessionAlreadyActive);
         }
-
-        // Open SQLCipher database with derived key for ceremony-created session.
-        let db_path = vault_db_path.to_path_buf();
-        let metadata_store = if db_path.exists() {
-            match SqlCipherMetadataStore::open(&db_path, keys.sqlcipher_key.expose()).await {
-                Ok(store) => {
-                    tracing::info!(
-                        "opened vault metadata database for vault_id={} (ceremony install)",
-                        vault.id
-                    );
-                    Some(Arc::new(store))
-                }
-                Err(error) => {
-                    tracing::error!(?error, "failed to open SQLCipher database: {}", error);
-                    return Err(match error {
-                        StorageError::Io(_) => AuthenticationError::VaultFilesInUse,
-                        _ => AuthenticationError::InvalidCredentials,
-                    });
-                }
+        let store = open_store(vault_db_path, &keys).await.map_err(|error| {
+            tracing::error!(?error, "failed to open SQLCipher database");
+            match error {
+                StorageError::Io(_) => AuthenticationError::VaultFilesInUse,
+                _ => AuthenticationError::InvalidCredentials,
             }
-        } else {
-            tracing::debug!(
-                "vault database not found at {:?}, continuing without metadata store",
-                db_path
-            );
-            None
-        };
-
-        keys.metadata_store = metadata_store;
-
-        {
-            let mut session_guard = self.session.write().await;
-            *session_guard = Some(keys);
-        }
+        })?;
         self.failed_attempts.store(0, Ordering::Relaxed);
         // SAFETY: std::sync::Mutex::lock() never panics unless poisoned;
         // backoff_deadline is only written via this same unwrap pattern.
         *self.backoff_deadline.lock().unwrap() = None;
-        // Before the gate opens, so that no operation starts with the ID of the last vault.
-        {
-            let mut open_vault_guard = self.open_vault.write().await;
-            *open_vault_guard = Some(vault);
-        }
-        *self.connections.write().await = Some(self.new_connections());
-        {
-            let mut vault_db_path_guard = self.vault_db_path.write().await;
-            *vault_db_path_guard = Some(db_path);
-        }
-        {
-            let mut lifecycle_guard = self.lifecycle.write().await;
-            *lifecycle_guard = LifecycleState::Active;
-        }
-        self.gate_and_counter
-            .fetch_and(!GATE_CLOSED_MASK, Ordering::SeqCst);
-        self.restart_timer().await;
+        self.install(keys, vault, vault_db_path.to_path_buf(), store)
+            .await;
         Ok(())
     }
 
@@ -634,103 +341,19 @@ impl SessionManager {
     pub(crate) async fn install_session(
         &self,
         keys: SessionKeys,
-        vault: OpenVault,
-        vault_db_path: &std::path::Path,
+        vault: VaultDescription,
+        vault_db_path: &Path,
     ) -> Result<(), AuthenticationError> {
         let reservation = self.reserve_session_install().await?;
         self.finalize_session_install(reservation, keys, vault, vault_db_path)
             .await
     }
 
-    /// Replaces the active `SessionKeys` without disturbing lifecycle state.
-    ///
-    /// Used by `change_password` and `rotate_key_file` to swap in freshly
-    /// HKDF-expanded keys after a successful re-wrap transaction. The old
-    /// `SessionKeys` value is dropped inside the write lock so the
-    /// `SecureBytes` destructors zeroize the old keys before the next
-    /// access. The timeout is restarted to reset the inactivity window.
+    /// Invokes `callback` with the active key-encryption key.
     ///
     /// # Errors
-    /// Returns `AuthenticationError::SessionNotActive` if the session is
-    /// not currently `Active`.
-    #[allow(dead_code)]
-    pub(crate) async fn swap_active_session(
-        &self,
-        mut new_keys: SessionKeys,
-        vault: OpenVault,
-    ) -> Result<(), AuthenticationError> {
-        if !Self::derived_keys_are_initialized(&new_keys) {
-            tracing::error!("swap_active_session received an all-zero session key buffer");
-            return Err(AuthenticationError::InvalidCredentials);
-        }
-        if self.state().await != LifecycleState::Active {
-            return Err(AuthenticationError::SessionNotActive);
-        }
-
-        // Close old database connection and open a new one with the updated key.
-        // Use the stored vault_db_path from the current session.
-        let db_path = {
-            let vault_db_path_guard = self.vault_db_path.read().await;
-            match vault_db_path_guard.as_ref() {
-                Some(path) => path.clone(),
-                None => {
-                    tracing::error!("swap_active_session called but vault_db_path not set");
-                    return Err(AuthenticationError::SessionNotActive);
-                }
-            }
-        };
-        let metadata_store = if db_path.exists() {
-            match SqlCipherMetadataStore::open(&db_path, new_keys.sqlcipher_key.expose()).await {
-                Ok(store) => {
-                    tracing::info!(
-                        "swapped vault metadata database connection for vault_id={}",
-                        vault.id
-                    );
-                    Some(Arc::new(store))
-                }
-                Err(error) => {
-                    tracing::error!(
-                        ?error,
-                        "failed to open SQLCipher database during key rotation: {}",
-                        error
-                    );
-                    return Err(AuthenticationError::InvalidCredentials);
-                }
-            }
-        } else {
-            tracing::debug!(
-                "vault database not found at {:?}, continuing without metadata store",
-                db_path
-            );
-            None
-        };
-
-        new_keys.metadata_store = metadata_store;
-
-        {
-            let mut session_guard = self.session.write().await;
-            // Never put keys into a vault that was locked meanwhile.
-            if session_guard.is_none() {
-                return Err(AuthenticationError::SessionNotActive);
-            }
-            // Drop the old keys (and close the old connection) before setting new ones
-            *session_guard = Some(new_keys);
-        }
-        self.restart_timer().await;
-        {
-            let mut open_vault_guard = self.open_vault.write().await;
-            *open_vault_guard = Some(vault);
-        }
-        Ok(())
-    }
-
-    /// Invokes `callback` with the active key-encryption key under the
-    /// session read lock. Used by ceremonies that need to wrap / unwrap
-    /// file-key blobs during the re-wrap transaction.
-    ///
-    /// # Errors
-    /// Returns `AuthenticationError::SessionNotActive` if no session is
-    /// currently installed.
+    /// Returns `AuthenticationError::SessionNotActive` if no vault is open.
+    #[cfg(test)]
     pub(crate) async fn with_key_encryption_key<F, R>(
         &self,
         callback: F,
@@ -738,20 +361,15 @@ impl SessionManager {
     where
         F: FnOnce(&[u8; 32]) -> R,
     {
-        let session_guard = self.session.read().await;
-        let keys = session_guard
-            .as_ref()
-            .ok_or(AuthenticationError::SessionNotActive)?;
-        Ok(callback(keys.key_encryption_key.expose()))
+        let keys = self.open_vault()?.keys();
+        Ok(keys.key_encryption_key.with_exposed(callback))
     }
 
-    /// Invokes `callback` with the active SQLCipher key under the session
-    /// read lock. Used by ceremonies that open the vault database for the
-    /// re-wrap / rekey loop.
+    /// Invokes `callback` with the active SQLCipher key.
     ///
     /// # Errors
-    /// Returns `AuthenticationError::SessionNotActive` if no session is
-    /// currently installed.
+    /// Returns `AuthenticationError::SessionNotActive` if no vault is open.
+    #[cfg(test)]
     pub(crate) async fn with_sqlcipher_key<F, R>(
         &self,
         callback: F,
@@ -759,19 +377,15 @@ impl SessionManager {
     where
         F: FnOnce(&[u8; 32]) -> R,
     {
-        let session_guard = self.session.read().await;
-        let keys = session_guard
-            .as_ref()
-            .ok_or(AuthenticationError::SessionNotActive)?;
-        Ok(callback(keys.sqlcipher_key.expose()))
+        let keys = self.open_vault()?.keys();
+        Ok(keys.sqlcipher_key.with_exposed(callback))
     }
 
-    /// Invokes `callback` with the raw manifest key bytes under the session
-    /// read lock.
+    /// Invokes `callback` with the raw manifest key bytes.
     ///
     /// # Errors
-    /// Returns `AuthenticationError::SessionNotActive` if no session is
-    /// currently installed.
+    /// Returns `AuthenticationError::SessionNotActive` if no vault is open.
+    #[cfg(test)]
     pub(crate) async fn with_manifest_key<F, R>(
         &self,
         callback: F,
@@ -779,60 +393,45 @@ impl SessionManager {
     where
         F: FnOnce(&[u8; 32]) -> R,
     {
-        let session_guard = self.session.read().await;
-        let keys = session_guard
-            .as_ref()
-            .ok_or(AuthenticationError::SessionNotActive)?;
-        Ok(callback(keys.manifest_key.expose()))
+        let keys = self.open_vault()?.keys();
+        Ok(keys.manifest_key.with_exposed(callback))
     }
 
-    /// Returns the active metadata store (SQLCipher connection), if the session is active.
-    ///
-    /// Returns `None` if no session is currently active or the database could not be opened.
+    /// Returns the database of the open vault, for a command that only needs it for a moment: a lock waits until it is
+    /// dropped. Everything else goes through [`Self::vault`].
     pub async fn get_metadata_store(&self) -> Option<Arc<SqlCipherMetadataStore>> {
-        let session_guard = self.session.read().await;
-        session_guard
-            .as_ref()
-            .and_then(|keys| keys.get_metadata_store())
+        self.place.vault()?.store().ok()
     }
 
-    /// Replaces the metadata store in the active session.
-    ///
-    /// Used by cloud-recovery flows that open a fresh SQLCipher connection after
-    /// replacing the vault DB file on disk. Passing `None` drops the current
-    /// connection (triggering WAL checkpoint when all cloned Arcs are released).
-    /// Returns `Err(SessionNotActive)` if there is no active session.
-    pub async fn replace_metadata_store(
-        &self,
-        store: Option<Arc<SqlCipherMetadataStore>>,
-    ) -> Result<(), AuthenticationError> {
-        let mut session_guard = self.session.write().await;
-        let keys = session_guard
-            .as_mut()
-            .ok_or(AuthenticationError::SessionNotActive)?;
-        keys.metadata_store = store;
-        Ok(())
-    }
-
-    /// Returns the active vault identifier, or `None` if not `Active`.
+    /// Returns the active vault identifier, or `None` if no vault is open.
     pub async fn active_vault_id(&self) -> Option<String> {
-        let open_vault = self.open_vault.read().await;
-        open_vault.as_ref().map(|vault| vault.id.clone())
+        self.place.vault().map(|vault| vault.id().to_owned())
     }
 
     /// Returns what opens the vault that is open now, or `None` if no vault is open.
     pub(crate) async fn unlock_methods(&self) -> Option<UnlockMethods> {
-        let open_vault = self.open_vault.read().await;
-        open_vault.as_ref().map(|vault| vault.unlock_methods)
+        self.place.vault().map(|vault| vault.unlock_methods())
     }
 
-    /// Remembers a header that has changed without new keys. With new keys, use
-    /// [`Self::swap_active_session`].
-    pub(crate) async fn update_open_vault(&self, vault: OpenVault) {
-        let mut open_vault = self.open_vault.write().await;
-        if open_vault.is_some() {
-            *open_vault = Some(vault);
-        }
+    /// Replaces the storage of the open vault, for example by one in memory.
+    #[cfg(test)]
+    pub(crate) fn use_storage(&self, storage: Arc<dyn crate::storage::CloudTransport>) {
+        self.open_vault()
+            .expect("a vault must be open")
+            .use_storage(storage);
+    }
+
+    /// Returns the storage of the open vault.
+    #[cfg(test)]
+    pub(crate) fn storage(&self) -> Arc<dyn crate::storage::CloudTransport> {
+        self.open_vault().expect("a vault must be open").storage()
+    }
+
+    /// Returns the connections of the open vault.
+    #[cfg(test)]
+    pub(crate) fn connections(&self) -> OpenConnections {
+        let vault = self.open_vault().expect("a vault must be open");
+        vault.connector().connections.clone()
     }
 
     /// Records a failed authentication attempt and sets the backoff deadline.
@@ -846,175 +445,38 @@ impl SessionManager {
         // backoff_deadline is only written via this same unwrap pattern.
         *self.backoff_deadline.lock().unwrap() = Some(tokio::time::Instant::now() + delay);
     }
-
-    /// Returns `true` when all derived key buffers contain at least one non-zero byte.
-    fn derived_keys_are_initialized(derived: &SessionKeys) -> bool {
-        [
-            derived.key_encryption_key.expose(),
-            derived.sqlcipher_key.expose(),
-            derived.manifest_key.expose(),
-        ]
-        .iter()
-        .all(|buffer| buffer.iter().any(|byte| *byte != 0))
-    }
-
-    /// Returns the connections of the open vault, to add one that the lock must close.
-    ///
-    /// # Errors
-    /// Returns `AuthenticationError::SessionNotActive` if no vault is open.
-    pub(crate) async fn connections(&self) -> Result<OpenConnections, AuthenticationError> {
-        let connections = self.connections.read().await.clone();
-        connections.ok_or(AuthenticationError::SessionNotActive)
-    }
-
-    /// Cancels the currently active timeout task, if present.
-    async fn cancel_timer(&self) {
-        stop_timer(&mut *self.timer.lock().await).await;
-    }
-
-    /// Cancels and respawns the timeout task.
-    async fn restart_timer(&self) {
-        // Kept until the end. A lock first closes the gate and then takes this, so it stops the new timer or
-        // there is none.
-        let mut timer_slot = self.timer.lock().await;
-        stop_timer(&mut timer_slot).await;
-        if self.state().await != LifecycleState::Active || self.is_locking() {
-            return;
-        }
-        self.gate_and_counter
-            .fetch_and(!GATE_CLOSED_BY_TIMEOUT_FLAG, Ordering::SeqCst);
-
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        let timeout = self.timeout;
-        let pre_warning_duration = self.pre_warning_duration;
-        let context = TimerContext {
-            event_sender: self.event_sender.clone(),
-            session: Arc::clone(&self.session),
-            lifecycle: Arc::clone(&self.lifecycle),
-            counter: self.operation_counter_receiver.clone(),
-            gate_and_counter: Arc::clone(&self.gate_and_counter),
-            stoppable_work: self.stoppable_work.clone(),
-            open_vault: Arc::clone(&self.open_vault),
-            vault_db_path: Arc::clone(&self.vault_db_path),
-            connections: Arc::clone(&self.connections),
-        };
-
-        let join = tokio::spawn(Self::run_timer(
-            timeout,
-            pre_warning_duration,
-            cancel_rx,
-            context,
-        ));
-
-        *timer_slot = Some(TimerHandle {
-            cancel: cancel_tx,
-            join,
-        });
-    }
-
-    /// Executes timeout flow and emits warning and lock events.
-    async fn run_timer(
-        timeout: Duration,
-        pre_warning_duration: Duration,
-        cancel: oneshot::Receiver<()>,
-        mut context: TimerContext,
-    ) {
-        tokio::pin!(cancel);
-
-        if pre_warning_duration > Duration::ZERO && timeout > pre_warning_duration {
-            let pre_warning_sleep = timeout - pre_warning_duration;
-            tokio::select! {
-                _ = tokio::time::sleep(pre_warning_sleep) => {}
-                _ = &mut cancel => return,
-            }
-            let _ = context.event_sender.send(SessionEvent::TimeoutWarning {
-                seconds_remaining: PRE_WARNING_SECONDS,
-            });
-            tokio::select! {
-                _ = tokio::time::sleep(pre_warning_duration) => {}
-                _ = &mut cancel => return,
-            }
-        } else {
-            tokio::select! {
-                _ = tokio::time::sleep(timeout) => {}
-                _ = &mut cancel => return,
-            }
-        }
-
-        context
-            .gate_and_counter
-            .fetch_or(GATE_CLOSED_BY_TIMEOUT_FLAG, Ordering::SeqCst);
-        tokio::select! {
-            biased;
-            _ = &mut cancel => return,
-            result = context.counter.wait_for(|count| *count == 0) => {
-                if let Err(error) = result {
-                    tracing::error!(
-                        ?error,
-                        "operation counter channel closed before timeout lock"
-                    );
-                    return;
-                }
-            }
-        }
-
-        // From here on nothing cancels it: a vault that is half locked is of no use.
-        stop_work(&context.stoppable_work).await;
-
-        close_connections(&context.connections).await;
-
-        {
-            let mut session_guard = context.session.write().await;
-            *session_guard = None;
-        }
-        {
-            let mut lifecycle_guard = context.lifecycle.write().await;
-            if *lifecycle_guard != LifecycleState::Active {
-                return;
-            }
-            *lifecycle_guard = LifecycleState::Expired;
-        }
-        *context.open_vault.write().await = None;
-        *context.vault_db_path.write().await = None;
-
-        let _ = context.event_sender.send(SessionEvent::Locked);
-    }
 }
 
-/// Stops the timer, if there is one. If it has already begun to lock the vault, this waits until that is done.
-async fn stop_timer(timer: &mut Option<TimerHandle>) {
-    if let Some(handle) = timer.take() {
-        let _ = handle.cancel.send(());
-        let _ = handle.join.await;
+/// Opens the vault's database, or returns `None` if there is none.
+async fn open_store(
+    vault_db_path: &Path,
+    keys: &SessionKeys,
+) -> Result<Option<SqlCipherMetadataStore>, StorageError> {
+    if !vault_db_path.exists() {
+        tracing::debug!(
+            ?vault_db_path,
+            "vault database not found, continuing without metadata store"
+        );
+        return Ok(None);
     }
-}
-
-/// Stops everything that runs in a cloud, and returns when no login is in the memory of an rclone any more.
-async fn close_connections(connections: &RwLock<Option<OpenConnections>>) {
-    let connections = connections.write().await.take();
-    if let Some(connections) = connections {
-        connections.close().await;
-    }
-}
-
-/// Stops the work in `run_until_locked` and waits until it has been dropped.
-async fn stop_work(stoppable_work: &watch::Sender<()>) {
-    stoppable_work.send_replace(());
-    stoppable_work.closed().await;
+    let store = SqlCipherMetadataStore::open(vault_db_path, &keys.sqlcipher_key);
+    store.await.map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    use tokio::sync::broadcast;
+    use tokio::sync::{broadcast, oneshot};
+    use tokio::task::JoinHandle;
     use tokio::time::{sleep, timeout};
     use zeroize::Zeroizing;
 
     use super::{
-        LifecycleState, OpenVault, PRE_WARNING_SECONDS, SessionEvent, SessionManager, UnlockMethods,
+        LifecycleState, PRE_WARNING_SECONDS, SessionEvent, SessionManager, UnlockMethods,
+        VaultDescription,
     };
     use crate::auth::{AuthenticationError, KeySource, KeySourceError, MockKeySource};
     use crate::memory::platform::{clear_last_release_snapshot, take_last_release_snapshot};
@@ -1028,8 +490,8 @@ mod tests {
     };
     const TEST_SALT: [u8; 32] = [0x44u8; 32];
 
-    fn test_vault() -> OpenVault {
-        OpenVault {
+    fn test_vault() -> VaultDescription {
+        VaultDescription {
             id: "test-vault".to_owned(),
             unlock_methods: UnlockMethods {
                 key_file: false,
@@ -1314,141 +776,142 @@ mod tests {
         assert_eq!(manager.state().await, LifecycleState::NoSession);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_operation_counter_delays_lock_until_guard_dropped() {
-        let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
-        authenticate_tier1(&manager).await;
-        let operation_guard = manager.begin_operation().unwrap();
-        let manager_for_lock = Arc::clone(&manager);
-        let lock_task = tokio::spawn(async move {
-            manager_for_lock.lock().await;
+    /// Starts work in `finish`, which ends when the sender is used or dropped.
+    async fn start_work_in_finish(
+        manager: &SessionManager,
+    ) -> (
+        oneshot::Sender<()>,
+        JoinHandle<Result<(), AuthenticationError>>,
+    ) {
+        let vault = manager.vault().unwrap();
+        let (end, may_end) = oneshot::channel();
+        let (has_begun, begun) = oneshot::channel();
+        let work = tokio::spawn(async move {
+            let work = vault.finish(async |_| {
+                has_begun.send(()).unwrap();
+                let _ = may_end.await;
+            });
+            work.await
         });
+        begun.await.unwrap();
+        (end, work)
+    }
 
+    /// Otherwise a key change would be stopped halfway, or go on in a vault that is locked.
+    #[tokio::test(start_paused = true)]
+    async fn test_lock_waits_for_work_in_finish_and_nothing_new_begins() {
+        let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
+        authenticate_tier1(&manager).await;
+        let earlier_handle = manager.vault().unwrap();
+        let (end, work) = start_work_in_finish(&manager).await;
+        let lock = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move { manager.lock().await }
+        });
         sleep(Duration::from_millis(80)).await;
-        assert_eq!(manager.state().await, LifecycleState::Active);
 
-        drop(operation_guard);
-        timeout(Duration::from_millis(500), lock_task)
+        assert!(!lock.is_finished());
+        assert!(manager.vault().is_err());
+        assert!(manager.active_vault_id().await.is_none());
+        assert!(earlier_handle.finish(async |_| ()).await.is_err());
+        assert!(earlier_handle.run(async |_| ()).await.is_err());
+        // Activity doesn't stop a lock that has begun.
+        manager.reset_timer().await;
+
+        end.send(()).unwrap();
+        timeout(Duration::from_millis(500), lock)
             .await
-            .expect("lock task should complete after operation guard drop")
-            .expect("lock task must not panic");
+            .expect("the lock must end with the work")
+            .unwrap();
+        assert!(work.await.unwrap().is_ok());
         assert_eq!(manager.state().await, LifecycleState::Expired);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_operation_counter_delays_timeout_until_guard_dropped() {
+    async fn test_automatic_lock_waits_for_work_in_finish() {
         let manager = SessionManager::with_timeout_and_warning(
             Duration::from_millis(100),
             Duration::from_millis(30),
         );
         let mut receiver = manager.subscribe();
         authenticate_tier1(&manager).await;
-        let operation_guard = manager.begin_operation().unwrap();
+        let (end, work) = start_work_in_finish(&manager).await;
 
         sleep(Duration::from_millis(180)).await;
         assert_eq!(manager.state().await, LifecycleState::Active);
+        assert!(manager.vault().is_err(), "the lock has begun");
 
-        drop(operation_guard);
+        end.send(()).unwrap();
         wait_for_locked_event(&mut receiver).await;
-        assert_eq!(manager.state().await, LifecycleState::Expired);
+        assert!(work.await.unwrap().is_ok());
     }
 
-    /// The timeout waits for a password change, and the user clicks something meanwhile. The
-    /// vault then stays open, so new operations must be able to hold back the lock again.
+    /// The window can stop waiting, and the app can end right after a lock.
     #[tokio::test(start_paused = true)]
-    async fn test_activity_during_a_waiting_timeout_allows_new_operations() {
-        let manager = SessionManager::with_timeout_and_warning(
-            Duration::from_millis(100),
-            Duration::from_millis(30),
-        );
+    async fn test_lock_that_nobody_waits_for_any_more_is_still_finished() {
+        let manager = SessionManager::with_timeout(Duration::from_secs(5));
         let mut receiver = manager.subscribe();
         authenticate_tier1(&manager).await;
-        let password_change = manager.begin_operation().unwrap();
-        sleep(Duration::from_millis(180)).await;
-        assert!(manager.begin_operation().is_err(), "timed out");
+        let (end, _work) = start_work_in_finish(&manager).await;
+        let waited = timeout(Duration::from_millis(50), manager.lock()).await;
+        assert!(waited.is_err());
 
-        manager.reset_timer().await;
-        drop(password_change);
-        let next_operation = manager.begin_operation().unwrap();
-
-        sleep(Duration::from_millis(180)).await;
-        assert_eq!(manager.state().await, LifecycleState::Active);
-        drop(next_operation);
+        end.send(()).unwrap();
         wait_for_locked_event(&mut receiver).await;
+        assert_eq!(manager.state().await, LifecycleState::Expired);
     }
 
-    /// Unlike a timeout, the lock button can't be undone by a click that comes after it.
+    /// Opening a vault removes what stopped work has left in its folder.
     #[tokio::test(start_paused = true)]
-    async fn test_activity_does_not_stop_a_waiting_lock() {
+    async fn test_vault_is_only_opened_again_when_the_lock_is_done() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
         authenticate_tier1(&manager).await;
-        let password_change = manager.begin_operation().unwrap();
-        let manager_for_lock = Arc::clone(&manager);
-        let lock_task = tokio::spawn(async move { manager_for_lock.lock().await });
-        sleep(Duration::from_millis(80)).await;
+        let (end, _work) = start_work_in_finish(&manager).await;
+        let waited = timeout(Duration::from_millis(50), manager.lock()).await;
+        assert!(waited.is_err());
+        let unlock = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move { authenticate_tier1(&manager).await }
+        });
+        sleep(Duration::from_secs(1)).await;
+        assert!(!unlock.is_finished());
 
-        manager.reset_timer().await;
-        assert!(manager.begin_operation().is_err());
-
-        drop(password_change);
-        timeout(Duration::from_millis(500), lock_task)
-            .await
-            .expect("the lock must finish")
-            .expect("the lock must not panic");
-        assert_eq!(manager.state().await, LifecycleState::Expired);
-        let timer = manager.timer.lock().await;
-        assert!(
-            timer.is_none(),
-            "it would warn that a locked vault locks soon"
-        );
-    }
-
-    /// Stopping halfway would leave an open vault without its cloud login or its keys.
-    #[tokio::test(start_paused = true)]
-    async fn test_activity_does_not_stop_a_timeout_that_has_begun_to_lock() {
-        let manager = Arc::new(SessionManager::with_timeout_and_warning(
-            Duration::from_millis(100),
-            Duration::from_millis(30),
-        ));
-        authenticate_tier1(&manager).await;
-
-        // The timeout can't drop the keys while they are being read, so it stops there.
-        let keys_in_use = manager.session.read().await;
-        timeout(Duration::from_secs(10), async {
-            while manager.connections().await.is_ok() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the timeout must have begun");
-        let manager_for_click = Arc::clone(&manager);
-        let click = tokio::spawn(async move { manager_for_click.reset_timer().await });
-        sleep(Duration::from_millis(50)).await;
-        drop(keys_in_use);
-        timeout(Duration::from_millis(500), click)
-            .await
-            .expect("the click must not hang")
-            .expect("the click must not panic");
-
-        assert_eq!(manager.state().await, LifecycleState::Expired);
-        assert!(manager.session.read().await.is_none());
-        assert_eq!(manager.active_vault_id().await, None);
-        assert!(manager.begin_operation().is_err());
-    }
-
-    /// Otherwise work for the vault that was open before could start in the new one.
-    #[tokio::test(start_paused = true)]
-    async fn test_operations_start_only_when_the_new_vault_id_is_known() {
-        let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
-        let id_in_use = manager.open_vault.read().await;
-        let manager_for_unlock = Arc::clone(&manager);
-        let unlock = tokio::spawn(async move { authenticate_tier1(&manager_for_unlock).await });
-        sleep(Duration::from_millis(400)).await;
-        assert!(manager.begin_operation().is_err());
-
-        drop(id_in_use);
+        end.send(()).unwrap();
         unlock.await.expect("unlocking must succeed");
-        assert!(manager.begin_operation().is_ok());
+        assert!(manager.vault().is_ok());
+    }
+
+    /// The first steps of a lock run in the call itself. A command that was there earlier can't slip in after them.
+    #[tokio::test]
+    async fn test_earlier_handle_is_refused_as_soon_as_a_lock_has_begun() {
+        let manager = SessionManager::with_timeout(Duration::from_secs(5));
+        authenticate_tier1(&manager).await;
+        let vault = manager.vault().unwrap();
+        let mut lock = std::pin::pin!(manager.lock());
+        // Only once, so that nothing else has run on this thread yet.
+        std::future::poll_fn(|context| {
+            assert!(lock.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        assert!(vault.finish(async |_| ()).await.is_err());
+        assert!(vault.run(async |_| ()).await.is_err());
+        lock.await;
+    }
+
+    /// The user can lock the vault and open another one while a command runs.
+    #[tokio::test]
+    async fn test_command_never_gets_a_vault_that_was_opened_later() {
+        let manager = SessionManager::with_timeout(Duration::from_secs(5));
+        authenticate_tier1(&manager).await;
+        let vault = manager.vault().unwrap();
+        manager.lock().await;
+        authenticate_tier1(&manager).await;
+
+        assert!(vault.run(async |_| ()).await.is_err());
+        assert!(vault.finish(async |_| ()).await.is_err());
+        assert!(manager.vault().unwrap().run(async |_| ()).await.is_ok());
     }
 
     /// The app can stop right after a lock, so by then the work must have cleaned up its files.
@@ -1470,15 +933,15 @@ mod tests {
             let started = Arc::new(tokio::sync::Notify::new());
             let is_clean = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let work = {
-                let (manager, started) = (Arc::clone(&manager), Arc::clone(&started));
+                let (vault, started) = (manager.vault().unwrap(), Arc::clone(&started));
                 let clean_up = CleanUp(Arc::clone(&is_clean));
                 tokio::spawn(async move {
-                    let work = async {
+                    let work = vault.run(async |_| {
                         let _clean_up = clean_up;
                         started.notify_one();
                         std::future::pending::<()>().await
-                    };
-                    manager.run_until_locked(work).await
+                    });
+                    work.await
                 })
             };
             started.notified().await;
@@ -1492,22 +955,53 @@ mod tests {
             }
             assert!(is_clean.load(Ordering::SeqCst), "by_timeout: {by_timeout}");
             assert!(work.await.unwrap().is_err());
-            assert!(manager.run_until_locked(async {}).await.is_err());
         }
     }
 
+    /// A large sync takes longer than the time limit. As long as something happens in it, it goes on, and the time
+    /// starts again at its end. Work that stands still doesn't hold back the lock.
     #[tokio::test(start_paused = true)]
-    async fn test_operation_counter_drops_guard_on_panic() {
+    async fn test_automatic_lock_goes_by_the_signs_of_running_work() {
+        const TIME_LIMIT: Duration = Duration::from_secs(60);
+        let manager = SessionManager::with_timeout(TIME_LIMIT);
+        let mut receiver = manager.subscribe();
+        authenticate_tier1(&manager).await;
+        let vault = manager.vault().unwrap();
+
+        let work = vault.run(async |vault| {
+            for _ in 0..10 {
+                sleep(TIME_LIMIT * 2 / 3).await;
+                vault.note_activity();
+            }
+        });
+        work.await.expect("it must not be stopped");
+        let ended = tokio::time::Instant::now();
+        let locked =
+            async { while !matches!(receiver.recv().await.unwrap(), SessionEvent::Locked) {} };
+        timeout(TIME_LIMIT * 2, locked)
+            .await
+            .expect("the vault must lock itself");
+        assert!(ended.elapsed() >= TIME_LIMIT, "{:?}", ended.elapsed());
+
+        authenticate_tier1(&manager).await;
+        let vault = manager.vault().unwrap();
+        let started = tokio::time::Instant::now();
+        let stands_still = vault.run(async |_| std::future::pending::<()>().await);
+        assert!(stands_still.await.is_err());
+        assert!(started.elapsed() <= TIME_LIMIT + Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_work_that_panics_does_not_hold_back_the_lock() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(5)));
         authenticate_tier1(&manager).await;
-
-        let manager_for_panic = Arc::clone(&manager);
-        let panic_task = tokio::spawn(async move {
-            let _guard = manager_for_panic.begin_operation().unwrap();
-            panic!("intentional panic while operation guard is in scope");
+        let vault = manager.vault().unwrap();
+        let work = tokio::spawn(async move {
+            let work =
+                vault.finish(async |_| panic!("intentional panic while the vault is in use"));
+            work.await
         });
-        assert!(panic_task.await.is_err(), "task must panic");
-        assert_eq!(*manager.operation_counter_receiver.borrow(), 0);
+        assert!(work.await.is_err(), "task must panic");
 
         timeout(Duration::from_millis(500), manager.lock())
             .await
@@ -1613,7 +1107,7 @@ mod tests {
         let mut receiver = manager.subscribe();
         authenticate_tier1(&manager).await;
 
-        let operation_guard = manager.begin_operation().unwrap();
+        let (end, _work) = start_work_in_finish(&manager).await;
         sleep(Duration::from_millis(130)).await;
 
         let manager_for_lock = Arc::clone(&manager);
@@ -1623,7 +1117,7 @@ mod tests {
         sleep(Duration::from_millis(50)).await;
         assert_eq!(manager.state().await, LifecycleState::Active);
 
-        drop(operation_guard);
+        end.send(()).unwrap();
         timeout(Duration::from_millis(400), lock_task)
             .await
             .expect("manual lock task should complete")
@@ -1677,15 +1171,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_install_session_transitions_no_session_to_active_without_running_argon2id() {
+        // A lock removes the downloads in the folder next to it.
+        let folder = tempfile::tempdir().unwrap();
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
         let keys = derive_test_session_keys().await;
 
         manager
-            .install_session(
-                keys,
-                test_vault(),
-                std::path::Path::new("/tmp/test-vault.db"),
-            )
+            .install_session(keys, test_vault(), &folder.path().join("test-vault.db"))
             .await
             .expect("install_session must succeed from NoSession");
 
@@ -1725,24 +1217,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_install_session_rejects_when_state_is_active() {
+        // A lock removes the downloads in the folder next to it.
+        let folder = tempfile::tempdir().unwrap();
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
         let first = derive_test_session_keys().await;
         let second = derive_test_session_keys().await;
 
         manager
-            .install_session(
-                first,
-                test_vault(),
-                std::path::Path::new("/tmp/test-vault.db"),
-            )
+            .install_session(first, test_vault(), &folder.path().join("test-vault.db"))
             .await
             .expect("first install must succeed");
         let error = manager
-            .install_session(
-                second,
-                test_vault(),
-                std::path::Path::new("/tmp/test-vault.db"),
-            )
+            .install_session(second, test_vault(), &folder.path().join("test-vault.db"))
             .await
             .expect_err("second install must be rejected");
 
@@ -1751,15 +1237,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_install_session_allowed_after_expired_transition() {
+        // A lock removes the downloads in the folder next to it.
+        let folder = tempfile::tempdir().unwrap();
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
         let keys = derive_test_session_keys().await;
 
         manager
-            .install_session(
-                keys,
-                test_vault(),
-                std::path::Path::new("/tmp/test-vault.db"),
-            )
+            .install_session(keys, test_vault(), &folder.path().join("test-vault.db"))
             .await
             .expect("first install must succeed");
         manager.lock().await;
@@ -1770,7 +1254,7 @@ mod tests {
             .install_session(
                 fresh_keys,
                 test_vault(),
-                std::path::Path::new("/tmp/test-vault.db"),
+                &folder.path().join("test-vault.db"),
             )
             .await
             .expect("install must succeed from Expired state");
@@ -1779,15 +1263,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_swap_active_session_replaces_keys_while_remaining_active() {
+    async fn test_replace_keys_while_the_vault_stays_open() {
+        // A lock removes the downloads in the folder next to it.
+        let folder = tempfile::tempdir().unwrap();
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
         let first = derive_test_session_keys().await;
         manager
-            .install_session(
-                first,
-                test_vault(),
-                std::path::Path::new("/tmp/test-vault.db"),
-            )
+            .install_session(first, test_vault(), &folder.path().join("test-vault.db"))
             .await
             .expect("install must succeed");
 
@@ -1804,10 +1286,9 @@ mod tests {
             .expect("from_master_key_bytes must succeed");
         let new_kek_copy = *new_keys.key_encryption_key.expose();
 
-        manager
-            .swap_active_session(new_keys, test_vault())
-            .await
-            .expect("swap must succeed while Active");
+        let vault = manager.vault().unwrap();
+        let change = vault.finish(async |vault| vault.replace_keys(new_keys, test_vault()).await);
+        change.await.unwrap().expect("the keys must be replaced");
 
         assert_eq!(manager.state().await, LifecycleState::Active);
         let observed_kek = manager
@@ -1815,19 +1296,6 @@ mod tests {
             .await
             .expect("active session must expose KEK");
         assert_eq!(observed_kek, new_kek_copy);
-    }
-
-    #[tokio::test]
-    async fn test_swap_active_session_rejects_when_state_is_no_session() {
-        let manager = SessionManager::with_timeout(Duration::from_secs(5));
-        let keys = derive_test_session_keys().await;
-
-        let error = manager
-            .swap_active_session(keys, test_vault())
-            .await
-            .expect_err("swap from NoSession must fail");
-
-        assert!(matches!(error, AuthenticationError::SessionNotActive));
     }
 
     #[tokio::test]
@@ -2129,83 +1597,37 @@ mod tests {
         manager.lock().await;
         assert_eq!(manager.active_vault_id().await, None);
         assert_eq!(manager.unlock_methods().await, None);
-        manager.update_open_vault(test_vault()).await;
-        assert_eq!(manager.active_vault_id().await, None, "it is locked");
     }
 
-    #[tokio::test]
-    async fn test_operation_gate_race_condition_sec009() {
-        // Test that concurrent begin_operation() and lock() calls don't allow
-        // operations to start while the gate is closing. This verifies the fix
-        // for SEC-009: Operation Gate Race Condition Allows Key Leak.
+    /// Work that begins at the same moment as a lock is either refused, or the lock waits for it (SEC-009).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_no_work_is_running_when_a_lock_is_done() {
         let manager = Arc::new(SessionManager::with_timeout(Duration::from_secs(10)));
-        authenticate_tier1(&manager).await;
-
-        let mut operation_started_count = 0;
-        let mut operation_blocked_count = 0;
-        const NUM_CONCURRENT_OPS: usize = 100;
-        const NUM_CONCURRENT_LOCKS: usize = 5;
-
-        // Spawn concurrent operations trying to start while lock() is being called
-        let mut op_tasks = vec![];
-        for _ in 0..NUM_CONCURRENT_OPS {
-            let manager = Arc::clone(&manager);
-            let task = tokio::spawn(async move {
-                // Add small random delays to increase chance of hitting the race window
-                sleep(Duration::from_micros(10)).await;
-                if let Ok(guard) = manager.begin_operation() {
-                    // Operation successfully started
-                    sleep(Duration::from_millis(1)).await;
-                    drop(guard);
-                    Some(())
-                } else {
-                    // Operation was blocked by gate
-                    None
-                }
-            });
-            op_tasks.push(task);
-        }
-
-        // Give operations time to start, then call lock to close the gate
-        sleep(Duration::from_millis(5)).await;
-
-        // Spawn concurrent lock() calls
-        let lock_tasks: Vec<_> = (0..NUM_CONCURRENT_LOCKS)
-            .map(|_| {
-                let manager = Arc::clone(&manager);
-                tokio::spawn(async move { manager.lock().await })
-            })
-            .collect();
-
-        // Wait for all operations to complete
-        for task in op_tasks {
-            if let Ok(Some(())) = task.await {
-                operation_started_count += 1;
-            } else {
-                operation_blocked_count += 1;
+        for _ in 0..20 {
+            authenticate_tier1(&manager).await;
+            let running = Arc::new(AtomicU32::new(0));
+            let work: Vec<_> = (0..50)
+                .map(|number| {
+                    let (vault, running) = (manager.vault().unwrap(), Arc::clone(&running));
+                    tokio::spawn(async move {
+                        sleep(Duration::from_micros(number * 20)).await;
+                        let work = vault.finish(async |_| {
+                            running.fetch_add(1, Ordering::SeqCst);
+                            sleep(Duration::from_millis(1)).await;
+                            running.fetch_sub(1, Ordering::SeqCst);
+                        });
+                        let _ = work.await;
+                    })
+                })
+                .collect();
+            tokio::join!(manager.lock(), manager.lock(), manager.lock());
+            assert_eq!(running.load(Ordering::SeqCst), 0);
+            assert_eq!(manager.state().await, LifecycleState::Expired);
+            for work in work {
+                work.await.unwrap();
             }
+            assert_eq!(running.load(Ordering::SeqCst), 0);
         }
-
-        // Wait for all locks to complete
-        for task in lock_tasks {
-            let _ = task.await;
-        }
-
-        // At least some operations should have been blocked by the gate closing
-        // This ensures the fix is working: the race condition is prevented.
-        // Note: this is a statistical test; with proper synchronization, we expect
-        // that some operations will observe the gate as closed after lock() is called.
-        println!(
-            "Operations started: {}, blocked: {}",
-            operation_started_count, operation_blocked_count
-        );
-        assert!(
-            operation_started_count > 0 || operation_blocked_count > 0,
-            "at least some operations should have been attempted"
-        );
-
-        // After lock completes, state should be expired
-        assert_eq!(manager.state().await, LifecycleState::Expired);
     }
 
     #[tokio::test]
@@ -2238,21 +1660,19 @@ mod tests {
     #[tokio::test]
     async fn test_no_connection_can_be_added_after_a_lock() {
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
-        assert!(manager.connections().await.is_err());
         authenticate_tier1(&manager).await;
-        let of_first_session = manager.connections().await.unwrap();
+        let of_first_session = manager.connections();
         let new_connection =
             || RcloneTransport::new_for_share("rclone".into(), Login::for_folder(), String::new());
         assert!(of_first_session.add(new_connection()).is_ok());
 
         manager.lock().await;
-        assert!(manager.connections().await.is_err());
         assert!(of_first_session.add(new_connection()).is_err());
 
         // Also not when a vault is open again.
         authenticate_tier1(&manager).await;
         assert!(of_first_session.add(new_connection()).is_err());
-        let of_second_session = manager.connections().await.unwrap();
+        let of_second_session = manager.connections();
         assert!(of_second_session.add(new_connection()).is_ok());
         manager.lock().await;
     }

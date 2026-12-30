@@ -32,6 +32,17 @@ pub async fn ensure_staging_directory(path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Returns a new path for a file that is only needed for a moment. Remove it after use. It is in the folder that every
+/// lock and every opening of the vault empties, so nothing is left if a lock comes before that.
+pub(crate) async fn temporary_file(
+    staging_directory: &Path,
+    what: &str,
+) -> std::io::Result<PathBuf> {
+    let folder = staging_directory.join("cache");
+    tokio::fs::create_dir_all(&folder).await?;
+    Ok(folder.join(format!("{what}-{}.tmp", Uuid::new_v4())))
+}
+
 /// Moves UUID v4 `*.blob` files from the flat `staging_dir/` root into
 /// `staging_dir/pending/` to migrate installations that predate the
 /// `pending/`/`cache/` subdirectory split.

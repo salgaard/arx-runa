@@ -14,14 +14,15 @@ use super::types::Argon2MigrationIntent;
 use crate::auth::TransportProvider;
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::{Argon2Params, derive_master_key_into};
-use crate::auth::session::{SessionKeys, SessionManager};
+use crate::auth::session::{OpenVault, SessionKeys, VaultHandle};
 use crate::auth::{local_header, staging};
 use crate::crypto::{
-    FileId, FileKey, KeyEncryptionKey, ManifestKey, MasterKey, RecoveryKey, SqlcipherKey, VaultId,
+    FileId, FileKey, KeyEncryptionKey, MasterKey, RecoveryKey, SqlcipherKey, VaultId,
     WrappedFileKey, WrappedMasterKey, unwrap_file_key, unwrap_master_key_from_recovery,
     wrap_file_key,
 };
 use crate::platform::application_directories;
+use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::folder_check::{
     ManifestContents, StoredCopy, check_folder_before_writing, note_key_change,
     remember_seen_manifest,
@@ -40,30 +41,22 @@ use crate::storage::metadata_store::MetadataStore;
 /// it with another key than the saved vault header, and the vault could not be opened again.
 pub(super) async fn check_storage_folder(
     cloud_transport: &dyn TransportProvider,
-    session_manager: &SessionManager,
+    vault: &OpenVault,
     vault_header: &VaultHeader,
 ) -> Result<Option<StoredCopy>, AuthenticationError> {
     if !cloud_transport.is_configured() {
         return Ok(None);
     }
-    let store = session_manager
-        .get_metadata_store()
-        .await
-        .ok_or(AuthenticationError::SessionNotActive)?;
-    let manifest_key = session_manager
-        .with_manifest_key(|key| ManifestKey::from_secret_box(secret_box_from_array(key)))
-        .await?;
-    let sqlcipher_key = session_manager
-        .with_sqlcipher_key(SqlcipherKey::from_slice)
-        .await?;
+    let store = vault.store()?;
+    let keys = vault.keys();
     let staging_dir = staging::staging_directory().await?;
     let checked = check_folder_before_writing(
         cloud_transport,
         &staging_dir,
         vault_header,
         &store,
-        &manifest_key,
-        &sqlcipher_key,
+        &keys.manifest_key,
+        &keys.sqlcipher_key,
     )
     .await;
     checked.map(Some).map_err(map_storage_check_error)
@@ -90,10 +83,10 @@ pub(super) fn map_storage_check_error(error: SyncError) -> AuthenticationError {
 /// because the new manifest backup would remove them from the list there.
 pub(super) async fn check_storage_before_key_change(
     cloud_transport: &dyn TransportProvider,
-    session_manager: &SessionManager,
+    vault: &OpenVault,
     vault_header: &VaultHeader,
 ) -> Result<(), AuthenticationError> {
-    match check_storage_folder(cloud_transport, session_manager, vault_header).await? {
+    match check_storage_folder(cloud_transport, vault, vault_header).await? {
         Some(StoredCopy {
             manifest: ManifestContents::Newer(_),
             ..
@@ -156,11 +149,6 @@ pub(super) fn secret_box_from_array(bytes: &[u8; 32]) -> SecretBox<[u8; 32]> {
 /// Constructs a `FileKey` from borrowed bytes without by-value constructors.
 pub(super) fn file_key_from_array(bytes: &[u8; 32]) -> FileKey {
     FileKey::from_secret_box(secret_box_from_array(bytes))
-}
-
-/// Constructs a `KeyEncryptionKey` from borrowed bytes without by-value constructors.
-pub(super) fn key_encryption_key_from_array(bytes: &[u8; 32]) -> KeyEncryptionKey {
-    KeyEncryptionKey::from_secret_box(secret_box_from_array(bytes))
 }
 
 /// Constructs a `MasterKey` from borrowed bytes without by-value constructors.
@@ -343,10 +331,8 @@ pub(super) fn wrap_with_session_kek(
     file_id: &FileId,
     plaintext_bytes: &[u8; 32],
 ) -> Result<WrappedFileKey, AuthenticationError> {
-    let key_encryption_key =
-        key_encryption_key_from_array(session_keys.key_encryption_key.expose());
     let file_key = file_key_from_array(plaintext_bytes);
-    wrap_file_key(&file_key, file_id, &key_encryption_key)
+    wrap_file_key(&file_key, file_id, &session_keys.key_encryption_key)
         .map_err(|_| AuthenticationError::VaultHeaderInvalid)
 }
 
@@ -356,7 +342,7 @@ pub(super) fn wrap_with_kek_bytes(
     file_id: &FileId,
     plaintext_bytes: &[u8; 32],
 ) -> Result<WrappedFileKey, AuthenticationError> {
-    let key_encryption_key = key_encryption_key_from_array(key_encryption_key_bytes);
+    let key_encryption_key = KeyEncryptionKey::from_slice(key_encryption_key_bytes);
     let file_key = file_key_from_array(plaintext_bytes);
     wrap_file_key(&file_key, file_id, &key_encryption_key)
         .map_err(|_| AuthenticationError::VaultHeaderInvalid)
@@ -368,7 +354,7 @@ pub(super) fn unwrap_with_kek_bytes(
     file_id: &FileId,
     key_encryption_key_bytes: &[u8; 32],
 ) -> Result<FileKey, AuthenticationError> {
-    let key_encryption_key = key_encryption_key_from_array(key_encryption_key_bytes);
+    let key_encryption_key = KeyEncryptionKey::from_slice(key_encryption_key_bytes);
     unwrap_file_key(wrapped, file_id, &key_encryption_key)
         .map_err(|_| AuthenticationError::InvalidCredentials)
 }
@@ -523,10 +509,10 @@ pub(super) async fn change_vault_keys(
     let header_path = local_header::header_path_for(vault_db_path)?;
     local_header::save_next_header(&header_path, new_header).await?;
 
-    let current_kek = key_encryption_key_from_array(current_keys.key_encryption_key.expose());
-    let current_sqlcipher = SqlcipherKey::from_slice(current_keys.sqlcipher_key.expose());
-    let new_kek = key_encryption_key_from_array(new_keys.key_encryption_key.expose());
-    let new_sqlcipher = SqlcipherKey::from_slice(new_keys.sqlcipher_key.expose());
+    let current_kek = current_keys.key_encryption_key.share();
+    let current_sqlcipher = current_keys.sqlcipher_key.share();
+    let new_kek = new_keys.key_encryption_key.share();
+    let new_sqlcipher = new_keys.sqlcipher_key.share();
     let vault_id_bytes = *vault_id.as_bytes();
     let replaced_salts = replaced_salts.to_vec();
     let database_path = vault_db_path.to_path_buf();
@@ -589,7 +575,7 @@ pub(super) async fn refuse_other_keys(
     keys: &SessionKeys,
 ) -> Result<(), AuthenticationError> {
     let vault_db_path = vault_db_path.to_path_buf();
-    let sqlcipher_key = SqlcipherKey::from_slice(keys.sqlcipher_key.expose());
+    let sqlcipher_key = keys.sqlcipher_key.share();
     let opened = tokio::task::spawn_blocking(move || {
         crate::storage::sqlcipher::open_sqlcipher(&vault_db_path, &sqlcipher_key).map(drop)
     })
@@ -611,30 +597,40 @@ pub(super) async fn refuse_other_keys(
 /// another device in the cloud: they are left alone, and the next sync tells the user.
 ///
 /// Returns whether the cloud has the new keys, so the user can be asked to sync if it doesn't.
-pub(super) async fn upload_changed_keys(
+async fn upload_changed_keys(
     vault_header: &VaultHeader,
-    vault_db_path: &Path,
-    session_manager: &SessionManager,
+    vault: &OpenVault,
     cloud_transport: &dyn TransportProvider,
     vault_id: &VaultId,
 ) -> bool {
+    let Ok(store) = vault.store() else {
+        return false;
+    };
     let cloud_has_new_keys = cloud_transport.is_configured()
-        && try_upload_changed_keys(
-            vault_header,
-            vault_db_path,
-            session_manager,
-            cloud_transport,
-            vault_id,
-        )
-        .await;
+        && try_upload_changed_keys(vault_header, vault, &store, cloud_transport, vault_id).await;
     if cloud_has_new_keys {
-        note_cloud_keys(session_manager, true).await;
-        if let Some(store) = session_manager.get_metadata_store().await {
-            remove_next_manifests(cloud_transport, vault_header, &store).await;
-            remove_old_lists(cloud_transport).await;
-        }
+        note_cloud_keys(&store, true).await;
+        remove_next_manifests(cloud_transport, vault_header, &store).await;
+        remove_old_lists(cloud_transport).await;
     }
     cloud_has_new_keys
+}
+
+/// Like [`upload_changed_keys`], for a vault that is open. A lock stops it. That isn't an error either: the keys are
+/// changed.
+pub(super) async fn send_changed_keys(
+    vault: &VaultHandle,
+    vault_header: &VaultHeader,
+    cloud_transport: &dyn TransportProvider,
+    vault_id: &VaultId,
+) -> bool {
+    let upload = vault.run(async |vault| {
+        upload_changed_keys(vault_header, vault, cloud_transport, vault_id).await
+    });
+    upload.await.unwrap_or_else(|_| {
+        tracing::warn!("a lock has stopped the upload of the new keys; next sync will repair");
+        false
+    })
 }
 
 /// Uploads the header and the manifest backup, and returns whether both worked.
@@ -643,25 +639,17 @@ pub(super) async fn upload_changed_keys(
 /// [`crate::storage::cloud::key_upload`].
 async fn try_upload_changed_keys(
     vault_header: &VaultHeader,
-    vault_db_path: &Path,
-    session_manager: &SessionManager,
+    vault: &OpenVault,
+    store: &SqlCipherMetadataStore,
     cloud_transport: &dyn TransportProvider,
     vault_id: &VaultId,
 ) -> bool {
-    let (Ok(staging_dir), Ok(manifest_key), Ok(sqlcipher_key), Some(store)) = (
-        staging::staging_directory().await,
-        session_manager
-            .with_manifest_key(|key| ManifestKey::from_secret_box(secret_box_from_array(key)))
-            .await,
-        session_manager
-            .with_sqlcipher_key(SqlcipherKey::from_slice)
-            .await,
-        session_manager.get_metadata_store().await,
-    ) else {
+    let keys = vault.keys();
+    let Ok(staging_dir) = staging::staging_directory().await else {
         tracing::warn!("Could not prepare the upload of the new keys; next sync will repair");
         return false;
     };
-    if let Err(error) = check_storage_folder(cloud_transport, session_manager, vault_header).await {
+    if let Err(error) = check_storage_folder(cloud_transport, vault, vault_header).await {
         tracing::warn!(
             error = %error,
             "The new keys may not be sent to the cloud; next sync tries again"
@@ -669,14 +657,14 @@ async fn try_upload_changed_keys(
         return false;
     }
     let vault_to_send = VaultToSend {
-        vault_db_path,
-        sqlcipher_key: &sqlcipher_key,
-        manifest_key: &manifest_key,
+        vault_db_path: vault.database_path(),
+        sqlcipher_key: &keys.sqlcipher_key,
+        manifest_key: &keys.manifest_key,
         vault_id,
         vault_header,
         staging_dir: &staging_dir,
     };
-    if let Err(error) = vault_to_send.replace_keys(cloud_transport, &store).await {
+    if let Err(error) = vault_to_send.replace_keys(cloud_transport, store).await {
         tracing::warn!(
             ?error,
             "Failed to upload the vault header with the new keys; next sync will repair"
@@ -685,7 +673,7 @@ async fn try_upload_changed_keys(
     }
     match vault_to_send.send_manifest(cloud_transport).await {
         Ok(checksum) => {
-            remember_seen_manifest(&store, &checksum).await;
+            remember_seen_manifest(store, &checksum).await;
             true
         }
         Err(error) => {
@@ -699,10 +687,7 @@ async fn try_upload_changed_keys(
 }
 
 /// Notes in the vault whether the cloud still needs the new keys.
-pub(super) async fn note_cloud_keys(session_manager: &SessionManager, cloud_has_new_keys: bool) {
-    let Some(store) = session_manager.get_metadata_store().await else {
-        return;
-    };
+pub(super) async fn note_cloud_keys(store: &SqlCipherMetadataStore, cloud_has_new_keys: bool) {
     let value = if cloud_has_new_keys { "0" } else { "1" };
     if let Err(error) = store
         .set_meta(PENDING_POST_RECOVERY_PUSH_META_KEY, value)

@@ -159,6 +159,14 @@ fn part_of<T: serde::de::DeserializeOwned>(
 }
 
 impl RcloneTransport {
+    /// Starts rclone if it isn't running, and returns where it listens. When it has ended, nobody does.
+    #[cfg(test)]
+    pub(crate) async fn address_of_rclone(&self) -> Result<String, CloudTransportError> {
+        self.connection
+            .run(|rclone| async move { Ok(rclone.address().to_owned()) })
+            .await
+    }
+
     /// Prepares the connection to a storage. An error only says that the destination itself is unusable.
     pub fn new(
         binary_path: PathBuf,
@@ -749,7 +757,8 @@ mod tests {
     #[tokio::test]
     async fn test_trash_settings_are_those_that_rclone_has() {
         let (binary_path, login) = (bundled_rclone(), Login::for_folder());
-        let start = RunningRclone::start(&binary_path, &login, "", |_| {});
+        let start =
+            RunningRclone::start(&binary_path, &login, "", |_| {}, std::sync::Arc::new(|| {}));
         let rclone = start.await.unwrap();
         let answer = rclone.call("config/providers", json!({})).await.unwrap();
         let mut found = Vec::new();

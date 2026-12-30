@@ -22,7 +22,7 @@ use crate::auth::error::AuthenticationError;
 use crate::auth::local_header::{self, OtherHeader};
 use crate::auth::replaced_vaults;
 use crate::auth::session::SessionKeys;
-use crate::crypto::{SqlcipherKey, VaultId};
+use crate::crypto::VaultId;
 use crate::platform::files_in_use::{is_in_use, rename_when_closed};
 use crate::storage::cloud::folder_check::note_fetched_copy;
 use crate::storage::cloud::key_upload::download_manifest_for_header;
@@ -117,7 +117,7 @@ async fn vault_opens_with(
     vault_db_path: &Path,
     keys: &SessionKeys,
 ) -> Result<bool, AuthenticationError> {
-    let open = || SqlCipherMetadataStore::open(vault_db_path, keys.sqlcipher_key.expose());
+    let open = || SqlCipherMetadataStore::open(vault_db_path, &keys.sqlcipher_key);
     let mut opened = open().await;
     if !matches!(opened, Ok(_) | Err(StorageError::Io(_))) {
         // SQLite also says "damaged" about a page that it can't read. So only believe it when the whole
@@ -206,15 +206,15 @@ impl FetchedVault {
         let manifest = download_manifest_for_header(
             cloud_transport,
             &staging_dir,
-            keys.manifest_key.expose(),
+            &keys.manifest_key,
             vault_id,
             &header.argon2_salt,
             &vault.vault_db_path,
-            &SqlcipherKey::from_slice(keys.sqlcipher_key.expose()),
+            &keys.sqlcipher_key,
         )
         .await
         .map_err(map_manifest_backup_sync_error)?;
-        let store = SqlCipherMetadataStore::open(&vault.vault_db_path, keys.sqlcipher_key.expose())
+        let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &keys.sqlcipher_key)
             .await
             .map_err(database_error)?;
         note_fetched_copy(&store, &manifest).await;

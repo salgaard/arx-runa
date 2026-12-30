@@ -158,8 +158,15 @@ pub trait SharingStore: Send + Sync {
     /// Lists all received shares in deterministic order.
     async fn list_received_shares(&self) -> Result<Vec<ReceivedShare>, SharingError>;
 
-    /// Inserts one outgoing share row.
-    async fn insert_share(&self, share: &ShareRecord) -> Result<(), SharingError>;
+    /// Inserts one outgoing share. The first share of a file comes with its re-encryption snapshot, and every other
+    /// one needs that it is still there. This is one step, because somebody can revoke the other shares meanwhile.
+    ///
+    /// Returns `ShareNotFound` if the snapshot is gone.
+    async fn insert_share(
+        &self,
+        share: &ShareRecord,
+        new_snapshot: Option<&FileShareSnapshot>,
+    ) -> Result<(), SharingError>;
 
     /// Fetches one outgoing share row by share identifier.
     async fn get_share(&self, share_id: &str) -> Result<ShareRecord, SharingError>;
@@ -189,15 +196,15 @@ pub trait SharingStore: Send + Sync {
         revoked_at: i64,
     ) -> Result<(), SharingError>;
 
-    /// Inserts one `file_shares` re-encryption snapshot row.
-    async fn insert_file_share(&self, snapshot: &FileShareSnapshot) -> Result<(), SharingError>;
+    /// Removes the snapshot of a share, with the wrapped key, if no other active share uses it. Returns whether nobody
+    /// else does, also when the snapshot was gone already.
+    ///
+    /// After this, no new share can use the encrypted parts any more, so they can be deleted.
+    async fn remove_unshared_snapshot(&self, share_id: &str) -> Result<bool, SharingError>;
 
     /// Fetches the re-encryption snapshot for a `file_share_id`, or `None` if absent.
     async fn get_file_share(
         &self,
         file_share_id: &str,
     ) -> Result<Option<FileShareSnapshot>, SharingError>;
-
-    /// Deletes the `file_shares` snapshot row for a `file_share_id` (idempotent).
-    async fn delete_file_share(&self, file_share_id: &str) -> Result<(), SharingError>;
 }

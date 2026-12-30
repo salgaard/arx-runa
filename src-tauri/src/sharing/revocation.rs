@@ -30,12 +30,8 @@ pub(crate) async fn revoke_share(
         return Err(SharingError::ShareAlreadyRevoked);
     }
 
-    let remaining = sharing_store
-        .list_active_shares_by_file_share_id(&share.file_share_id)
-        .await?;
-    let is_last = remaining.len() == 1 && remaining[0].share_id == share_id;
-
-    if is_last {
+    // First of all: a lock or a failure can stop the deletion halfway, and a new share must not use what is left.
+    if sharing_store.remove_unshared_snapshot(share_id).await? {
         let blob_paths = cloud
             .list_blobs(&format!("shared/{}/", share.file_share_id))
             .await
@@ -53,17 +49,7 @@ pub(crate) async fn revoke_share(
 
     sharing_store
         .set_share_revoked_at(share_id, now_unix_seconds)
-        .await?;
-
-    if is_last {
-        // No recipients remain for this file version: drop the re-encryption snapshot so its
-        // wrapped share key is not retained after the shared blobs are gone.
-        sharing_store
-            .delete_file_share(&share.file_share_id)
-            .await?;
-    }
-
-    Ok(())
+        .await
 }
 
 /// Removes the login that the receiver of a share has got, so that it can't be used outside the app either.
@@ -221,7 +207,11 @@ mod tests {
             Ok(vec![])
         }
 
-        async fn insert_share(&self, share: &ShareRecord) -> Result<(), SharingError> {
+        async fn insert_share(
+            &self,
+            share: &ShareRecord,
+            _new_snapshot: Option<&FileShareSnapshot>,
+        ) -> Result<(), SharingError> {
             self.state
                 .lock()
                 .unwrap()
@@ -285,6 +275,25 @@ mod tests {
                 .collect())
         }
 
+        async fn remove_unshared_snapshot(&self, share_id: &str) -> Result<bool, SharingError> {
+            let mut state = self.state.lock().unwrap();
+            let share = state.shares.get(share_id);
+            let file_share_id = share
+                .ok_or(SharingError::ShareNotFound)?
+                .file_share_id
+                .clone();
+            let is_another = |other: &ShareRecord| {
+                other.share_id != share_id
+                    && other.file_share_id == file_share_id
+                    && other.revoked_at.is_none()
+            };
+            let is_unshared = !state.shares.values().any(is_another);
+            if is_unshared {
+                state.file_shares.remove(&file_share_id);
+            }
+            Ok(is_unshared)
+        }
+
         async fn set_share_revoked_at(
             &self,
             share_id: &str,
@@ -302,18 +311,6 @@ mod tests {
             Ok(())
         }
 
-        async fn insert_file_share(
-            &self,
-            snapshot: &FileShareSnapshot,
-        ) -> Result<(), SharingError> {
-            self.state
-                .lock()
-                .unwrap()
-                .file_shares
-                .insert(snapshot.file_share_id.clone(), snapshot.clone());
-            Ok(())
-        }
-
         async fn get_file_share(
             &self,
             file_share_id: &str,
@@ -325,11 +322,6 @@ mod tests {
                 .file_shares
                 .get(file_share_id)
                 .cloned())
-        }
-
-        async fn delete_file_share(&self, file_share_id: &str) -> Result<(), SharingError> {
-            self.state.lock().unwrap().file_shares.remove(file_share_id);
-            Ok(())
         }
     }
 

@@ -45,7 +45,8 @@ impl<'a> ReceivedFiles<'a> {
         }
         let file_key = self.file_key(&share)?;
         let blob_names = share.blob_names();
-        let file = encrypted_file(&share, &blob_names, &file_key, self.staging_directory)?;
+        let folder = self.folder_for_blobs();
+        let file = encrypted_file(&share, &blob_names, &file_key, &folder)?;
 
         let blobs = self.fetch(&share, file.blob_length()).await?;
         let contents = file.decrypt_to_memory(None).await;
@@ -54,25 +55,34 @@ impl<'a> ReceivedFiles<'a> {
     }
 
     /// Saves a file to the place that the user chose, and returns its share. `on_fetched` is called when the
-    /// encrypted file is on this computer, and the database isn't needed any more.
+    /// encrypted file is on this computer, and the database isn't needed any more. `on_progress` is called for each
+    /// part that is saved after that.
     pub(crate) async fn save(
         self,
         share_id: &str,
         now_unix_seconds: i64,
         destination: &Path,
         on_fetched: impl FnOnce(),
+        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<ReceivedShare, SharingError> {
         let share = self.usable_share(share_id, now_unix_seconds).await?;
         let file_key = self.file_key(&share)?;
         let blob_names = share.blob_names();
-        let file = encrypted_file(&share, &blob_names, &file_key, self.staging_directory)?;
+        let folder = self.folder_for_blobs();
+        let file = encrypted_file(&share, &blob_names, &file_key, &folder)?;
 
         let blobs = self.fetch(&share, file.blob_length()).await?;
         on_fetched();
-        let saved = file.decrypt_to_file(destination, None).await;
+        let saved = file.decrypt_to_file(destination, Some(on_progress)).await;
         remove_fetched_blobs(&blobs).await;
         saved.map_err(decryption_error)?;
         Ok(share)
+    }
+
+    /// Every lock empties the folder that this one is in. The sender chooses the names, so they are apart from the
+    /// vault's own.
+    fn folder_for_blobs(&self) -> PathBuf {
+        self.staging_directory.join("cache").join("received")
     }
 
     /// Returns a share that hasn't expired.
@@ -107,7 +117,7 @@ impl<'a> ReceivedFiles<'a> {
             share,
             blob_length,
             self.cloud,
-            self.staging_directory,
+            &self.folder_for_blobs(),
             self.connector.as_ref(),
         )
         .await

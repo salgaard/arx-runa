@@ -8,13 +8,12 @@
 use tauri::Manager as _;
 use uuid::Uuid;
 
+use crate::auth::session::OpenVault;
 use crate::storage::MetadataStore as _;
 use crate::storage::cloud::sync::fetch_missing_file_blobs;
 use crate::storage::vault_ops::download_file_range_to_memory;
-use crate::ui::commands_common::{extract_kek, require_active_session};
 use crate::ui::state::AppState;
 use crate::ui::validation::validate_file_id;
-use crate::ui::vault_paths::vault_staging_dir;
 
 /// Maximum bytes returned per open-ended range request.
 ///
@@ -70,11 +69,11 @@ async fn serve_video_range<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     request: &tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {
-    let state = app.state::<AppState>();
-
-    if require_active_session(&state).await.is_err() {
-        return plain_error(tauri::http::StatusCode::FORBIDDEN, "Vault is locked");
-    }
+    // Each request counts as activity, so the vault stays open while a video plays.
+    let locked = || plain_error(tauri::http::StatusCode::FORBIDDEN, "Vault is locked");
+    let Ok(vault) = app.state::<AppState>().session_manager.vault() else {
+        return locked();
+    };
 
     // Extract file_id from path `/view/{file_id}`.
     let path = request.uri().path();
@@ -90,22 +89,20 @@ async fn serve_video_range<R: tauri::Runtime>(
         Err(_) => return plain_error(tauri::http::StatusCode::BAD_REQUEST, "Invalid file ID"),
     };
 
-    let vault_id = match state.session_manager.active_vault_id().await {
-        Some(id) => id,
-        None => return plain_error(tauri::http::StatusCode::FORBIDDEN, "No active vault"),
-    };
-    let staging_dir = vault_staging_dir(&vault_id);
+    let response = vault.run(async |vault| serve_part_of_file(vault, node_uuid, request).await);
+    response.await.unwrap_or_else(|_| locked())
+}
 
-    let kek = match extract_kek(&state).await {
-        Ok(k) => k,
-        Err(_) => return plain_error(tauri::http::StatusCode::INTERNAL_SERVER_ERROR, "Key error"),
+async fn serve_part_of_file(
+    vault: &OpenVault,
+    node_uuid: Uuid,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let Ok(store) = vault.store() else {
+        return plain_error(tauri::http::StatusCode::FORBIDDEN, "Vault locked");
     };
-
-    let db_store = match state.session_manager.get_metadata_store().await {
-        Some(s) => s,
-        None => return plain_error(tauri::http::StatusCode::FORBIDDEN, "Vault locked"),
-    };
-    let db = &*db_store;
+    let db = &*store;
+    let staging_dir = vault.staging_directory();
 
     let node = match db.get_node(node_uuid).await {
         Ok(n) => n,
@@ -117,8 +114,7 @@ async fn serve_video_range<R: tauri::Runtime>(
     }
 
     // Fetch any cloud-only blobs that are missing from local staging.
-    let cloud = state.cloud_transport.read().await.clone();
-    if fetch_missing_file_blobs(node_uuid, db, &staging_dir, cloud.as_ref(), None)
+    if fetch_missing_file_blobs(node_uuid, db, staging_dir, &*vault.storage(), None)
         .await
         .is_err()
     {
@@ -141,8 +137,8 @@ async fn serve_video_range<R: tauri::Runtime>(
     let bytes = match download_file_range_to_memory(
         node_uuid,
         db,
-        &kek,
-        &staging_dir,
+        &vault.keys().key_encryption_key,
+        staging_dir,
         range_start,
         range_end,
     )

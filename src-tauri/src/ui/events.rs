@@ -113,15 +113,24 @@ pub(crate) fn emit_timeout_warning(app: &AppHandle, seconds_remaining: u64) {
     }
 }
 
-/// Builds the current sync status: the cached status plus the live epoch-buffer
-/// count. Shared by the `get_sync_status` command and the event emitter so both
-/// report identical state.
+/// Builds the current sync status of the open vault. Shared by the `get_sync_status` command and the event emitter so
+/// both report identical state.
 pub(crate) async fn current_sync_status(state: &AppState) -> SyncStatus {
-    let mut status = state.sync_status.read().await.clone();
-    if let Some(db_store) = state.session_manager.get_metadata_store().await {
-        status.pending_changes = db_store.get_epoch_buffer_count().await.unwrap_or(0);
-    }
-    status
+    let Ok(vault) = state.session_manager.vault() else {
+        return SyncStatus::default();
+    };
+    let status = vault.run(async |vault| {
+        let pending_changes = match vault.store() {
+            Ok(store) => store.get_epoch_buffer_count().await.unwrap_or(0),
+            Err(_) => 0,
+        };
+        SyncStatus {
+            syncing: false,
+            last_synced_at: vault.last_synced_at(),
+            pending_changes,
+        }
+    });
+    status.await.unwrap_or_default()
 }
 
 /// Emits a `sync-status-changed` event with the current sync status.

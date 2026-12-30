@@ -3,13 +3,15 @@
 //! Phase 6.5 wiring: all 7 Tauri IPC command handlers fully wired.
 //!
 //! Invariants enforced throughout:
-//! - No key material ever escapes a `with_*` closure or enters a log message.
+//! - No key material enters a log message.
 //! - `sanitise_password` is called on every password `String` before use.
 //! - `require_active_session` is used for every session-gated command.
 //! - `reset_timer()` is the first statement of every command.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::auth::AuthenticationError;
 use crate::auth::LifecycleState;
 use crate::auth::UnlockMethods;
 use crate::auth::ceremonies::{
@@ -25,9 +27,10 @@ use crate::auth::delete_vault::delete_other_copies;
 use crate::auth::kdf::Argon2Params;
 use crate::auth::key_source::FileKeySource;
 use crate::auth::local_header::read_current_header;
+use crate::auth::session::VaultHandle;
 use crate::crypto::VaultId;
-use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::chosen_storage::{ChosenStorage, StorageUse, prepare_for_new_vault};
+use crate::storage::cloud::no_storage::NoStorage;
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, PENDING_POST_RECOVERY_PUSH_META_KEY, RcloneTransport,
     VaultHeaderSyncError,
@@ -43,8 +46,8 @@ use uuid::Uuid;
 
 use crate::storage::MetadataStore as _;
 use crate::ui::commands_common::{
-    ProgressChannel, connect_primary_destination, connected_storage, lock_out_sync,
-    prepare_opened_vault, rclone_binary_path, require_active_session, sanitise_password,
+    ProgressChannel, connected_storage, lock_out_sync, rclone_binary_path, require_active_session,
+    sanitise_password,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
@@ -55,35 +58,20 @@ use crate::ui::types::{
 use crate::ui::validation::validate_password;
 use crate::ui::vault_paths::{
     default_vault_root, list_local_vaults, resolve_singleton_vault, resolve_vault_by_id,
-    vault_db_path, vault_staging_dir,
+    vault_db_path,
 };
 
 // ─── Private helpers ────────────────────────────────────────────────────────
 
-/// Best-effort: connects the vault that was just opened to its storage.
-///
-/// Failures are logged as warnings. The caller must not treat this as fatal.
-pub(crate) async fn try_build_and_swap_rclone_transport(
-    state: &AppState,
-    db: &SqlCipherMetadataStore,
-) {
-    // The automatic lock leaves the connection of the last vault. This one must never use it.
-    state.reset_cloud_transport().await;
-
-    let primary = match get_primary_destination(db).await {
-        Ok(Some(destination)) => destination,
-        Ok(None) => {
-            tracing::info!("No primary destination configured; rclone transport not activated");
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(?error, "Failed to query primary destination");
-            return;
-        }
-    };
-    if let Err(error) = connect_primary_destination(state, db, &primary).await {
-        tracing::warn!(?error, "Failed to connect the primary destination");
-    }
+/// What a key change needs of the vault: its header, and the storage that must get the new one.
+async fn header_and_storage(
+    vault: &VaultHandle,
+) -> Result<(VaultHeader, Arc<dyn CloudTransport>), IpcError> {
+    let parts = vault.run(async |vault| {
+        let header = read_current_header(&vault.header_path()?).await?;
+        Ok((header, vault.storage()))
+    });
+    parts.await?
 }
 
 // ─── IPC command handlers ────────────────────────────────────────────────────
@@ -128,13 +116,6 @@ pub async fn authenticate(
     )
     .await
     .map_err(IpcError::from)?;
-
-    if let Some(db) = state.session_manager.get_metadata_store().await {
-        try_build_and_swap_rclone_transport(&state, &db).await;
-        prepare_opened_vault(&state, &db, &vault_id).await;
-    }
-
-    *state.active_vault_id.write().await = Some(vault_id.clone());
 
     Ok(AuthResponse {
         vault_id: vault_id.clone(),
@@ -231,16 +212,6 @@ pub async fn create_vault(
         return Err(IpcError::from(err));
     }
 
-    // Before the session gets its own connection, with its own rclone.
-    drop(connection);
-
-    if let Some(db) = state.session_manager.get_metadata_store().await {
-        try_build_and_swap_rclone_transport(&state, &db).await;
-        prepare_opened_vault(&state, &db, &vault_id_str).await;
-    }
-
-    *state.active_vault_id.write().await = Some(vault_id_str.clone());
-
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 100,
         bytes_processed: 0,
@@ -264,34 +235,21 @@ pub async fn change_password(
     mut new_password: String,
     mut recovery_phrase: Option<String>,
     current_key_file_path: Option<PathBuf>,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<bool, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     let current_bytes = sanitise_password(&mut current_password);
     let new_bytes = sanitise_password(&mut new_password);
     let recovery_phrase_bytes = recovery_phrase.as_mut().map(sanitise_password);
     // A sync that started with the old header would put it back in the cloud when it is done.
-    let _sync_guard = lock_out_sync(&state)?;
+    let _sync_guard = lock_out_sync(&vault)?;
     validate_password(std::str::from_utf8(&current_bytes).unwrap_or(""))?;
     validate_password(std::str::from_utf8(&new_bytes).unwrap_or(""))?;
 
-    let (_, db_path, header_path) = {
-        let vault_id = state
-            .session_manager
-            .active_vault_id()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        resolve_vault_by_id(&vault_id)?
-    };
-    let mut header = read_current_header(&header_path).await?;
+    let (mut header, storage) = header_and_storage(&vault).await?;
 
     let vault_id_uuid = Uuid::parse_str(&header.vault_id)
         .map_err(|_| IpcError::InternalError("Vault header corrupted".into()))?;
     let vault_id_crypto = VaultId::from_uuid(vault_id_uuid);
-
-    let cloud_transport_arc = state.cloud_transport.read().await.clone();
 
     let current_key_source: Option<FileKeySource> = current_key_file_path.map(FileKeySource::new);
     let request = ChangePasswordRequest {
@@ -303,18 +261,11 @@ pub async fn change_password(
         recovery_phrase: recovery_phrase_bytes.as_ref().map(|z| &**z as &[u8]),
         argon2_params: Argon2Params::DEFAULT,
         argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-        vault_db_path: db_path.clone(),
     };
 
-    ceremony_change_password(
-        request,
-        &state.session_manager,
-        cloud_transport_arc.as_ref(),
-        &mut header,
-        &vault_id_crypto,
-    )
-    .await
-    .map_err(IpcError::from)
+    ceremony_change_password(request, &vault, &*storage, &mut header, &vault_id_crypto)
+        .await
+        .map_err(IpcError::from)
 }
 
 /// Rotate the USB key file (Tier 2 only).
@@ -328,26 +279,14 @@ pub async fn rotate_key_file(
     current_key_file_path: PathBuf,
     new_key_file_destination: PathBuf,
     mut recovery_phrase: Option<String>,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<bool, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     let password_bytes = sanitise_password(&mut current_password);
     let recovery_phrase_bytes = recovery_phrase.as_mut().map(sanitise_password);
     // A sync that started with the old header would put it back in the cloud when it is done.
-    let _sync_guard = lock_out_sync(&state)?;
+    let _sync_guard = lock_out_sync(&vault)?;
 
-    let (_, db_path, header_path) = {
-        let vault_id = state
-            .session_manager
-            .active_vault_id()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        resolve_vault_by_id(&vault_id)?
-    };
-
-    let mut header = read_current_header(&header_path).await?;
+    let (mut header, storage) = header_and_storage(&vault).await?;
 
     if header.tier != 2 {
         return Err(IpcError::InvalidInput(
@@ -360,7 +299,6 @@ pub async fn rotate_key_file(
     let vault_id_crypto = VaultId::from_uuid(vault_id_uuid);
 
     let current_key_source = FileKeySource::new(current_key_file_path);
-    let cloud_transport_arc = state.cloud_transport.read().await.clone();
 
     let new_key_file_destination = if new_key_file_destination.is_dir() {
         new_key_file_destination.join("arx-runa.key")
@@ -374,18 +312,11 @@ pub async fn rotate_key_file(
         recovery_phrase: recovery_phrase_bytes.as_ref().map(|z| &**z as &[u8]),
         argon2_params: Argon2Params::DEFAULT,
         argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-        vault_db_path: db_path.clone(),
     };
 
-    ceremony_rotate_key_file(
-        request,
-        &state.session_manager,
-        cloud_transport_arc.as_ref(),
-        &mut header,
-        &vault_id_crypto,
-    )
-    .await
-    .map_err(IpcError::from)
+    ceremony_rotate_key_file(request, &vault, &*storage, &mut header, &vault_id_crypto)
+        .await
+        .map_err(IpcError::from)
 }
 
 /// Configure a BIP-39 recovery phrase for the active vault.
@@ -396,25 +327,18 @@ pub async fn rotate_key_file(
 pub async fn setup_recovery(
     mut password: String,
     key_file_path: Option<PathBuf>,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<String, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     let password_bytes = sanitise_password(&mut password);
     // A sync that started with the old header would put it back in the cloud when it is done.
-    let _sync_guard = lock_out_sync(&state)?;
+    let _sync_guard = lock_out_sync(&vault)?;
     validate_password(std::str::from_utf8(&password_bytes).unwrap_or(""))?;
 
-    let (_, db_path, header_path) = {
-        let vault_id = state
-            .session_manager
-            .active_vault_id()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        resolve_vault_by_id(&vault_id)?
-    };
-    let mut header = read_current_header(&header_path).await?;
+    // Without a storage, there is no use for the phrase.
+    vault
+        .run(async |vault| connected_storage(vault).await.map(drop))
+        .await??;
+    let (mut header, storage) = header_and_storage(&vault).await?;
 
     let vault_id_uuid = Uuid::parse_str(&header.vault_id)
         .map_err(|_| IpcError::InternalError("Vault header corrupted".into()))?;
@@ -423,26 +347,18 @@ pub async fn setup_recovery(
     let key_source = key_file_path.map(FileKeySource::new);
     let key_source_ref: Option<&(dyn crate::auth::KeySource + Send + Sync)> =
         key_source.as_ref().map(|ks| ks as &_);
-    let cloud_transport_arc = connected_storage(&state).await?;
 
     let request = SetupRecoveryRequest {
         current_password_bytes: &password_bytes,
         current_key_source: key_source_ref,
         argon2_params: Argon2Params::DEFAULT,
         argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-        vault_db_path: db_path,
     };
 
-    ceremony_setup_recovery(
-        request,
-        &state.session_manager,
-        cloud_transport_arc.as_ref(),
-        &mut header,
-        &vault_id_crypto,
-    )
-    .await
-    .map(|phrase| phrase.to_string())
-    .map_err(IpcError::from)
+    ceremony_setup_recovery(request, &vault, &*storage, &mut header, &vault_id_crypto)
+        .await
+        .map(|phrase| phrase.to_string())
+        .map_err(IpcError::from)
 }
 
 /// Recover vault access using a BIP-39 phrase, re-keying to new credentials.
@@ -485,8 +401,6 @@ pub async fn recover_vault_with_phrase(
         .clone()
         .unwrap_or_else(|| vault_id.clone());
 
-    let cloud_transport_arc = state.cloud_transport.read().await.clone();
-
     let request = RecoverWithPhraseRequest {
         phrase: &phrase_bytes,
         vault_db_path: db_path.clone(),
@@ -510,56 +424,46 @@ pub async fn recover_vault_with_phrase(
         status: "Reconstructing keys…".into(),
     });
 
-    let recovered = ceremony_recover_with_phrase(
-        request,
-        &state.session_manager,
-        cloud_transport_arc.as_ref(),
-    )
-    .await
-    .map_err(IpcError::from)?;
+    // The vault isn't open, so it isn't connected to its storage.
+    let recovered = ceremony_recover_with_phrase(request, &state.session_manager, &NoStorage)
+        .await
+        .map_err(IpcError::from)?;
 
     let vault_id_str = recovered.vault_id.to_uuid().to_string();
 
-    if let Some(db) = state.session_manager.get_metadata_store().await {
-        try_build_and_swap_rclone_transport(&state, &db).await;
-        prepare_opened_vault(&state, &db, &vault_id_str).await;
-
-        // Deferred repair: the in-ceremony cloud uploads ran before the real
-        // rclone transport was installed, so the cloud may still hold the
-        // old-key snapshot. Now that a live transport is available, re-push the
-        // re-keyed manifest/header/blobs so files open without a manual sync.
-        // Best-effort — on failure the flag stays set and the next sync_to_cloud
-        // retries; without it a file read fails with IpcError::DataDesync.
-        let needs_repair_push = matches!(
-            db.get_meta(PENDING_POST_RECOVERY_PUSH_META_KEY).await,
-            Ok(Some(value)) if value == "1"
-        );
-        if needs_repair_push && state.cloud_transport.read().await.is_configured() {
+    // Now that the vault is open and connected, its storage can get the new keys, so files open without a manual
+    // sync. Best-effort — on failure the flag stays set and the next sync_to_cloud retries; without it a file read
+    // fails with IpcError::DataDesync.
+    if let Ok(vault) = state.session_manager.vault() {
+        let repair = vault.run(async |vault| {
+            let needs_repair_push = matches!(
+                vault.store()?.get_meta(PENDING_POST_RECOVERY_PUSH_META_KEY).await,
+                Ok(Some(value)) if value == "1"
+            );
+            if !needs_repair_push || !vault.storage().is_configured() {
+                return Ok(());
+            }
             let _ = progress_ch.try_send_if_open(ProgressUpdate {
                 percent: 90,
                 bytes_processed: 0,
                 bytes_total: 0,
                 status: "Syncing recovered vault…".into(),
             });
-            let repair_progress = |_: u32, _: u32, _: Option<&str>| {};
-            if let Err(error) = push_active_vault(
-                &state,
-                &vault_id_str,
-                &db_path,
-                &recovered.header,
-                &repair_progress,
-            )
+            push_active_vault(vault, &recovered.header, &|_, _, _| {})
+                .await
+                .map(drop)
+        });
+        if let Err(error) = repair
             .await
-            {
-                tracing::warn!(
-                    ?error,
-                    "Post-recovery repair push failed; next sync will retry"
-                );
-            }
+            .map_err(IpcError::from)
+            .and_then(|result| result)
+        {
+            tracing::warn!(
+                ?error,
+                "Post-recovery repair push failed; next sync will retry"
+            );
         }
     }
-
-    *state.active_vault_id.write().await = Some(vault_id_str.clone());
 
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 100,
@@ -612,13 +516,9 @@ pub async fn delete_vault(
 
     state.session_manager.lock().await;
 
-    state.reset_cloud_transport().await;
-
     if let Err(error) = tokio::fs::remove_dir_all(&vault_dir).await {
         tracing::warn!(?error, "Failed to remove vault directory during delete");
     }
-
-    *state.active_vault_id.write().await = None;
 
     Ok(())
 }
@@ -626,32 +526,7 @@ pub async fn delete_vault(
 /// Zero all session keys and lock the vault.
 #[tauri::command]
 pub async fn lock_session(state: State<'_, AppState>) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-
-    let vault_id = state.active_vault_id.read().await.clone();
-
-    // A small file can only be opened once it is packed, and a vault without a storage never syncs.
-    if state.session_manager.state().await == LifecycleState::Active
-        && let Err(error) = state.session_manager.pack_small_files().await
-    {
-        tracing::warn!(?error, "packing small files failed; continuing lock");
-    }
-
     state.session_manager.lock().await;
-    state.reset_cloud_transport().await;
-
-    *state.active_vault_id.write().await = None;
-    state.allowed_reveal_paths.lock().await.clear();
-
-    if let Some(ref id) = vault_id {
-        let cache_dir = vault_staging_dir(id).join("cache");
-        if let Err(error) = tokio::fs::remove_dir_all(&cache_dir).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(?error, "Failed to clear staging cache on lock");
-        }
-    }
-
     Ok(())
 }
 
@@ -709,13 +584,13 @@ async fn probe_and_read_vault_header(
     })
 }
 
-/// Persists the recovery destination, rebuilds the rclone transport, and prepares vault storage.
-async fn post_recovery_setup(
-    state: &AppState,
-    dest_session: &DestinationSession,
-    vault_id_str: &str,
-) {
-    if let Some(db) = state.session_manager.get_metadata_store().await {
+/// Saves the storage that a vault was fetched from as its own, if it has none, and connects it.
+async fn post_recovery_setup(state: &AppState, dest_session: &DestinationSession) {
+    let Ok(vault) = state.session_manager.vault() else {
+        return;
+    };
+    let setup = vault.finish(async |vault| {
+        let db = vault.store()?;
         match get_primary_destination(&db).await {
             Ok(None) => {
                 if let Err(e) = insert_destination_session(&db, dest_session).await {
@@ -724,6 +599,7 @@ async fn post_recovery_setup(
                         "Failed to persist recovery destination session into vault DB"
                     );
                 }
+                vault.connect_primary_storage().await;
             }
             Ok(Some(_)) => {}
             Err(e) => tracing::warn!(
@@ -731,8 +607,10 @@ async fn post_recovery_setup(
                 "Failed to query primary destination after cloud recovery"
             ),
         }
-        try_build_and_swap_rclone_transport(state, &db).await;
-        prepare_opened_vault(state, &db, vault_id_str).await;
+        Ok::<_, AuthenticationError>(())
+    });
+    if setup.await.is_err() {
+        tracing::warn!("the vault was locked before it was connected to its storage");
     }
 }
 
@@ -744,9 +622,7 @@ async fn open_recovered_vault(
     progress: &ProgressChannel<ProgressUpdate>,
 ) -> RecoverFromCloudResponse {
     let vault_id = recovered.vault_id.to_uuid().to_string();
-    post_recovery_setup(state, dest_session, &vault_id).await;
-
-    *state.active_vault_id.write().await = Some(vault_id.clone());
+    post_recovery_setup(state, dest_session).await;
 
     let _ = progress.try_send_if_open(ProgressUpdate {
         percent: 100,
@@ -814,21 +690,17 @@ pub async fn recover_vault_from_cloud(
     let vault_db_path = vault_db_path(&vault_header.vault_id);
     let key_source = key_file_path.map(FileKeySource::new);
 
-    let recovered = {
-        // A sync that is still running would use the same files.
-        let _sync_guard = lock_out_sync(&state)?;
-        ceremony_recover_vault(
-            RecoverVaultRequest {
-                password_bytes: &password_bytes,
-                key_source: key_source.as_ref().map(|source| source as _),
-                vault_db_path,
-                vault_header: Some(vault_header),
-            },
-            &state.session_manager,
-            &connection,
-        )
-        .await?
-    };
+    let recovered = ceremony_recover_vault(
+        RecoverVaultRequest {
+            password_bytes: &password_bytes,
+            key_source: key_source.as_ref().map(|source| source as _),
+            vault_db_path,
+            vault_header: Some(vault_header),
+        },
+        &state.session_manager,
+        &connection,
+    )
+    .await?;
 
     // Before the session gets its own connection, with its own rclone.
     drop(connection);
@@ -882,30 +754,26 @@ pub async fn recover_vault_from_cloud_with_phrase(
     vault_header.name = vault_name;
     let vault_db_path = vault_db_path(&vault_header.vault_id);
 
-    let recovered = {
-        // A sync that is still running would use the same files.
-        let _sync_guard = lock_out_sync(&state)?;
-        ceremony_recover_with_phrase(
-            RecoverWithPhraseRequest {
-                phrase: &phrase_bytes,
-                vault_db_path,
-                new_password_bytes: &new_password_bytes,
-                new_key_file_path: new_key_file_path.map(|p| {
-                    if p.is_dir() {
-                        p.join("arx-runa.key")
-                    } else {
-                        p
-                    }
-                }),
-                argon2_params: Argon2Params::DEFAULT,
-                argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-                vault_location: VaultLocation::Storage(Some(vault_header)),
-            },
-            &state.session_manager,
-            &connection,
-        )
-        .await?
-    };
+    let recovered = ceremony_recover_with_phrase(
+        RecoverWithPhraseRequest {
+            phrase: &phrase_bytes,
+            vault_db_path,
+            new_password_bytes: &new_password_bytes,
+            new_key_file_path: new_key_file_path.map(|p| {
+                if p.is_dir() {
+                    p.join("arx-runa.key")
+                } else {
+                    p
+                }
+            }),
+            argon2_params: Argon2Params::DEFAULT,
+            argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
+            vault_location: VaultLocation::Storage(Some(vault_header)),
+        },
+        &state.session_manager,
+        &connection,
+    )
+    .await?;
 
     // Before the session gets its own connection, with its own rclone.
     drop(connection);

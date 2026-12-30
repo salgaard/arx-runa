@@ -14,8 +14,6 @@
 
 use std::path::Path;
 
-use zeroize::Zeroizing;
-
 use super::folder_check::{
     ManifestContents, StoredCopy, check_folder_before_writing, replaced_salts,
 };
@@ -109,7 +107,7 @@ fn cannot_be_opened(error: &ManifestBackupSyncError) -> bool {
 pub async fn download_manifest_for_header(
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
-    manifest_key: &[u8; 32],
+    manifest_key: &ManifestKey,
     vault_id: &VaultId,
     argon2_salt: &str,
     destination_db_path: &Path,
@@ -175,7 +173,7 @@ pub(crate) async fn download_manifest_to_pull(
     stored_copy: &StoredCopy,
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
-    manifest_key: &[u8; 32],
+    manifest_key: &ManifestKey,
     vault_id: &VaultId,
     argon2_salt: &str,
     destination_db_path: &Path,
@@ -219,10 +217,6 @@ pub(crate) struct VaultToSend<'a> {
 }
 
 impl VaultToSend<'_> {
-    fn manifest_key_bytes(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.manifest_key.with_exposed(|bytes| *bytes))
-    }
-
     /// Sends the usual manifest, and returns its checksum.
     pub(crate) async fn send_manifest(
         &self,
@@ -231,7 +225,7 @@ impl VaultToSend<'_> {
         upload_manifest_backup(
             self.vault_db_path,
             self.sqlcipher_key,
-            &self.manifest_key_bytes(),
+            self.manifest_key,
             self.vault_id,
             cloud_transport,
             self.staging_dir,
@@ -247,7 +241,7 @@ impl VaultToSend<'_> {
             &next_manifest_path(&self.vault_header.argon2_salt),
             self.vault_db_path,
             self.sqlcipher_key,
-            &self.manifest_key_bytes(),
+            self.manifest_key,
             self.vault_id,
             cloud_transport,
             self.staging_dir,

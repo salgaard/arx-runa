@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::memory::MemoryLockError;
+
 /// Errors produced by the crypto module.
 ///
 /// Variants are introduced in Phase 1.1 so later phases can consume a stable
@@ -32,6 +34,10 @@ pub enum CryptoError {
     /// HKDF-SHA256 key derivation failed.
     #[error("key derivation failed")]
     KeyDerivationFailed,
+
+    /// The memory for a key can't be locked.
+    #[error(transparent)]
+    MemoryLockFailed(#[from] MemoryLockError),
 
     /// BLAKE3 checksum verification failed for the encrypted blob.
     #[error("checksum mismatch: blob has been tampered with or corrupted")]

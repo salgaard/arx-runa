@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use bip39::{Language, Mnemonic};
 use rand::Rng;
 use zeroize::Zeroizing;
@@ -9,9 +7,9 @@ use super::types::SetupRecoveryRequest;
 use crate::auth::TransportProvider;
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::derive_master_key_into;
-use crate::auth::session::{SessionKeys, SessionManager};
+use crate::auth::session::{SessionKeys, VaultHandle};
 use crate::auth::{local_header, staging};
-use crate::crypto::{FileId, SqlcipherKey, VaultId, wrap_master_key_for_recovery};
+use crate::crypto::{FileId, VaultId, wrap_master_key_for_recovery};
 use crate::storage::cloud::upload_vault_header;
 use crate::storage::cloud::vault_header::{RecoverySlot, VaultHeader};
 
@@ -29,121 +27,121 @@ use super::VAULT_HEADER_BLOB_NAME;
 /// the slot, the phrase would never work.
 pub async fn setup_recovery(
     request: SetupRecoveryRequest<'_>,
-    session_manager: &SessionManager,
+    vault: &VaultHandle,
     cloud_transport: &dyn TransportProvider,
     vault_header: &mut VaultHeader,
     vault_id: &VaultId,
 ) -> Result<Zeroizing<String>, AuthenticationError> {
-    let _operation_guard = session_manager.begin_operation()?;
+    // Everything that uses the keys is in `run`, so that a lock waits until they are gone.
+    let preparation = vault.run(async |vault| {
+        let stored_copy = check_storage_folder(cloud_transport, vault, vault_header).await?;
+        // Only the header is sent here. It must fit the manifest backup that is already in the cloud.
+        if stored_copy.is_some_and(|stored_copy| !stored_copy.fits_current_keys()) {
+            return Err(AuthenticationError::SyncNeeded);
+        }
 
-    if session_manager.state().await != crate::auth::LifecycleState::Active {
-        return Err(AuthenticationError::SessionNotActive);
-    }
-    let stored_copy = check_storage_folder(cloud_transport, session_manager, vault_header).await?;
-    // Only the header is sent here. It must fit the manifest backup that is already in the cloud.
-    if stored_copy.is_some_and(|stored_copy| !stored_copy.fits_current_keys()) {
-        return Err(AuthenticationError::SyncNeeded);
-    }
+        let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
+        let current_params = argon2_parameters_from_json(&vault_header.argon2_params);
 
-    let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
-    let current_params = argon2_parameters_from_json(&vault_header.argon2_params);
+        let current_key_file_bytes: Option<Zeroizing<[u8; 32]>> =
+            match (vault_header.tier, request.current_key_source) {
+                (1, _) => None,
+                (2, Some(source)) => {
+                    let bytes = source
+                        .read_key()
+                        .map_err(|_| AuthenticationError::InvalidCredentials)?;
+                    let mut buffer: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+                    buffer.copy_from_slice(bytes.as_slice());
+                    Some(buffer)
+                }
+                _ => return Err(AuthenticationError::InvalidCredentials),
+            };
 
-    let current_key_file_bytes: Option<Zeroizing<[u8; 32]>> =
-        match (vault_header.tier, request.current_key_source) {
-            (1, _) => None,
-            (2, Some(source)) => {
-                let bytes = source
-                    .read_key()
-                    .map_err(|_| AuthenticationError::InvalidCredentials)?;
-                let mut buffer: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-                buffer.copy_from_slice(bytes.as_slice());
-                Some(buffer)
-            }
-            _ => return Err(AuthenticationError::InvalidCredentials),
+        let mut master_key: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+        derive_master_key_into(
+            request.current_password_bytes,
+            current_key_file_bytes.as_deref(),
+            &current_salt,
+            &current_params,
+            &mut master_key,
+        )?;
+        let fresh_session_keys = SessionKeys::from_master_key_bytes(&master_key)?;
+        vault.hold_back_lock_for(&fresh_session_keys);
+        verify_credentials_via_identity_row(
+            vault.database_path(),
+            fresh_session_keys.sqlcipher_key.share(),
+            fresh_session_keys.key_encryption_key.share(),
+            FileId::new(*vault_id.as_bytes()),
+        )
+        .await?;
+        drop(fresh_session_keys);
+
+        let mut entropy: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(entropy.as_mut_slice());
+        let mnemonic = Mnemonic::from_entropy_in(Language::English, entropy.as_slice())
+            .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
+        let phrase_string = canonicalize_phrase(&mnemonic);
+        drop(entropy);
+
+        let mut recovery_salt: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(recovery_salt.as_mut_slice());
+        let mut recovery_key_bytes: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+        derive_recovery_key_into(
+            phrase_string.as_bytes(),
+            &recovery_salt,
+            &current_params,
+            &mut recovery_key_bytes,
+        )?;
+        let recovery_key = recovery_key_from_array(&recovery_key_bytes);
+        drop(recovery_key_bytes);
+
+        let master_key_typed = master_key_from_array(&master_key);
+        let wrapped = wrap_master_key_for_recovery(&master_key_typed, &recovery_key, vault_id)
+            .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
+        drop(master_key_typed);
+        drop(recovery_key);
+        drop(master_key);
+        drop(current_key_file_bytes);
+
+        let slot = RecoverySlot {
+            method: "bip39".into(),
+            argon2_salt: encode_base64(recovery_salt.as_slice()),
+            argon2_params: argon2_parameters_to_json(&current_params),
+            wrapped_master_key: encode_base64(wrapped.as_bytes()),
         };
+        let mut new_header = vault_header.clone();
+        new_header.recovery_slots.push(slot);
+        Ok::<_, AuthenticationError>((new_header, phrase_string))
+    });
+    let (new_header, phrase_string) = preparation.await??;
 
-    let mut master_key: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-    derive_master_key_into(
-        request.current_password_bytes,
-        current_key_file_bytes.as_deref(),
-        &current_salt,
-        &current_params,
-        &mut master_key,
-    )?;
-    let fresh_session_keys = SessionKeys::from_master_key_bytes(&master_key)?;
-    let verify_sqlcipher_key = SqlcipherKey::from_slice(fresh_session_keys.sqlcipher_key.expose());
-    let verify_kek = key_encryption_key_from_array(fresh_session_keys.key_encryption_key.expose());
-    verify_credentials_via_identity_row(
-        &request.vault_db_path,
-        verify_sqlcipher_key,
-        verify_kek,
-        FileId::new(*vault_id.as_bytes()),
-    )
-    .await?;
-    drop(fresh_session_keys);
-
-    let mut entropy: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-    rand::rng().fill_bytes(entropy.as_mut_slice());
-    let mnemonic = Mnemonic::from_entropy_in(Language::English, entropy.as_slice())
-        .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
-    let phrase_string = canonicalize_phrase(&mnemonic);
-    drop(entropy);
-
-    let mut recovery_salt: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-    rand::rng().fill_bytes(recovery_salt.as_mut_slice());
-    let mut recovery_key_bytes: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-    derive_recovery_key_into(
-        phrase_string.as_bytes(),
-        &recovery_salt,
-        &current_params,
-        &mut recovery_key_bytes,
-    )?;
-    let recovery_key = recovery_key_from_array(&recovery_key_bytes);
-    drop(recovery_key_bytes);
-
-    let master_key_typed = master_key_from_array(&master_key);
-    let wrapped = wrap_master_key_for_recovery(&master_key_typed, &recovery_key, vault_id)
-        .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
-    drop(master_key_typed);
-    drop(recovery_key);
-    drop(master_key);
-    drop(current_key_file_bytes);
-
-    let slot = RecoverySlot {
-        method: "bip39".into(),
-        argon2_salt: encode_base64(recovery_salt.as_slice()),
-        argon2_params: argon2_parameters_to_json(&current_params),
-        wrapped_master_key: encode_base64(wrapped.as_bytes()),
-    };
-    vault_header.recovery_slots.push(slot);
-
-    if let Err(error) = save_new_slot(vault_header, &request.vault_db_path, cloud_transport).await {
-        vault_header.recovery_slots.pop();
-        return Err(error);
-    }
-    session_manager
-        .update_open_vault((&*vault_header).into())
-        .await;
-
-    drop(recovery_salt);
+    save_new_slot(vault, &new_header, cloud_transport).await?;
+    *vault_header = new_header;
     Ok(phrase_string)
 }
 
 /// Saves the header with the new slot in the cloud, and then on this computer.
 ///
-/// If the second step fails, the cloud has a slot that nobody knows the phrase for. That does no
-/// harm, and the next sync removes it.
+/// If the second step fails, or a lock comes before it, the cloud has a slot that nobody knows the phrase for. That
+/// does no harm, and the next sync removes it.
 async fn save_new_slot(
-    vault_header: &VaultHeader,
-    vault_db_path: &Path,
+    vault: &VaultHandle,
+    new_header: &VaultHeader,
     cloud_transport: &dyn TransportProvider,
 ) -> Result<(), AuthenticationError> {
-    let staging_dir = staging::staging_directory().await?;
-    upload_vault_header(vault_header, cloud_transport, &staging_dir)
-        .await
-        .map_err(map_vault_header_sync_error)?;
-    let header_path = local_header::header_path_for(vault_db_path)?;
-    local_header::replace_header(&header_path, vault_header).await
+    let upload = vault.run(async |_| {
+        let staging_dir = staging::staging_directory().await?;
+        upload_vault_header(new_header, cloud_transport, &staging_dir)
+            .await
+            .map_err(map_vault_header_sync_error)
+    });
+    upload.await??;
+    let save = vault.finish(async |vault| {
+        local_header::replace_header(&vault.header_path()?, new_header).await?;
+        vault.update_description(new_header.into());
+        Ok(())
+    });
+    save.await?
 }
 
 #[cfg(test)]
@@ -200,11 +198,10 @@ mod tests {
             current_key_source: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let result = setup_recovery(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -224,11 +221,10 @@ mod tests {
             current_key_source: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let result = setup_recovery(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -283,11 +279,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::MigrateToRequested,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         change_password(
             migrate_request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -304,11 +299,10 @@ mod tests {
             current_key_source: None,
             argon2_params: crate::auth::Argon2Params::DEFAULT,
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         setup_recovery(
             setup_request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,

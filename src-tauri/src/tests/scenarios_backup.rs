@@ -107,9 +107,10 @@ impl FileSystemMonitor {
 async fn test_backup_encrypt_decrypt_round_trip_bytes_identical() {
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open with derived sqlcipher key");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open with derived sqlcipher key");
     let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
     let staging_dir = temp_dir();
 
@@ -190,9 +191,10 @@ async fn test_backup_encrypt_decrypt_round_trip_bytes_identical() {
 async fn test_no_plaintext_file_in_staging_after_upload_and_download_to_memory() {
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
     let staging_dir = temp_dir();
 
@@ -244,9 +246,10 @@ async fn test_no_plaintext_file_in_staging_after_upload_and_download_to_memory()
 async fn test_atomic_temp_file_not_left_on_decrypt_error() {
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
     let staging_dir = temp_dir();
 
@@ -329,9 +332,10 @@ async fn test_atomic_temp_file_not_left_on_decrypt_error() {
 async fn test_download_to_memory_leaves_no_os_temp_files() {
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
     let staging_dir = temp_dir();
 
@@ -378,9 +382,10 @@ async fn test_download_to_memory_leaves_no_os_temp_files() {
 async fn upload_and_download_photo(name: &str, photo: &[u8]) -> Vec<u8> {
     let vault = create_tier_one_vault().await;
     let derived = derive_vault_keys_tier_one(&vault);
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
     let staging_dir = temp_dir();
     let source_temp = temp_dir();
@@ -530,9 +535,10 @@ mod sync_to_destination_tests {
         let derived = derive_vault_keys_tier_one(&vault);
         let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
         let manifest_key = ManifestKey::from_bytes(derived.manifest_key);
-        let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-            .await
-            .expect("store must open");
+        let store =
+            SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+                .await
+                .expect("store must open");
         let staging = temp_dir();
         ensure_staging_directory(staging.path()).await.unwrap();
         Ctx {

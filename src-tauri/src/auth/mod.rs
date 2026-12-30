@@ -32,9 +32,7 @@ pub use error::{AuthenticationError, KeySourceError};
 pub use kdf::Argon2Params;
 pub use key_source::{FileKeySource, KeySource};
 pub use path_hint::{KeyHintStore, VaultHint};
-pub use session::{
-    LifecycleState, OpenVault, OperationGuard, SessionEvent, SessionManager, UnlockMethods,
-};
+pub use session::{LifecycleState, SessionEvent, SessionManager, UnlockMethods, VaultDescription};
 pub use transport_provider::TransportProvider;
 pub use types::{AuthUser, AuthUserStore};
 

@@ -6,26 +6,27 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rusqlite::OptionalExtension;
 use tauri::State;
 use tauri::ipc::Channel;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::auth::session::{OpenVault, VaultHandle};
 use crate::crypto::{FileId, WrappedFileKey, unwrap_file_key};
+
 use crate::sharing::{
-    Contact, ContactId, DisplayName, ReceiptKind, ReceivedFiles, SharingStore, X25519PublicKey,
-    export_public_key_bytes, import_share_package, public_key_qr_string, read_receipt,
-    remove_share_login, send_receipt,
+    Contact, ContactId, DisplayName, ReceiptKind, ReceivedFiles, ReceivedShare, SharingStore,
+    X25519PublicKey, export_public_key_bytes, import_share_package, public_key_qr_string,
+    read_receipt, remove_share_login, send_receipt,
 };
 use crate::storage::cloud::connection::Connector;
-use crate::storage::{MetadataStore, StorageError};
+use crate::storage::{SqlCipherMetadataStore, StorageError};
 use crate::ui::commands_common::{
-    ProgressChannel, connector, extract_kek, require_active_session, unix_ts_to_iso8601,
+    ProgressChannel, connected_storage, require_active_session, unix_ts_to_iso8601,
 };
 use crate::ui::error::IpcError;
-use crate::ui::file_commands::detect_mime_type;
+use crate::ui::file_commands::content_for_window;
 use crate::ui::shell_commands::strip_unc_prefix;
 use crate::ui::state::AppState;
 use crate::ui::types::{
@@ -33,17 +34,14 @@ use crate::ui::types::{
     ReceivedShareEntry, ShareEntry, ShareResponse,
 };
 use crate::ui::validation::validate_file_id;
-use crate::ui::vault_paths::vault_staging_dir;
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
 
 /// Returns what connects to the clouds of people who have shared a file. `None` before the window is there, as in
 /// tests: their shares are in the vault's own cloud.
-async fn sender_connector(state: &AppState) -> Result<Option<Connector>, IpcError> {
-    match state.app_handle.get() {
-        Some(_) => connector(state).await.map(Some),
-        None => Ok(None),
-    }
+fn sender_connector(state: &AppState, vault: &OpenVault) -> Option<Connector> {
+    let has_window = state.app_handle.get().is_some();
+    has_window.then(|| vault.connector().clone())
 }
 
 /// Returns the current Unix timestamp in seconds since the epoch.
@@ -60,11 +58,11 @@ fn now_unix_seconds() -> i64 {
 /// pull without requiring the sender to take manual action. Errors are logged
 /// rather than propagated so a sweep failure cannot abort an otherwise-
 /// successful pull.
-pub(crate) async fn sweep_expired_shares(state: &AppState) {
+pub(crate) async fn sweep_expired_shares(vault: &OpenVault) {
     let now = now_unix_seconds();
-    let transport = state.cloud_transport.read().await.clone();
+    let transport = vault.storage();
 
-    let Some(db_store) = state.session_manager.get_metadata_store().await else {
+    let Ok(db_store) = vault.store() else {
         return;
     };
     let db = &*db_store;
@@ -114,22 +112,15 @@ pub(crate) async fn sweep_expired_shares(state: &AppState) {
 #[tauri::command]
 pub async fn export_public_key(
     destination_path: PathBuf,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
-
-    let public_key = (db as &dyn SharingStore)
-        .get_own_public_key()
-        .await
-        .map_err(IpcError::from)?;
+    // The file can be on a drive that doesn't answer, so nothing of the vault is used while it is written.
+    let public_key = vault.run(async |vault| {
+        let store = vault.store()?;
+        let public_key = (&*store as &dyn SharingStore).get_own_public_key().await?;
+        Ok::<_, IpcError>(public_key)
+    });
+    let public_key = public_key.await??;
 
     // export_public_key_bytes returns the raw 32 bytes. Never log them.
     let key_bytes = export_public_key_bytes(&public_key);
@@ -279,11 +270,8 @@ pub async fn share_file(
     file_id: String,
     contact_id: String,
     expiration_days: Option<u32>,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<ShareResponse, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     validate_file_id(&file_id)?;
     if contact_id.is_empty() {
         return Err(IpcError::InvalidInput(
@@ -298,52 +286,57 @@ pub async fn share_file(
     let contact_domain_id = ContactId::from_uuid(contact_uuid);
 
     let expires_at = expiration_days.map(|days| now_unix_seconds() + (days as i64 * 86400));
-    let kek = extract_kek(&state).await?;
-
-    let vault_id = state
-        .active_vault_id
-        .read()
-        .await
-        .clone()
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let staging_dir = vault_staging_dir(&vault_id);
-
-    let transport = state.cloud_transport.read().await.clone();
-
-    let (output, contact_email) = {
-        let db_store = state
-            .session_manager
-            .get_metadata_store()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        let db = &*db_store;
-
-        let contact = (db as &dyn SharingStore)
+    let preparation = vault.run(async |vault| {
+        let store = vault.store()?;
+        let contact = (&*store as &dyn SharingStore)
             .get_contact(contact_domain_id)
-            .await
-            .map_err(IpcError::from)?;
-
-        let email = contact.email.clone();
-
-        let output = crate::sharing::cloud::create_share(
+            .await?;
+        let storage = connected_storage(vault).await?;
+        let new_share = crate::sharing::cloud::prepare_share(
             crate::sharing::cloud::CreateShareRequest {
                 file_id: file_uuid,
                 contact_id: contact_domain_id,
                 expires_at,
                 now_unix_seconds: now_unix_seconds(),
             },
-            db as &dyn MetadataStore,
-            db as &dyn SharingStore,
-            &*transport,
-            &kek,
-            &staging_dir,
+            &*store,
+            &*store,
+            &*storage,
+            &vault.keys().key_encryption_key,
+            vault.staging_directory(),
+            Some(&|_, _| vault.note_activity()),
         )
-        .await
-        .map_err(IpcError::from)?;
+        .await?;
+        Ok::<_, IpcError>((contact, new_share))
+    });
+    let (contact, new_share) = preparation.await??;
 
-        (output, email)
-    };
+    // Together, so that a lock can't leave a share in the list without a package that the user can send.
+    let saving = vault.finish(async |vault| {
+        let share_id = new_share.share_id().to_owned();
+        let package_path = save_package(&share_id, &new_share.wire_bytes).await?;
+        let key_encryption_key = &vault.keys().key_encryption_key;
+        if let Err(error) = new_share.save(&*vault.store()?, key_encryption_key).await {
+            let _ = tokio::fs::remove_file(&package_path).await;
+            return Err(error.into());
+        }
 
+        // Register the package path so reveal_in_explorer and compose_email_with_attachment
+        // can access it this session. The shares directory is in the app's own data directory, which
+        // differs from Tauri's `app_data_dir()` (productName vs "arx-runa"), so the path
+        // won't pass the `starts_with(app_data)` check and must be explicitly allowed.
+        allow_to_show(vault, &package_path).await;
+        Ok::<_, IpcError>(ShareResponse {
+            share_id,
+            package_path: package_path.to_str().unwrap_or_default().to_owned(),
+            contact_email: contact.email,
+        })
+    });
+    saving.await?
+}
+
+/// Saves the package of a share where the user can find it, and returns its path.
+async fn save_package(share_id: &str, package: &[u8]) -> Result<PathBuf, IpcError> {
     let shares_dir = crate::platform::application_directories::data_directory()
         .ok_or_else(|| IpcError::InternalError("Cannot determine data directory".into()))?
         .join("shares");
@@ -352,33 +345,19 @@ pub async fn share_file(
         .map_err(|_| IpcError::InternalError("Cannot create shares directory".into()))?;
 
     // Use share_id (not file_id) to prevent overwriting a previous share of the same file.
-    let package_path = shares_dir.join(format!("{}.arxshare", output.share_id));
-    tokio::fs::write(&package_path, &output.wire_bytes)
+    let package_path = shares_dir.join(format!("{share_id}.arxshare"));
+    tokio::fs::write(&package_path, package)
         .await
         .map_err(|_| IpcError::InternalError("Cannot write share package".into()))?;
+    Ok(package_path)
+}
 
-    // Register the package path so reveal_in_explorer and compose_email_with_attachment
-    // can access it this session. The shares directory is in the app's own data directory, which
-    // differs from Tauri's `app_data_dir()` (productName vs "arx-runa"), so the path
-    // won't pass the `starts_with(app_data)` check and must be explicitly allowed.
-    match package_path.canonicalize() {
-        Ok(canonical) => {
-            state
-                .allowed_reveal_paths
-                .lock()
-                .await
-                .insert(strip_unc_prefix(canonical));
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to register share package path for reveal");
-        }
+/// Lets the user show `file` in the file manager until the vault is locked.
+async fn allow_to_show(vault: &OpenVault, file: &std::path::Path) {
+    match tokio::fs::canonicalize(file).await {
+        Ok(canonical) => vault.allow_to_show(strip_unc_prefix(canonical)),
+        Err(e) => tracing::warn!(error = %e, "failed to register a path for reveal"),
     }
-
-    Ok(ShareResponse {
-        share_id: output.share_id,
-        package_path: package_path.to_str().unwrap_or_default().to_owned(),
-        contact_email,
-    })
 }
 
 /// Import a received share package.
@@ -396,136 +375,131 @@ pub async fn share_file(
 #[tauri::command]
 pub async fn import_share(
     share_package_path: PathBuf,
+    vault: VaultHandle,
     state: State<'_, AppState>,
 ) -> Result<ImportShareResponse, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     let wire_bytes = tokio::fs::read(&share_package_path)
         .await
         .map_err(|_| IpcError::InvalidInput("Failed to read share package file".into()))?;
 
-    let kek = extract_kek(&state).await?;
+    let import = vault.finish(async |vault| import_package(vault, &wire_bytes).await);
+    let (imported, receipt) = import.await??;
+    if let Some(receipt) = receipt {
+        receipt.send(&vault, &state, ReceiptKind::Imported).await;
+    }
+    Ok(imported)
+}
 
-    let vault_id = state
-        .active_vault_id
-        .read()
-        .await
-        .clone()
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let staging_dir = vault_staging_dir(&vault_id);
+/// What a receipt for the sender of a share needs.
+struct Receipt {
+    share_id: String,
+    sender_public_key: X25519PublicKey,
+    cloud_endpoint: serde_json::Value,
+}
 
-    let connector = sender_connector(&state).await?;
-
-    // Scope the DB lock: import, look up sender name, then release before async upload.
-    let (share_id, file_name, sender_name, import_receipt_ctx) = {
-        let db_store = state
-            .session_manager
-            .get_metadata_store()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        let db = &*db_store;
-
-        // Retrieve the wrapped X25519 private key from the vault identity row.
-        let wrapped_blob: Vec<u8> = db
-            .with_connection_blocking(|conn| {
-                conn.query_row(
-                    "SELECT wrapped_private_key FROM vault_identity WHERE id = 1",
-                    [],
-                    |row| row.get::<_, Vec<u8>>(0),
-                )
-                .optional()
-                .map_err(StorageError::from_rusqlite)
-            })
-            .await
-            .map_err(|_| IpcError::InternalError("Vault identity query failed".into()))?
-            .ok_or_else(|| IpcError::InternalError("Vault identity row missing".into()))?;
-
-        let wrapped_array: [u8; 72] = wrapped_blob
-            .try_into()
-            .map_err(|_| IpcError::InternalError("Vault identity key blob corrupted".into()))?;
-
-        let vault_uuid_for_identity = Uuid::parse_str(&vault_id)
-            .map_err(|_| IpcError::InternalError("Invalid vault ID".into()))?;
-        let wrapped_key = WrappedFileKey::new(wrapped_array);
-        let private_key_secret = unwrap_file_key(
-            &wrapped_key,
-            &FileId::from_uuid(vault_uuid_for_identity),
-            &kek,
-        )
-        .map_err(|_| IpcError::AuthenticationFailed("Vault identity key unwrap failed".into()))?;
-
-        let private_key_bytes: Zeroizing<[u8; 32]> =
-            Zeroizing::new(private_key_secret.with_exposed(|bytes| *bytes));
-
-        let now = now_unix_seconds();
-
-        let received_share = import_share_package(
-            &wire_bytes,
-            &private_key_bytes,
-            &kek,
-            db as &dyn SharingStore,
-            now,
-        )
-        .await
-        .map_err(IpcError::from)?;
-
-        let sender_name = if let Some(contact_id) = received_share.sender_contact_id {
-            (db as &dyn SharingStore)
-                .get_contact(contact_id)
-                .await
-                .ok()
-                .map(|c| c.display_name.as_str().to_owned())
-        } else {
-            None
-        };
-
-        // Capture receipt context before the DB lock is released.
-        let import_receipt_ctx: Option<(
-            crate::sharing::X25519PublicKey,
-            serde_json::Value,
-            String,
-        )> = if received_share
-            .cloud_endpoint
-            .get("receipt_requested")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            Some((
-                received_share.sender_public_key,
-                received_share.cloud_endpoint.clone(),
-                received_share.share_id.to_string(),
-            ))
-        } else {
-            None
-        };
-
-        (
-            received_share.share_id.to_string(),
-            received_share.file_name,
-            sender_name,
-            import_receipt_ctx,
-        )
-    };
-
-    // Best-effort: write an import receipt blob sealed with the sender's public key.
-    if let Some((sender_pub_key, cloud_endpoint, receipt_share_id)) = import_receipt_ctx {
-        write_receipt_blob(
-            &receipt_share_id,
-            &sender_pub_key,
-            &cloud_endpoint,
-            &staging_dir,
-            connector.as_ref(),
-            ReceiptKind::Imported,
-        )
-        .await;
+impl Receipt {
+    /// Returns `None` if the sender hasn't asked for one.
+    fn for_share(share: &ReceivedShare) -> Option<Self> {
+        let is_requested = share.cloud_endpoint.get("receipt_requested")?.as_bool()?;
+        is_requested.then(|| Self {
+            share_id: share.share_id.to_string(),
+            sender_public_key: share.sender_public_key,
+            cloud_endpoint: share.cloud_endpoint.clone(),
+        })
     }
 
-    Ok(ImportShareResponse {
-        share_id,
-        file_name,
+    /// Sends the receipt. It is on its own, because a lock can stop it, and what it is about is done already. The share
+    /// works without it, so a failure is only logged.
+    async fn send(self, vault: &VaultHandle, state: &AppState, kind: ReceiptKind) {
+        let sending = vault.run(async |vault| {
+            write_receipt_blob(
+                &self.share_id,
+                &self.sender_public_key,
+                &self.cloud_endpoint,
+                vault.staging_directory(),
+                sender_connector(state, vault).as_ref(),
+                kind,
+            )
+            .await;
+        });
+        if sending.await.is_err() {
+            tracing::warn!("a lock has stopped a receipt");
+        }
+    }
+}
+
+/// Saves a share that somebody else has sent, and returns the receipt that the sender wants.
+async fn import_package(
+    vault: &OpenVault,
+    wire_bytes: &[u8],
+) -> Result<(ImportShareResponse, Option<Receipt>), IpcError> {
+    let keys = vault.keys();
+    let kek = &keys.key_encryption_key;
+
+    let db_store = vault.store()?;
+    let db = &*db_store;
+
+    // Retrieve the wrapped X25519 private key from the vault identity row.
+    let wrapped_blob: Vec<u8> = db
+        .with_connection_blocking(|conn| {
+            conn.query_row(
+                "SELECT wrapped_private_key FROM vault_identity WHERE id = 1",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(StorageError::from_rusqlite)
+        })
+        .await
+        .map_err(|_| IpcError::InternalError("Vault identity query failed".into()))?
+        .ok_or_else(|| IpcError::InternalError("Vault identity row missing".into()))?;
+
+    let wrapped_array: [u8; 72] = wrapped_blob
+        .try_into()
+        .map_err(|_| IpcError::InternalError("Vault identity key blob corrupted".into()))?;
+
+    let vault_uuid_for_identity = Uuid::parse_str(vault.id())
+        .map_err(|_| IpcError::InternalError("Invalid vault ID".into()))?;
+    let wrapped_key = WrappedFileKey::new(wrapped_array);
+    let private_key_secret = unwrap_file_key(
+        &wrapped_key,
+        &FileId::from_uuid(vault_uuid_for_identity),
+        kek,
+    )
+    .map_err(|_| IpcError::AuthenticationFailed("Vault identity key unwrap failed".into()))?;
+
+    let private_key_bytes: Zeroizing<[u8; 32]> =
+        Zeroizing::new(private_key_secret.with_exposed(|bytes| *bytes));
+
+    let now = now_unix_seconds();
+
+    let received_share = import_share_package(
+        wire_bytes,
+        &private_key_bytes,
+        kek,
+        db as &dyn SharingStore,
+        now,
+    )
+    .await
+    .map_err(IpcError::from)?;
+
+    let sender_name = if let Some(contact_id) = received_share.sender_contact_id {
+        (db as &dyn SharingStore)
+            .get_contact(contact_id)
+            .await
+            .ok()
+            .map(|c| c.display_name.as_str().to_owned())
+    } else {
+        None
+    };
+
+    let receipt = Receipt::for_share(&received_share);
+    let imported = ImportShareResponse {
+        share_id: received_share.share_id.to_string(),
+        file_name: received_share.file_name,
         sender_name,
-    })
+    };
+    Ok((imported, receipt))
 }
 
 /// Revoke a previously shared file.
@@ -533,56 +507,32 @@ pub async fn import_share(
 /// Deletes the per-recipient cloud blobs (if this is the last active share for
 /// the file) and marks the share row as revoked. Retryable on partial failure.
 #[tauri::command]
-pub async fn revoke_share(share_id: String, state: State<'_, AppState>) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
+pub async fn revoke_share(share_id: String, vault: VaultHandle) -> Result<(), IpcError> {
     if share_id.is_empty() {
         return Err(IpcError::InvalidInput("Share ID must not be empty".into()));
     }
 
-    let now = now_unix_seconds();
+    let revocation = vault.run(async |vault| {
+        let store = vault.store()?;
+        let sharing = &*store as &dyn SharingStore;
+        let share = sharing.get_share(&share_id).await?;
 
-    // Clone the Arc before acquiring the database lock to avoid holding two guards.
-    let transport = state.cloud_transport.read().await.clone();
-
-    let (download_key_id, download_folder_id) = {
-        let db_store = state
-            .session_manager
-            .get_metadata_store()
-            .await
-            .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-        let db = &*db_store;
-        let sharing = db as &dyn SharingStore;
-        sharing
-            .get_share(&share_id)
-            .await
-            .ok()
-            .map(|s| (s.download_key_id, s.download_folder_id))
-            .unwrap_or((None, None))
-    };
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
-
-    // Use the fully qualified path to avoid shadowing this command function.
-    crate::sharing::revoke_share(&share_id, now, db as &dyn SharingStore, &*transport)
-        .await
-        .map_err(IpcError::from)?;
-
-    if let Some(login_id) = download_key_id {
-        let connector = connector(&state).await?;
-        let folder_id = download_folder_id.as_deref();
-        if let Err(error) = remove_share_login(db, &connector, &login_id, folder_id).await {
-            tracing::warn!(%error, "the login of a revoked share could not be removed");
+        // Before the share is marked as revoked: a lock can come in between, and then the user must see that there is
+        // something left to do.
+        if let Some(login_id) = share.download_key_id.filter(|_| share.revoked_at.is_none()) {
+            let folder_id = share.download_folder_id.as_deref();
+            let connector = vault.connector();
+            if let Err(error) = remove_share_login(&store, connector, &login_id, folder_id).await {
+                tracing::warn!(%error, "the login of a revoked share could not be removed");
+            }
         }
-    }
 
-    Ok(())
+        // Use the fully qualified path to avoid shadowing this command function.
+        crate::sharing::revoke_share(&share_id, now_unix_seconds(), sharing, &*vault.storage())
+            .await
+            .map_err(IpcError::from)
+    });
+    revocation.await?
 }
 
 /// Row type returned by the `list_shares` SQL query.
@@ -614,8 +564,10 @@ pub async fn list_shares(state: State<'_, AppState>) -> Result<Vec<ShareEntry>, 
         .get_metadata_store()
         .await
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
+    shares_in(&db_store).await
+}
 
+async fn shares_in(db: &SqlCipherMetadataStore) -> Result<Vec<ShareEntry>, IpcError> {
     // SharingStore trait has no list_all_shares; query directly with a JOIN.
     let rows: Vec<ShareRow> = db
         .with_connection_blocking(|conn| {
@@ -738,11 +690,9 @@ pub async fn download_received_share(
     share_id: String,
     destination_path: String,
     progress: Channel<ProgressUpdate>,
+    vault: VaultHandle,
     state: State<'_, AppState>,
 ) -> Result<DownloadReceivedShareResponse, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     let progress_ch = ProgressChannel::new(progress);
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 0,
@@ -751,66 +701,41 @@ pub async fn download_received_share(
         status: "Preparing download…".into(),
     });
 
-    let vault_id = state
-        .active_vault_id
-        .read()
-        .await
-        .clone()
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let staging_dir = vault_staging_dir(&vault_id);
-    let kek = extract_kek(&state).await?;
-    let transport = state.cloud_transport.read().await.clone();
+    let download = vault.run(async |vault| {
+        let destination = std::path::Path::new(&destination_path);
+        let received_files = ReceivedFiles {
+            sharing_store: vault.store()?,
+            cloud: &*vault.storage(),
+            key_encryption_key: &vault.keys().key_encryption_key,
+            staging_directory: vault.staging_directory(),
+            connector: sender_connector(&state, vault),
+        };
+        let share = received_files
+            .save(
+                &share_id,
+                now_unix_seconds(),
+                destination,
+                || {
+                    let _ = progress_ch.try_send_if_open(ProgressUpdate {
+                        percent: 70,
+                        bytes_processed: 0,
+                        bytes_total: 0,
+                        status: "Decrypting file…".into(),
+                    });
+                },
+                &|_, _| vault.note_activity(),
+            )
+            .await?;
+        allow_to_show(vault, destination).await;
 
-    let connector = sender_connector(&state).await?;
+        Ok::<_, IpcError>(share)
+    });
+    let share = download.await??;
 
-    let destination = std::path::Path::new(&destination_path);
-    let store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let received_files = ReceivedFiles {
-        sharing_store: store,
-        cloud: &*transport,
-        key_encryption_key: &kek,
-        staging_directory: &staging_dir,
-        connector: connector.clone(),
-    };
-    let share = received_files
-        .save(&share_id, now_unix_seconds(), destination, || {
-            let _ = progress_ch.try_send_if_open(ProgressUpdate {
-                percent: 70,
-                bytes_processed: 0,
-                bytes_total: 0,
-                status: "Decrypting file…".into(),
-            });
-        })
-        .await?;
-
-    // Register the destination so reveal_in_explorer can open it this session.
-    match destination.canonicalize() {
-        Ok(canonical) => {
-            state
-                .allowed_reveal_paths
-                .lock()
-                .await
-                .insert(strip_unc_prefix(canonical));
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to register download path for reveal");
-        }
-    }
-
-    // Best-effort: write a receipt blob sealed with the sender's public key.
-    let receipt_requested = share
-        .cloud_endpoint
-        .get("receipt_requested")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let status = if receipt_requested {
-        "The file is saved. Sending the receipt…"
-    } else {
-        "Download complete"
+    let receipt = Receipt::for_share(&share);
+    let status = match receipt {
+        Some(_) => "The file is saved. Sending the receipt…",
+        None => "Download complete",
     };
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 100,
@@ -818,18 +743,9 @@ pub async fn download_received_share(
         bytes_total: 0,
         status: status.into(),
     });
-    if receipt_requested {
-        write_receipt_blob(
-            &share_id,
-            &share.sender_public_key,
-            &share.cloud_endpoint,
-            &staging_dir,
-            connector.as_ref(),
-            ReceiptKind::Downloaded,
-        )
-        .await;
+    if let Some(receipt) = receipt {
+        receipt.send(&vault, &state, ReceiptKind::Downloaded).await;
     }
-
     Ok(DownloadReceivedShareResponse {
         file_name: share.file_name,
     })
@@ -841,46 +757,21 @@ pub async fn download_received_share(
 #[tauri::command]
 pub async fn get_received_share_content(
     share_id: String,
+    vault: VaultHandle,
     state: State<'_, AppState>,
 ) -> Result<FileContent, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
-    let vault_id = state
-        .active_vault_id
-        .read()
-        .await
-        .clone()
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let staging_dir = vault_staging_dir(&vault_id);
-    let kek = extract_kek(&state).await?;
-    let transport = state.cloud_transport.read().await.clone();
-
-    let connector = sender_connector(&state).await?;
-
-    let store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let received_files = ReceivedFiles {
-        sharing_store: store,
-        cloud: &*transport,
-        key_encryption_key: &kek,
-        staging_directory: &staging_dir,
-        connector,
-    };
-    let bytes = received_files.open(&share_id, now_unix_seconds()).await?;
-
-    let mime_type = detect_mime_type(&bytes).to_owned();
-    let size_bytes = bytes.len() as u64;
-    let data_base64 = BASE64_STANDARD.encode(&bytes);
-
-    Ok(FileContent {
-        mime_type,
-        data_base64,
-        size_bytes,
-    })
+    let decryption = vault.run(async |vault| {
+        let received_files = ReceivedFiles {
+            sharing_store: vault.store()?,
+            cloud: &*vault.storage(),
+            key_encryption_key: &vault.keys().key_encryption_key,
+            staging_directory: vault.staging_directory(),
+            connector: sender_connector(&state, vault),
+        };
+        let contents = received_files.open(&share_id, now_unix_seconds()).await?;
+        Ok(content_for_window(&contents))
+    });
+    decryption.await?
 }
 
 /// Sends a receipt to the person who has shared a file.
@@ -918,25 +809,22 @@ async fn write_receipt_blob(
 /// lists blobs under `{path_prefix}receipts/`, opens each with the vault's private key,
 /// and records the `downloaded_at` timestamp. Best-effort — individual failures are logged.
 #[tauri::command]
-pub async fn check_share_receipts(state: State<'_, AppState>) -> Result<Vec<ShareEntry>, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
+pub async fn check_share_receipts(vault: VaultHandle) -> Result<Vec<ShareEntry>, IpcError> {
+    let check = vault.run(async |vault| {
+        note_receipts(vault).await?;
+        // Return fresh share list so the frontend can update badges.
+        shares_in(&*vault.store()?).await
+    });
+    check.await?
+}
 
-    let kek = extract_kek(&state).await?;
-    let transport = state.cloud_transport.read().await.clone();
-    let vault_id = state
-        .active_vault_id
-        .read()
-        .await
-        .clone()
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let staging_dir = vault_staging_dir(&vault_id);
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+/// Looks for new receipts in the vault's storage, and notes them.
+async fn note_receipts(vault: &OpenVault) -> Result<(), IpcError> {
+    let keys = vault.keys();
+    let kek = &keys.key_encryption_key;
+    let transport = vault.storage();
+    let staging_dir = vault.staging_directory();
+    let db_store = vault.store()?;
 
     // Unwrap the vault's own private key for HPKE.Open of receipt blobs.
     let private_key_bytes: Zeroizing<[u8; 32]> = {
@@ -956,12 +844,12 @@ pub async fn check_share_receipts(state: State<'_, AppState>) -> Result<Vec<Shar
             WrappedFileKey::new(wrapped_blob.try_into().map_err(|_| {
                 IpcError::InternalError("Vault identity key blob corrupted".into())
             })?);
-        let vault_uuid_for_identity = Uuid::parse_str(&vault_id)
+        let vault_uuid_for_identity = Uuid::parse_str(vault.id())
             .map_err(|_| IpcError::InternalError("Invalid vault ID".into()))?;
         let secret = unwrap_file_key(
             &wrapped_key,
             &FileId::from_uuid(vault_uuid_for_identity),
-            &kek,
+            kek,
         )
         .map_err(|_| IpcError::AuthenticationFailed("Vault identity key unwrap failed".into()))?;
         Zeroizing::new(secret.with_exposed(|b| *b))
@@ -1028,7 +916,7 @@ pub async fn check_share_receipts(state: State<'_, AppState>) -> Result<Vec<Shar
                 &*transport,
                 blob_name,
                 &private_key_bytes,
-                &staging_dir,
+                staging_dir,
                 "downloaded_at",
             )
             .await
@@ -1119,7 +1007,7 @@ pub async fn check_share_receipts(state: State<'_, AppState>) -> Result<Vec<Shar
                 &*transport,
                 blob_name,
                 &private_key_bytes,
-                &staging_dir,
+                staging_dir,
                 "imported_at",
             )
             .await
@@ -1150,8 +1038,7 @@ pub async fn check_share_receipts(state: State<'_, AppState>) -> Result<Vec<Shar
         }
     }
 
-    // Return fresh share list so the frontend can update badges.
-    list_shares(state).await
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1194,11 +1081,8 @@ mod tests {
 #[tauri::command]
 pub async fn set_gdrive_service_account(
     sa_json_path: PathBuf,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     let raw = tokio::fs::read(&sa_json_path)
         .await
         .map_err(|_| IpcError::InvalidInput("Failed to read service account JSON file".into()))?;
@@ -1226,27 +1110,21 @@ pub async fn set_gdrive_service_account(
         }
     }
 
-    let now = now_unix_seconds();
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
-
-    db.upsert_gdrive_sharing_config(None, sa_json.to_string(), now)
-        .await
-        .map_err(IpcError::from)?;
+    let change = vault.finish(async |vault| {
+        let store = vault.store()?;
+        store
+            .upsert_gdrive_sharing_config(None, sa_json.to_string(), now_unix_seconds())
+            .await?;
+        // The connection gets the account when it is made. Without a new one, Google Drive sharing would only work
+        // after the next unlock.
+        vault.connect_primary_storage().await;
+        Ok(())
+    });
+    let changed = change.await?;
 
     // Zeroize before drop.
     *sa_json = String::new();
-
-    // Rebuild the active cloud transport so the new service-account credential is
-    // attached immediately. Without this the live `RcloneTransport` keeps its
-    // `sharing_config = None` until the next lock/unlock, and GDrive sharing fails.
-    crate::ui::auth_commands::try_build_and_swap_rclone_transport(&state, db).await;
-
-    Ok(())
+    changed
 }
 
 /// Returns `true` if a Google Drive Service Account JSON has been stored for sharing.

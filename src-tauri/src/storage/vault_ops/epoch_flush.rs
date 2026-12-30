@@ -16,7 +16,7 @@ use crate::storage::types::{EpochBlobRecord, EpochBufferEntry};
 /// Flushes all staged entries in the epoch buffer into one or more encrypted epoch blobs.
 ///
 /// Returns `Ok(())` immediately when the buffer is empty. While a vault is open, use
-/// `SessionManager::pack_small_files`, which a lock can stop.
+/// `OpenVault::pack_small_files`, which a lock can stop.
 pub async fn flush_epoch_buffer(
     metadata_store: &dyn MetadataStore,
     kek: &KeyEncryptionKey,

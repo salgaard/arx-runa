@@ -1,7 +1,11 @@
 //! Newtype wrappers for crypto keys and crypto-domain identifiers.
 
+mod vault_key;
+
 use secrecy::{ExposeSecret, SecretBox};
 use zeroize::ZeroizeOnDrop;
+
+pub use vault_key::{KeyEncryptionKey, ManifestKey, SqlcipherKey};
 
 /// 256-bit per-file encryption key.
 #[derive(ZeroizeOnDrop)]
@@ -23,137 +27,6 @@ impl FileKey {
     /// plain local variable outside the `SecretBox`.
     pub(crate) fn from_secret_box(secret_box: SecretBox<[u8; 32]>) -> Self {
         Self(secret_box)
-    }
-
-    /// Invokes `callback` with the key bytes for immediate cryptographic use.
-    #[allow(dead_code)]
-    pub(crate) fn with_exposed<R>(&self, callback: impl FnOnce(&[u8; 32]) -> R) -> R {
-        callback(self.0.expose_secret())
-    }
-
-    /// Exposes the key bytes for cryptographic operations.
-    #[allow(dead_code)]
-    #[cfg(not(test))]
-    pub(in crate::crypto) fn expose(&self) -> &[u8; 32] {
-        self.0.expose_secret()
-    }
-
-    /// Test-only raw key view helper.
-    #[allow(dead_code)]
-    #[cfg(test)]
-    pub(crate) fn expose(&self) -> &[u8; 32] {
-        self.0.expose_secret()
-    }
-}
-
-/// 256-bit key-encryption key used to wrap file keys.
-#[derive(ZeroizeOnDrop)]
-pub struct KeyEncryptionKey(SecretBox<[u8; 32]>);
-
-impl KeyEncryptionKey {
-    /// Constructs a key-encryption key from protected heap storage.
-    pub(crate) fn from_secret_box(secret_box: SecretBox<[u8; 32]>) -> Self {
-        Self(secret_box)
-    }
-
-    /// Constructs a key-encryption key from raw key bytes for deterministic tests.
-    ///
-    /// Test-only helper to avoid exposing a production constructor that accepts
-    /// plain key bytes by value.
-    #[cfg(test)]
-    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self::from_secret_box(SecretBox::new(Box::new(bytes)))
-    }
-
-    /// Invokes `callback` with the key bytes for immediate cryptographic use.
-    #[allow(dead_code)]
-    pub(crate) fn with_exposed<R>(&self, callback: impl FnOnce(&[u8; 32]) -> R) -> R {
-        callback(self.0.expose_secret())
-    }
-
-    /// Exposes the key bytes for cryptographic operations.
-    #[allow(dead_code)]
-    #[cfg(not(test))]
-    pub(in crate::crypto) fn expose(&self) -> &[u8; 32] {
-        self.0.expose_secret()
-    }
-
-    /// Test-only raw key view helper.
-    #[allow(dead_code)]
-    #[cfg(test)]
-    pub(crate) fn expose(&self) -> &[u8; 32] {
-        self.0.expose_secret()
-    }
-}
-
-/// 256-bit SQLCipher database encryption key.
-#[derive(ZeroizeOnDrop)]
-pub struct SqlcipherKey(SecretBox<[u8; 32]>);
-
-impl SqlcipherKey {
-    /// Constructs a SQLCipher key from protected heap storage.
-    pub(crate) fn from_secret_box(secret_box: SecretBox<[u8; 32]>) -> Self {
-        Self(secret_box)
-    }
-
-    /// Constructs a `SqlcipherKey` from a borrowed 32-byte slice.
-    ///
-    /// `SecretBox` does not mlock the allocation; the page is swappable until
-    /// `SqlcipherKey` drops and zeroizes. True mlock requires a custom
-    /// allocator — this is the accepted protection level for this type.
-    pub(crate) fn from_slice(bytes: &[u8; 32]) -> Self {
-        let mut boxed = Box::new([0u8; 32]);
-        boxed.copy_from_slice(bytes);
-        Self(SecretBox::new(boxed))
-    }
-
-    /// Constructs a SQLCipher key from raw key bytes for deterministic tests.
-    ///
-    /// Test-only helper to avoid exposing a production constructor that accepts
-    /// plain key bytes by value.
-    #[cfg(test)]
-    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self::from_secret_box(SecretBox::new(Box::new(bytes)))
-    }
-
-    /// Invokes `callback` with the key bytes for immediate cryptographic use.
-    #[allow(dead_code)]
-    pub(crate) fn with_exposed<R>(&self, callback: impl FnOnce(&[u8; 32]) -> R) -> R {
-        callback(self.0.expose_secret())
-    }
-
-    /// Exposes the key bytes for cryptographic operations.
-    #[allow(dead_code)]
-    #[cfg(not(test))]
-    pub(in crate::crypto) fn expose(&self) -> &[u8; 32] {
-        self.0.expose_secret()
-    }
-
-    /// Test-only raw key view helper.
-    #[allow(dead_code)]
-    #[cfg(test)]
-    pub(crate) fn expose(&self) -> &[u8; 32] {
-        self.0.expose_secret()
-    }
-}
-
-/// 256-bit manifest-backup encryption key.
-#[derive(ZeroizeOnDrop)]
-pub struct ManifestKey(SecretBox<[u8; 32]>);
-
-impl ManifestKey {
-    /// Constructs a manifest key from protected heap storage.
-    pub(crate) fn from_secret_box(secret_box: SecretBox<[u8; 32]>) -> Self {
-        Self(secret_box)
-    }
-
-    /// Constructs a manifest key from raw key bytes for deterministic tests.
-    ///
-    /// Test-only helper to avoid exposing a production constructor that accepts
-    /// plain key bytes by value.
-    #[cfg(test)]
-    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self::from_secret_box(SecretBox::new(Box::new(bytes)))
     }
 
     /// Invokes `callback` with the key bytes for immediate cryptographic use.
@@ -452,38 +325,6 @@ mod tests {
         // bytes and now points at the zeroized buffer.
         let after_zeroize = unsafe { std::slice::from_raw_parts(pointer, 32) };
         assert_eq!(after_zeroize, &[0u8; 32]);
-    }
-
-    #[test]
-    fn test_key_encryption_key_zeroize_trait_clears_memory() {
-        let mut key_encryption_key = KeyEncryptionKey::from_bytes([0x5Au8; 32]);
-        let pointer = key_encryption_key.expose().as_ptr();
-
-        // SAFETY: `pointer` comes from `key_encryption_key.expose()` and the key
-        // remains alive and allocated for this read.
-        {
-            let before_zeroize = unsafe { std::slice::from_raw_parts(pointer, 32) };
-            assert_eq!(before_zeroize, &[0x5Au8; 32]);
-        }
-
-        Zeroize::zeroize(&mut key_encryption_key.0);
-
-        // SAFETY: `key_encryption_key` is still alive; the pointer remains valid
-        // for 32 bytes and now points at the zeroized buffer.
-        let after_zeroize = unsafe { std::slice::from_raw_parts(pointer, 32) };
-        assert_eq!(after_zeroize, &[0u8; 32]);
-    }
-
-    #[test]
-    fn test_sqlcipher_key_from_bytes_preserves_input() {
-        let sqlcipher_key = SqlcipherKey::from_bytes([0x33u8; 32]);
-        assert_eq!(sqlcipher_key.expose(), &[0x33u8; 32]);
-    }
-
-    #[test]
-    fn test_manifest_key_from_bytes_preserves_input() {
-        let manifest_key = ManifestKey::from_bytes([0x44u8; 32]);
-        assert_eq!(manifest_key.expose(), &[0x44u8; 32]);
     }
 
     #[test]

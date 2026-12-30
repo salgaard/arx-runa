@@ -8,11 +8,12 @@ use crate::storage::MetadataStore;
 use crate::storage::error::StorageError;
 use crate::storage::pipeline::{
     decrypt_epoch_file, decrypt_epoch_file_to_memory, decrypt_file, decrypt_file_range_to_memory,
-    decrypt_file_to_memory,
+    decrypt_file_to_memory, save_contents,
 };
 use crate::storage::types::NodeType;
 
-/// Downloads a file node from staged encrypted chunks into a destination file.
+/// Downloads a file node from staged encrypted chunks into a destination file. A small file that isn't packed yet comes
+/// straight from the database.
 ///
 /// The optional `progress` callback is forwarded to the decryption pipeline and
 /// invoked after each chunk write with `(bytes_decrypted, file_size_total)`.
@@ -32,14 +33,15 @@ pub async fn download_file(
             "target is a directory".to_owned(),
         ));
     }
-    let chunks = metadata_store.get_chunks(node_id).await?;
-
-    if chunks.is_empty() {
-        let buffer_ids = metadata_store.get_epoch_buffer_node_ids().await?;
-        if buffer_ids.contains(&node_id) {
-            return Err(StorageError::EpochBufferNotFlushed(node_id));
+    // Before the chunks are looked up: the file can be packed at this moment, and then it has them.
+    if let Some(contents) = metadata_store.get_waiting_contents(node_id).await? {
+        save_contents(destination, &contents).await?;
+        if let Some(progress) = progress {
+            progress(node.size_bytes, node.size_bytes);
         }
+        return Ok(());
     }
+    let chunks = metadata_store.get_chunks(node_id).await?;
 
     if chunks
         .first()
@@ -99,14 +101,11 @@ pub async fn download_file_to_memory(
             "target is a directory".to_owned(),
         ));
     }
-    let chunks = metadata_store.get_chunks(node_id).await?;
-
-    if chunks.is_empty() {
-        let buffer_ids = metadata_store.get_epoch_buffer_node_ids().await?;
-        if buffer_ids.contains(&node_id) {
-            return Err(StorageError::EpochBufferNotFlushed(node_id));
-        }
+    // Before the chunks are looked up: the file can be packed at this moment, and then it has them.
+    if let Some(contents) = metadata_store.get_waiting_contents(node_id).await? {
+        return Ok(contents);
     }
+    let chunks = metadata_store.get_chunks(node_id).await?;
 
     if chunks
         .first()
@@ -168,14 +167,18 @@ pub async fn download_file_range_to_memory(
             "target is a directory".to_owned(),
         ));
     }
-    let chunks = metadata_store.get_chunks(node_id).await?;
-
-    if chunks.is_empty() {
-        let buffer_ids = metadata_store.get_epoch_buffer_node_ids().await?;
-        if buffer_ids.contains(&node_id) {
-            return Err(StorageError::EpochBufferNotFlushed(node_id));
-        }
+    // Before the chunks are looked up: the file can be packed at this moment, and then it has them.
+    if let Some(contents) = metadata_store.get_waiting_contents(node_id).await? {
+        let range = usize::try_from(range_start)
+            .ok()
+            .zip(usize::try_from(range_end).ok())
+            .and_then(|(start, end)| contents.get(start..=end));
+        let part = range.ok_or_else(|| {
+            StorageError::ConstraintViolation("the range is outside of the file".to_owned())
+        })?;
+        return Ok(Zeroizing::new(part.to_vec()));
     }
+    let chunks = metadata_store.get_chunks(node_id).await?;
 
     if chunks
         .first()
@@ -608,11 +611,9 @@ mod tests {
         assert_eq!(recovered, content);
     }
 
-    /// Verifies that downloading a file staged in the epoch buffer (not yet flushed)
-    /// returns `StorageError::EpochBufferNotFlushed`.
+    /// A vault without a storage may never pack its small files.
     #[tokio::test]
-    async fn test_download_file_returns_epoch_buffer_not_flushed_when_file_is_staged_but_not_flushed()
-     {
+    async fn test_small_file_that_is_not_packed_yet_can_be_opened_and_saved() {
         let temp_dir = TempDir::new().expect("temporary directory should be created");
         let source_path = temp_dir.path().join("source.bin");
         let destination_path = temp_dir.path().join("destination.bin");
@@ -647,8 +648,7 @@ mod tests {
         .await
         .expect("epoch upload should succeed");
 
-        // Do NOT flush — downloading should return EpochBufferNotFlushed.
-        let result = download_file(
+        download_file(
             &destination_path,
             node_id,
             &store,
@@ -656,11 +656,26 @@ mod tests {
             &staging_directory,
             None,
         )
-        .await;
+        .await
+        .expect("the file must be saved");
+        assert_eq!(fs::read(&destination_path).await.unwrap(), content);
 
-        assert!(
-            matches!(result, Err(StorageError::EpochBufferNotFlushed(id)) if id == node_id),
-            "expected EpochBufferNotFlushed, got: {result:?}"
-        );
+        let opened =
+            super::download_file_to_memory(node_id, &store, &kek, &staging_directory, None).await;
+        assert_eq!(**opened.as_ref().unwrap(), content);
+
+        let read_part = async |start, end| {
+            super::download_file_range_to_memory(
+                node_id,
+                &store,
+                &kek,
+                &staging_directory,
+                start,
+                end,
+            )
+            .await
+        };
+        assert_eq!(**read_part(3, 5).await.as_ref().unwrap(), content[3..=5]);
+        assert!(read_part(0, content.len() as u64).await.is_err());
     }
 }

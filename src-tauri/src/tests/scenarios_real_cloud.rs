@@ -307,9 +307,10 @@ async fn test_b2_push_vault_manifest_blob_present_after_sync() {
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
     let manifest_key = ManifestKey::from_bytes(derived.manifest_key);
 
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let staging = temp_dir();
 
     let path_prefix = format!("ci-{}", Uuid::new_v4().simple());
@@ -366,9 +367,10 @@ async fn test_b2_backup_round_trip_bytes_survive_upload_and_download() {
     let manifest_key = ManifestKey::from_bytes(derived.manifest_key);
     let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
 
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let staging = temp_dir();
     let staging_pending = staging.path().join("pending");
     tokio::fs::create_dir_all(&staging_pending)
@@ -682,9 +684,10 @@ async fn test_gdrive_push_vault_manifest_blob_present_after_sync() {
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
     let manifest_key = ManifestKey::from_bytes(derived.manifest_key);
 
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let staging = temp_dir();
 
     let path_prefix = format!("arx-runa-test/ci-{}", Uuid::new_v4().simple());
@@ -735,9 +738,10 @@ async fn test_gdrive_backup_round_trip_bytes_survive_upload_and_download() {
     let manifest_key = ManifestKey::from_bytes(derived.manifest_key);
     let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
 
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let staging = temp_dir();
     let staging_pending = staging.path().join("pending");
     tokio::fs::create_dir_all(&staging_pending)
@@ -990,9 +994,10 @@ async fn test_onedrive_push_vault_manifest_blob_present_after_sync() {
     let sqlcipher_key = SqlcipherKey::from_bytes(derived.sqlcipher_key);
     let manifest_key = ManifestKey::from_bytes(derived.manifest_key);
 
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let staging = temp_dir();
 
     let path_prefix = format!("arx-runa-test/ci-{}", Uuid::new_v4().simple());
@@ -1048,9 +1053,10 @@ async fn test_onedrive_backup_round_trip_bytes_survive_upload_and_download() {
     let manifest_key = ManifestKey::from_bytes(derived.manifest_key);
     let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
 
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let staging = temp_dir();
     let staging_pending = staging.path().join("pending");
     tokio::fs::create_dir_all(&staging_pending)

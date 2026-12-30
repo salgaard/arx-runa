@@ -1,5 +1,6 @@
 //! Scenario tests: the storage that a user chooses for a new vault, a backup or a vault to fetch.
 
+use super::vault_of;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,9 +9,10 @@ use tauri::{Manager as _, State};
 
 use crate::auth::Tier;
 use crate::auth::ceremonies::test_support::{
-    LocalOnlyCloudTransport, create_tier_one_vault, create_vault_on_disk, temp_dir,
+    LocalOnlyCloudTransport, TEST_PASSWORD, create_tier_one_vault, create_vault_on_disk, temp_dir,
     test_session_manager,
 };
+use crate::auth::ceremonies::unlock_vault;
 use crate::storage::cloud::chosen_storage::{
     ChosenLogin, ChosenStorage, ChosenStorageError, StorageUse, prepare_for_new_vault,
 };
@@ -24,7 +26,7 @@ use crate::storage::cloud::{
 };
 use crate::storage::device_id::get_or_create_device_id;
 use crate::tests::bundled_rclone::bundled_rclone;
-use crate::ui::auth_commands::{create_vault, setup_recovery, try_build_and_swap_rclone_transport};
+use crate::ui::auth_commands::{create_vault, setup_recovery};
 use crate::ui::destination_commands::add_destination;
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
@@ -122,6 +124,7 @@ async fn test_new_vault_saves_its_folder_for_this_device() {
     let state = app.state::<AppState>();
     let store = state.session_manager.get_metadata_store().await.unwrap();
     let destinations = list_destination_sessions(&store).await.unwrap();
+    drop(store);
     state.session_manager.lock().await;
     let [destination] = &destinations[..] else {
         panic!("one destination, not {}", destinations.len());
@@ -400,6 +403,7 @@ async fn test_first_folder_stays_a_backup_when_another_storage_becomes_the_prima
 
     let this_device = get_or_create_device_id().await.unwrap();
     let destinations = list_destination_sessions(&store).await.unwrap();
+    drop(store);
     app.state::<AppState>().session_manager.lock().await;
     let first = destinations
         .iter()
@@ -420,19 +424,19 @@ async fn test_vault_without_a_storage_tells_the_user_to_add_one() {
         test_session_manager(),
     ));
     state
-        .swap_cloud_transport(Arc::new(LocalOnlyCloudTransport))
-        .await;
+        .session_manager
+        .use_storage(Arc::new(LocalOnlyCloudTransport));
     let app = tauri::test::mock_app();
     app.manage(state);
 
     let results = [
-        sync_to_cloud(Channel::new(|_| Ok(())), app.state())
+        sync_to_cloud(Channel::new(|_| Ok(())), vault_of(&app), app.state())
             .await
             .map(|_| ()),
-        pull_and_reconcile(Channel::new(|_| Ok(())), app.state())
+        pull_and_reconcile(Channel::new(|_| Ok(())), vault_of(&app), app.state())
             .await
             .map(|_| ()),
-        setup_recovery(PASSWORD.to_owned(), None, app.state())
+        setup_recovery(PASSWORD.to_owned(), None, vault_of(&app))
             .await
             .map(|_| ()),
     ];
@@ -446,23 +450,21 @@ async fn test_vault_without_a_storage_tells_the_user_to_add_one() {
     }
 }
 
-/// The automatic lock keeps the connection of the vault that was open.
+/// The next vault may never get the storage of the one before.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_vault_without_a_storage_never_uses_the_one_of_the_last_vault() {
-    let vault = create_tier_one_vault().await;
-    let store = vault.session.get_metadata_store().await.unwrap();
-    let state = AppState::construct_default();
-    let of_last_vault = MockCloudTransport::new();
-    let directory = temp_dir();
-    let file = directory.path().join("file");
-    std::fs::write(&file, "content").unwrap();
-    of_last_vault.upload_blob(&file, "file").await.unwrap();
-    state.swap_cloud_transport(Arc::new(of_last_vault)).await;
+    let vault = create_vault_on_disk(Tier::One).await;
+    vault
+        .session
+        .use_storage(Arc::new(MockCloudTransport::new()));
+    assert!(vault.session.storage().is_configured());
+    vault.session.lock().await;
 
-    try_build_and_swap_rclone_transport(&state, &store).await;
+    unlock_vault(TEST_PASSWORD, None, &vault.header_path, &vault.session)
+        .await
+        .unwrap();
 
-    let connected = state.cloud_transport.read().await.clone();
-    assert!(connected.list_blobs("").await.unwrap().is_empty());
+    assert!(!vault.session.storage().is_configured());
     vault.session.lock().await;
 }
 
@@ -491,7 +493,7 @@ async fn test_backup_that_can_not_be_connected_does_not_stop_the_next_one() {
     let app = tauri::test::mock_app();
     app.manage(state);
 
-    let result = sync_backup(None, Channel::new(|_| Ok(())), app.state()).await;
+    let result = sync_backup(None, Channel::new(|_| Ok(())), vault_of(&app)).await;
 
     let failed: Vec<String> = get_backup_health(app.state())
         .await
@@ -534,12 +536,12 @@ async fn test_saved_folder_that_can_not_be_used_is_named_in_the_message() {
         test_session_manager(),
     ));
     state
-        .swap_cloud_transport(Arc::new(LocalOnlyCloudTransport))
-        .await;
+        .session_manager
+        .use_storage(Arc::new(LocalOnlyCloudTransport));
     let app = tauri::test::mock_app();
     app.manage(state);
 
-    let result = sync_to_cloud(Channel::new(|_| Ok(())), app.state()).await;
+    let result = sync_to_cloud(Channel::new(|_| Ok(())), vault_of(&app), app.state()).await;
 
     app.state::<AppState>().session_manager.lock().await;
     let message = result.expect_err("there is no connection").to_string();

@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::crypto::{FileId, FileKey, KeyEncryptionKey, generate_file_key, wrap_file_key};
+use crate::crypto::{
+    FileId, FileKey, KeyEncryptionKey, WrappedFileKey, generate_file_key, unwrap_file_key,
+    wrap_file_key,
+};
 use crate::storage::MetadataStore;
 use crate::storage::NodeId;
 use crate::storage::error::StorageError;
@@ -71,6 +74,26 @@ enum NewFileContents {
 }
 
 impl NewFile {
+    /// Locks the key of the file with the new key of the vault. Without this, nobody could open a file that was
+    /// encrypted while the vault got new keys.
+    pub(crate) fn change_vault_key(
+        &mut self,
+        old_key: &KeyEncryptionKey,
+        new_key: &KeyEncryptionKey,
+    ) -> Result<(), StorageError> {
+        if let Some(wrapped) = &mut self.node.file_key_wrapped {
+            let file_id = FileId::new(*self.node.node_id.as_uuid().as_bytes());
+            let file_key = unwrap_file_key(&WrappedFileKey::new(*wrapped), &file_id, old_key)?;
+            *wrapped = *wrap_file_key(&file_key, &file_id, new_key)?.as_bytes();
+        }
+        Ok(())
+    }
+
+    /// Chooses the folder in the vault.
+    pub(crate) fn put_in(&mut self, folder: Uuid) {
+        self.node.parent_id = Some(NodeId::new(folder));
+    }
+
     /// Puts the file on the list. If that fails, its parts are removed.
     pub(crate) async fn save(
         self,
@@ -216,7 +239,7 @@ pub(crate) async fn encrypt_new_file(
 
 /// Encrypts a local file and puts it on the list of files.
 ///
-/// For tests, where nothing locks the vault meanwhile. The app uses `SessionManager::add_file`.
+/// For tests, where nothing locks the vault meanwhile. The app uses `VaultHandle::add_file`.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_file(
     source: &Path,

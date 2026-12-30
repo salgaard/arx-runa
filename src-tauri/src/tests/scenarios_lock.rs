@@ -3,13 +3,13 @@
 //! Opening a vault removes the encrypted parts that aren't on the list of files. So nothing that began
 //! before the lock may put a file on the list afterwards: its parts are gone then.
 
+use super::vault_of;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-use secrecy::SecretBox;
 use tauri::Manager as _;
 use tauri::ipc::Channel;
 use tauri::test::MockRuntime;
@@ -22,7 +22,6 @@ use crate::crypto::SqlcipherKey;
 use crate::storage::MetadataStore as _;
 use crate::storage::sqlcipher::open_sqlcipher;
 use crate::storage::vault_ops::get_or_create_root;
-use crate::ui::commands_common::prepare_opened_vault;
 use crate::ui::error::IpcError;
 use crate::ui::file_commands::{get_file_content, upload_file};
 use crate::ui::state::AppState;
@@ -48,8 +47,6 @@ impl OpenApp {
             .expect("the vault must open");
         let mut state = AppState::construct_default();
         state.session_manager = Arc::new(session);
-        let store = state.session_manager.get_metadata_store().await.unwrap();
-        prepare_opened_vault(&state, &store, &vault.vault_id.to_uuid().to_string()).await;
         let app = tauri::test::mock_app();
         app.manage(state);
         Self { app, vault }
@@ -62,11 +59,9 @@ impl OpenApp {
     /// Opens the vault again after a lock, as `authenticate` does.
     async fn unlock(&self) {
         let session = &self.state().session_manager;
-        let vault_id = unlock_vault(TEST_PASSWORD, None, &self.vault.header_path, session)
+        unlock_vault(TEST_PASSWORD, None, &self.vault.header_path, session)
             .await
             .expect("the vault must open again");
-        let store = session.get_metadata_store().await.unwrap();
-        prepare_opened_vault(&self.state(), &store, &vault_id).await;
     }
 
     /// Returns the names of the files on the list, after checking that each of them can be opened.
@@ -77,7 +72,7 @@ impl OpenApp {
         let mut names = Vec::new();
         for file in store.list_children(root).await.unwrap() {
             let id = file.node_id.as_uuid().to_string();
-            let content = get_file_content(id, Channel::new(|_| Ok(())), self.state()).await;
+            let content = get_file_content(id, Channel::new(|_| Ok(())), vault_of(&self.app)).await;
             assert!(
                 content.is_ok(),
                 "{} can't be opened: {content:?}",
@@ -91,9 +86,16 @@ impl OpenApp {
 
 async fn sqlcipher_key(session: &SessionManager) -> SqlcipherKey {
     session
-        .with_sqlcipher_key(|key| SqlcipherKey::from_secret_box(SecretBox::new(Box::new(*key))))
+        .with_sqlcipher_key(SqlcipherKey::from_slice)
         .await
         .unwrap()
+}
+
+async fn pack_small_files(session: &SessionManager) -> Result<(), VaultFilesError> {
+    let vault = session.vault()?;
+    vault
+        .run(async |vault| vault.pack_small_files().await)
+        .await?
 }
 
 /// Adds `source` to the top of the vault. `on_progress` gets the bytes that are encrypted.
@@ -108,7 +110,7 @@ async fn add_file(
         Ok(())
     });
     let name = source.file_name().unwrap().to_str().unwrap().to_owned();
-    upload_file(source, name, progress, app.state()).await
+    upload_file(source, name, progress, vault_of(&app), app.state()).await
 }
 
 /// Adds a file with four parts. `on_part` is called after each part.
@@ -247,23 +249,25 @@ async fn test_lock_stops_packing_after_the_current_blob_and_no_file_is_lost() {
     let session = Arc::clone(&app.state().session_manager);
     let other_program = open_sqlcipher(&app.vault.vault_db_path, &sqlcipher_key(&session).await);
     let other_program = other_program.unwrap();
-    let pack_small_files =
+    let enable_packing =
         "UPDATE manifest_meta SET value = 'true' WHERE key = 'epoch_buffer_enabled'";
-    other_program.execute_batch(pack_small_files).unwrap();
+    other_program.execute_batch(enable_packing).unwrap();
     let directory = temp_dir();
     // Two of them fit in a blob.
     let names = ["first.txt", "second.txt", "third.txt"];
     for name in names {
         let source = directory.path().join(name);
         std::fs::write(&source, vec![5; 60_000]).unwrap();
-        let added = session.add_file(&source, None, name, &|_, _| {}).await;
+        let added = vault_of(&app.app)
+            .add_file(&source, None, name, &|_, _| {})
+            .await;
         added.unwrap();
     }
     // Nothing can be saved in the database until this ends. SQLite waits five seconds for it.
     other_program.execute_batch("BEGIN IMMEDIATE").unwrap();
     let packing = tokio::spawn({
         let session = Arc::clone(&session);
-        async move { session.pack_small_files().await }
+        async move { pack_small_files(&session).await }
     });
     let pending = app.vault.directory.join("staging/pending");
     while std::fs::read_dir(&pending).unwrap().count() == 0 {
@@ -283,8 +287,9 @@ async fn test_lock_stops_packing_after_the_current_blob_and_no_file_is_lost() {
     app.unlock().await;
     let store = session.get_metadata_store().await.unwrap();
     let waiting = store.get_epoch_buffer_node_ids().await.unwrap();
+    drop(store);
     assert_eq!(waiting.len(), 1);
-    session.pack_small_files().await.unwrap();
+    pack_small_files(&session).await.unwrap();
     let mut files = app.open_all_files().await;
     files.sort();
     session.lock().await;
@@ -379,7 +384,8 @@ async fn test_automatic_lock_stops_an_upload_that_stands_still() {
     let upload = tokio::spawn({
         let session = Arc::clone(&session);
         async move {
-            let added = session.add_file(&source, Some(folder), "large.bin", &|_, _| {});
+            let vault = session.vault().unwrap();
+            let added = vault.add_file(&source, Some(folder), "large.bin", &|_, _| {});
             added.await
         }
     });
@@ -391,11 +397,8 @@ async fn test_automatic_lock_stops_an_upload_that_stands_still() {
         }
     }
 
-    let state = session.state().await;
-    drop(end_query);
-    query.await.unwrap().unwrap();
-    let result = upload.await.unwrap();
-    assert_eq!(state, LifecycleState::Expired);
+    assert!(session.vault().is_err(), "the lock must have begun");
+    let result = timeout_of_the_test(upload).await.unwrap();
     let is_stopped = matches!(
         result,
         Err(VaultFilesError::Session(
@@ -403,4 +406,15 @@ async fn test_automatic_lock_stops_an_upload_that_stands_still() {
         ))
     );
     assert!(is_stopped, "{result:?}");
+    // Only the query still uses the vault, and the lock waits for that.
+    assert_eq!(session.state().await, LifecycleState::Active);
+    drop(end_query);
+    query.await.unwrap().unwrap();
+    session.lock().await;
+    assert_eq!(session.state().await, LifecycleState::Expired);
+}
+
+async fn timeout_of_the_test<T>(work: impl Future<Output = T>) -> T {
+    let ended = tokio::time::timeout(Duration::from_secs(1), work).await;
+    ended.expect("the work must have ended")
 }

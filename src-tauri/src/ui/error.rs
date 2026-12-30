@@ -40,9 +40,6 @@ pub enum IpcError {
     /// An unexpected internal error occurred.
     #[error("Internal error: {0}")]
     InternalError(String),
-    /// The file is staged in the epoch buffer and cannot be downloaded until flushed.
-    #[error("Pending flush: {0}")]
-    PendingFlush(String),
     /// A push was blocked because the cloud has a newer snapshot (another device synced).
     /// Call `pull_and_reconcile` then retry the push.
     #[error("Sync conflict: {0}")]
@@ -215,9 +212,6 @@ impl From<crate::storage::StorageError> for IpcError {
             S::ConstraintViolation(_) => {
                 IpcError::AlreadyExists("A record with this identifier already exists".into())
             }
-            S::EpochBufferNotFlushed(_) => IpcError::PendingFlush(
-                "File is pending encryption — flush the epoch buffer first".into(),
-            ),
             S::DecryptionFailed => IpcError::DataDesync(
                 "This file couldn't be decrypted — your vault may be out of sync after recovery. Sync with your cloud, then reopen the file.".into(),
             ),
@@ -478,7 +472,6 @@ mod tests {
             (IpcError::CloudError("x".into()), "cloudError"),
             (IpcError::InvalidInput("x".into()), "invalidInput"),
             (IpcError::InternalError("x".into()), "internalError"),
-            (IpcError::PendingFlush("x".into()), "pendingFlush"),
             (IpcError::SyncConflict("x".into()), "syncConflict"),
             (IpcError::DataDesync("x".into()), "dataDesync"),
         ];
@@ -826,23 +819,5 @@ mod tests {
                 "crypto internal '{forbidden}' must not appear in IPC message: {message}"
             );
         }
-    }
-
-    /// Verifies that `From<StorageError::EpochBufferNotFlushed>` emits `pendingFlush` kind.
-    #[test]
-    fn test_from_storage_epoch_buffer_not_flushed_emits_pending_flush() {
-        let id = uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-            .expect("test UUID must parse");
-        let err = IpcError::from(crate::storage::StorageError::EpochBufferNotFlushed(id));
-        let value = serde_json::to_value(&err).expect("serialisation must succeed");
-        assert_eq!(
-            value["kind"], "pendingFlush",
-            "EpochBufferNotFlushed must map to pendingFlush kind"
-        );
-        let message = value["message"].as_str().expect("message must be a string");
-        assert!(
-            !message.contains("aaaaaaaa"),
-            "UUID must not leak into IPC response: {message}"
-        );
     }
 }

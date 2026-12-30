@@ -10,7 +10,7 @@
 //! It widens the crate's API surface for testing purposes only.
 
 use crate::crypto::error::CryptoError;
-use crate::crypto::types::VaultId;
+use crate::crypto::types::{ManifestKey, VaultId};
 use zeroize::Zeroizing;
 
 /// Wraps `storage::cloud::manifest_backup::decrypt_manifest_backup` for fuzzing.
@@ -23,7 +23,11 @@ pub fn decrypt_manifest_backup(
     manifest_key: &[u8; 32],
     vault_id: &VaultId,
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    crate::storage::cloud::manifest_backup::decrypt_manifest_backup(wire, manifest_key, vault_id)
+    let manifest_key = ManifestKey::new(|key| {
+        *key = *manifest_key;
+        Ok::<_, CryptoError>(())
+    })?;
+    crate::storage::cloud::manifest_backup::decrypt_manifest_backup(wire, &manifest_key, vault_id)
 }
 
 /// Wraps `storage::validation::parse_chunk_size_bytes` for fuzzing.

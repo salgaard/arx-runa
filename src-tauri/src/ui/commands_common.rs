@@ -6,25 +6,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use secrecy::SecretBox;
 use zeroize::Zeroizing;
 
 use crate::auth::LifecycleState;
-use crate::auth::staging::staging_directory;
-use crate::crypto::KeyEncryptionKey;
-use crate::storage::cloud::RcloneTransport;
-use crate::storage::cloud::confirmed_upload::discard_lists_of_stopped_work;
-use crate::storage::cloud::connection::Connector;
-use crate::storage::cloud::destination_session::{
-    DestinationSession, DestinationType, get_primary_destination,
-};
-use crate::storage::cloud::login::remove_old_login_files;
-use crate::storage::cloud::pull::discard_pulled_database;
+use crate::auth::session::{OpenVault, VaultHandle};
+use crate::storage::CloudTransport;
+use crate::storage::cloud::destination_session::{DestinationType, get_primary_destination};
 use crate::storage::cloud::storage_folder::{StorageFolder, StorageFolderError};
-use crate::storage::{CloudTransport, SqlCipherMetadataStore, prepare_vault_storage};
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
-use crate::ui::vault_paths::vault_staging_dir;
 
 /// Wrapper for Tauri IPC channels to track closed connections (M3).
 ///
@@ -73,49 +63,25 @@ pub(crate) async fn require_active_session(state: &AppState) -> Result<(), IpcEr
 
 /// Keeps syncs, and everything else that needs the same files or database, from running at the
 /// same time. Fails if one of them is running.
-pub(crate) fn lock_out_sync(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, IpcError> {
-    state
-        .sync_mutex
-        .try_lock()
-        .map_err(|_| IpcError::InvalidInput("A sync is running. Try again when it is done.".into()))
-}
-
-/// Returns what makes connections for the open vault. A lock closes them.
-pub(crate) async fn connector(state: &AppState) -> Result<Connector, IpcError> {
-    Ok(Connector {
-        rclone_binary_path: rclone_binary_path(state.app_handle.get()),
-        connections: state.session_manager.connections().await?,
+pub(crate) fn lock_out_sync(
+    vault: &VaultHandle,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, IpcError> {
+    vault.lock_out_sync().ok_or_else(|| {
+        IpcError::InvalidInput("A sync is running. Try again when it is done.".into())
     })
-}
-
-/// Makes `primary` the storage that the open vault syncs with. rclone only starts when it is needed.
-pub(crate) async fn connect_primary_destination(
-    state: &AppState,
-    store: &SqlCipherMetadataStore,
-    primary: &DestinationSession,
-) -> Result<(), IpcError> {
-    let connector = connector(state).await?;
-    // Needed to share files from Google Drive.
-    let service_account = store.get_gdrive_sharing_config().await.ok().flatten();
-    let service_account = service_account.and_then(|json| serde_json::from_str(&json).ok());
-    let connection = RcloneTransport::new(connector.rclone_binary_path, primary)?
-        .with_sharing_config(service_account);
-    let connection = connector.connections.add(connection)?;
-    state.swap_cloud_transport(connection).await;
-    Ok(())
 }
 
 /// Returns the connection to the vault's storage. Fails if there is none, and says how to get one.
 ///
 /// For a command that is useless without it. A key change works without it, for example.
 pub(crate) async fn connected_storage(
-    state: &AppState,
+    vault: &OpenVault,
 ) -> Result<Arc<dyn CloudTransport>, IpcError> {
-    let transport = state.cloud_transport.read().await.clone();
+    let transport = vault.storage();
     if transport.is_configured() {
         return Ok(transport);
     }
-    if let Some((folder, error)) = refused_storage_folder(state).await {
+    if let Some((folder, error)) = refused_storage_folder(vault).await {
         return Err(IpcError::InvalidInput(format!(
             "The storage folder of this vault can't be used: \"{folder}\". {error} Your files are still \
              there. Add the folder again on the Destinations page, and click \"Set as Primary\"."
@@ -130,8 +96,8 @@ pub(crate) async fn connected_storage(
 
 /// Returns the saved storage folder if it can't be used, with the reason. Versions up to 0.1.10 accepted
 /// folders that this one refuses, and the folder of another system isn't a full path here.
-async fn refused_storage_folder(state: &AppState) -> Option<(String, StorageFolderError)> {
-    let store = state.session_manager.get_metadata_store().await?;
+async fn refused_storage_folder(vault: &OpenVault) -> Option<(String, StorageFolderError)> {
+    let store = vault.store().ok()?;
     let primary = get_primary_destination(&store).await.ok()??;
     if primary.destination_type != DestinationType::LocalPath {
         return None;
@@ -139,31 +105,6 @@ async fn refused_storage_folder(state: &AppState) -> Option<(String, StorageFold
     let error = StorageFolder::parse(&primary.path_prefix).err()?;
     // Without any folder, there is nothing to name.
     (error != StorageFolderError::Missing).then_some((primary.path_prefix, error))
-}
-
-/// Prepares the folder of a vault that was just opened. A failure is only logged, because the vault works
-/// without it.
-pub(crate) async fn prepare_opened_vault(
-    state: &AppState,
-    store: &SqlCipherMetadataStore,
-    vault_id: &str,
-) {
-    let staging_dir = vault_staging_dir(vault_id);
-    if let Err(error) = prepare_vault_storage(store, &staging_dir).await {
-        tracing::warn!(?error, "Failed to prepare the storage of the vault");
-    }
-    // A pull or an upload that was stopped has left a list with the names of all files, and a later key change
-    // doesn't reach it. But a lock doesn't stop a pull, so one can still be running when the vault is opened
-    // again.
-    if let Ok(_nothing_is_running) = lock_out_sync(state) {
-        discard_pulled_database(&staging_dir).await;
-        discard_lists_of_stopped_work(&staging_dir).await;
-        remove_old_login_files(&staging_dir).await;
-        // A key change sends its list from there.
-        if let Ok(staging_of_key_changes) = staging_directory().await {
-            discard_lists_of_stopped_work(&staging_of_key_changes).await;
-        }
-    }
 }
 
 /// Returns the path to the rclone binary.
@@ -238,21 +179,6 @@ pub(crate) fn days_since_epoch_to_date(days: u64) -> (u32, u32, u32) {
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let y = (if m <= 2 { y + 1 } else { y }) as u32;
     (y, m, d)
-}
-
-/// Copies the KEK out of the session guard and wraps it in a `KeyEncryptionKey`.
-///
-/// The intermediate stack copy is wrapped in `Zeroizing` so it is cleared
-/// before the `SecretBox` heap allocation takes ownership.
-pub(crate) async fn extract_kek(state: &AppState) -> Result<KeyEncryptionKey, IpcError> {
-    let kek_raw: Zeroizing<[u8; 32]> = state
-        .session_manager
-        .with_key_encryption_key(|k| Zeroizing::new(*k))
-        .await
-        .map_err(IpcError::from)?;
-    Ok(KeyEncryptionKey::from_secret_box(SecretBox::new(Box::new(
-        *kek_raw,
-    ))))
 }
 
 /// Converts a password `String` to a `Zeroizing<Vec<u8>>`, scrubbing the original.

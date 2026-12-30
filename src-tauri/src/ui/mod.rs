@@ -15,6 +15,7 @@ pub mod state;
 pub mod sync_commands;
 pub mod types;
 pub mod validation;
+mod vault_argument;
 pub(crate) mod vault_paths;
 pub mod video_stream;
 

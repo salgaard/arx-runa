@@ -12,7 +12,7 @@ use super::destination_session::DestinationSession;
 use super::login::Login;
 use super::pause::Pause;
 use super::rclone::RcloneTransport;
-use super::running_rclone::RunningRclone;
+use super::running_rclone::{OnSign, RunningRclone};
 
 /// The waits before the next try when a cloud can't be reached. After a sleep, the internet needs up to half a
 /// minute to come back.
@@ -42,6 +42,8 @@ pub(super) struct Connection {
     is_answering: AtomicBool,
     /// Gets the pauses that the cloud asks for, if somebody wants to know them.
     on_pause: OnceLock<Arc<OnPauseOfRclone>>,
+    /// Is told whenever something happens, for the automatic lock.
+    on_sign: OnceLock<Arc<OnSign>>,
 }
 
 impl Connection {
@@ -54,6 +56,7 @@ impl Connection {
             rclone: tokio::sync::Mutex::default(),
             is_answering: AtomicBool::new(true),
             on_pause: OnceLock::new(),
+            on_sign: OnceLock::new(),
         }
     }
 
@@ -96,7 +99,12 @@ impl Connection {
         tokio::select! {
             biased;
             _ = login.wait_for(Option::is_none) => Err(CloudTransportError::ConnectionClosed),
-            result = work => result,
+            result = work => {
+                if let (Ok(_), Some(on_sign)) = (&result, self.on_sign.get()) {
+                    on_sign();
+                }
+                result
+            }
         }
     }
 
@@ -149,7 +157,10 @@ impl Connection {
                 on_pause(id, pause);
             }
         };
-        let start = RunningRclone::start(&self.binary_path, &login, &self.folder, on_pause);
+        let on_sign = self.on_sign.get().cloned();
+        let on_sign = on_sign.unwrap_or_else(|| Arc::new(|| {}));
+        let start =
+            RunningRclone::start(&self.binary_path, &login, &self.folder, on_pause, on_sign);
         let rclone = start.await?;
         Ok(Arc::clone(running.insert(Arc::new(rclone))))
     }
@@ -186,6 +197,7 @@ pub(crate) struct OpenConnections {
     /// `None` after the lock.
     connections: Arc<Mutex<Option<Vec<Weak<RcloneTransport>>>>>,
     on_pause: Arc<OnPause>,
+    on_sign: Arc<OnSign>,
 }
 
 /// Says that a cloud wants the app to wait, or no longer does.
@@ -203,11 +215,16 @@ type OnPause = dyn Fn(CloudPause) + Send + Sync;
 
 impl OpenConnections {
     /// `on_pause` is called whenever a pause of one of the connections begins, changes or ends, but never after
-    /// [`Self::close`]. It must be quick, and not use the connections.
-    pub(crate) fn new(on_pause: impl Fn(CloudPause) + Send + Sync + 'static) -> Self {
+    /// [`Self::close`]. `on_sign` is called as long as something happens in one of them: something moves, or a cloud
+    /// wants the app to wait. Both must be quick, and not use the connections.
+    pub(crate) fn new(
+        on_pause: impl Fn(CloudPause) + Send + Sync + 'static,
+        on_sign: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         Self {
             connections: Arc::new(Mutex::new(Some(Vec::new()))),
             on_pause: Arc::new(on_pause),
+            on_sign: Arc::new(on_sign),
         }
     }
 
@@ -244,22 +261,26 @@ impl OpenConnections {
         };
         // rclone only starts when the connection is used, so nothing is missed. And it is new, so it has none yet.
         let _ = connection.connection.on_pause.set(Arc::new(on_pause));
+        let _ = (connection.connection.on_sign).set(Arc::clone(&self.on_sign));
         Ok(connection)
     }
 
     /// Closes all connections, and returns when each rclone has ended.
-    pub(crate) async fn close(&self) {
+    ///
+    /// Already the call keeps them from being dropped, before the first `await`: dropping one stops its rclone too, but
+    /// doesn't wait for its end. So call this before anybody lets go of them.
+    pub(crate) fn close(&self) -> impl Future<Output = ()> + use<> {
         let connections = self
             .connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let connections = connections.unwrap_or_default();
-        let open = connections.iter().filter_map(Weak::upgrade);
-        futures_util::future::join_all(open.map(|connection| async move {
-            connection.close().await;
-        }))
-        .await;
+        let open: Vec<_> = connections.iter().filter_map(Weak::upgrade).collect();
+        async move {
+            let close = |connection: Arc<RcloneTransport>| async move { connection.close().await };
+            futures_util::future::join_all(open.into_iter().map(close)).await;
+        }
     }
 }
 
@@ -408,10 +429,11 @@ mod tests {
     #[tokio::test]
     async fn test_nothing_is_said_about_a_pause_after_a_lock() {
         let said = Arc::new(Mutex::new(Vec::new()));
-        let connections = OpenConnections::new({
+        let on_pause = {
             let said = Arc::clone(&said);
             move |pause: CloudPause| said.lock().unwrap().push(pause.pause)
-        });
+        };
+        let connections = OpenConnections::new(on_pause, || {});
         let (login, folder) = (Login::for_folder(), String::new());
         let connection = RcloneTransport::new_for_share(bundled_rclone(), login, folder);
         let connection = connections.add(connection).unwrap();

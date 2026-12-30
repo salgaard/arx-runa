@@ -62,7 +62,7 @@ These are the rules the code must always follow. This page is kept up to date wi
 - The key file, where the user chose to save it, but never in the folder with the vaults.
 - The new login while the user signs in to OneDrive or Google Drive, in a folder in the system's temporary folder. After a crash, the next start of the app removes it. Issue 141 in [Known Issues](../known-issues.md) will end this.
 
-**Cloud logins** are otherwise only in the vault's encrypted database, and in memory while the vault is open: in the app, and in the rclone of each connection ([Decision-015](../architecture-decisions/015-rclone-runs-in-the-background.md)). A lock closes every connection and waits until its rclone has ended. So connect only through the session's `OpenConnections`, or with a `RcloneTransport` that is dropped when the work ends. rclone's log and the `input` in its errors can have the login, so they are never logged or shown. The app only looks in the log for pauses that a cloud asks for (`storage/cloud/pause.rs`).
+**Cloud logins** are otherwise only in the vault's encrypted database, and in memory while the vault is open: in the app, and in the rclone of each connection ([Decision-015](../architecture-decisions/015-rclone-runs-in-the-background.md)). A lock closes every connection and waits until its rclone has ended. So connect only with the `Connector` of the open vault, or with a `RcloneTransport` that is dropped when the work ends. rclone's log and the `input` in its errors can have the login, so they are never logged or shown. The app only looks in the log for pauses that a cloud asks for (`storage/cloud/pause.rs`).
 
 **Accepted limitation — video buffer handoff**: The video streaming handler (`video_stream.rs`) copies decrypted frame bytes into a plain `Vec<u8>` via `.to_vec()` before passing them to Tauri's URI-scheme `ResponseBuilder::body()`. Once Tauri takes ownership the bytes cannot be zeroized; no `Zeroizing` wrapper or explicit wipe is possible within the current Tauri URI-scheme responder API. This is a known, scoped exception to the in-memory transient-plaintext rule. The inline source comment marks the site for future review if the Tauri API gains a zeroize-after-send callback.
 
@@ -98,7 +98,7 @@ These are the rules the code must always follow. This page is kept up to date wi
 
 **Invariant**: The shared file is encrypted again with a new key that is only used for the share. The package uses HPKE (RFC 9180) and has that key as `file_key`, plus `sender_public_key`, inside the encrypted JSON payload. Recipient import must wrap raw `file_key` immediately into `received_shares.file_key_wrapped` for at-rest storage and zeroize the raw bytes after wrapping. The file's own key in the vault and the vault-wide keys (`master_key`, `sqlcipher_key`, `manifest_key`) are never given to the recipient.
 
-**Code**: `sharing/cloud.rs` (`create_share`), `sharing/packages.rs`
+**Code**: `sharing/cloud.rs` (`prepare_share`), `sharing/packages.rs`
 
 **Tests**: `test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext`, `test_import_populates_file_key_wrapped_and_sender_public_key`
 
@@ -144,11 +144,11 @@ These are the rules the code must always follow. This page is kept up to date wi
 
 ### 17) Session key memory lifecycle (`mlock` + zeroize)
 
-**Invariant**: Active `SessionKeys` must be memory-locked (`mlock`/`VirtualLock`) immediately after derivation. They are on memory pages that hold nothing but keys (`SecureBytes`), and a page is only unlocked when its last key is gone. The system locks whole pages and doesn't count how often, so one unlock ends the protection of everything on the page. The keys share pages, because some Linux systems let a program lock only 64 KB, and SQLCipher takes most of that. Copies that the app makes for an upload or a sync are wiped after use, but not locked yet, see issue 111 in [Known Issues](../known-issues.md). On vault lock or session timeout, all session key material must be zeroized before deallocation. `master_key` is scope-limited to the derivation ceremony and zeroized immediately after session keys are installed.
+**Invariant**: Active `SessionKeys` must be memory-locked (`mlock`/`VirtualLock`) immediately after derivation. They are on memory pages that hold nothing but keys (`SecureBytes`), and a page is only unlocked when its last key is gone. The system locks whole pages and doesn't count how often, so one unlock ends the protection of everything on the page. The keys share pages, because some Linux systems let a program lock only 64 KB, and SQLCipher takes most of that. Work that needs a key shares it (`share()`) and never copies it. Some other keys are for a moment in memory that isn't locked, see issue 111 in [Known Issues](../known-issues.md). Everything of an open vault that can hold a key, its database or a login has a marker (`InUse`), and a lock is only done when all of them are gone, also in other threads. All session key material must be zeroized before deallocation. There is only one way to lock, for the button, the timer, an update and the end of the app. `master_key` is scope-limited to the derivation ceremony and zeroized immediately after session keys are installed.
 
-**Code**: `auth/session/keys.rs`, `auth/session/manager.rs` (`lock`), `memory/secure_buffer.rs`, `memory/key_pages.rs`
+**Code**: `auth/session/keys.rs`, `auth/session/place.rs` (`lock`), `auth/session/open_vault.rs`, `crypto/types/vault_key.rs`, `memory/in_use.rs`, `memory/secure_buffer.rs`, `memory/key_pages.rs`
 
-**Tests**: `test_session_keys_derive_returns_memory_lock_failed_when_lock_is_forced_to_fail`, `test_session_keys_buffers_are_zeroed_after_lock`, `test_change_password_new_keys_stay_locked_in_memory`, `test_secure_bytes_drop_keeps_the_other_buffers_locked`, and all in `memory/key_pages.rs`. No test asks macOS if a page is locked
+**Tests**: `test_session_keys_derive_returns_memory_lock_failed_when_lock_is_forced_to_fail`, `test_session_keys_buffers_are_zeroed_after_lock`, `test_change_password_new_keys_stay_locked_in_memory`, `test_secure_bytes_drop_keeps_the_other_buffers_locked`, and all in `crypto/types/vault_key.rs`, `memory/key_pages.rs` and `tests/scenarios_lock_anywhere.rs`. No test asks macOS if a page is locked
 
 ### 18) Vault header and database change together
 
@@ -221,7 +221,7 @@ An upload to a folder that was stopped can leave a part of a header, a list or a
 1. **The operating system is trusted.** Encryption can't protect files on a computer that someone else controls. The same goes for the bundled Rclone program, if it comes from the official release.
 2. **On Windows, SYSTEM and administrators can read the app's files.** `set_file_private_permissions` applies `D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)`. Leaving the two out breaks Windows Defender, Volume Shadow Copy and system recovery, and they are part of the trusted operating system.
 3. **The cloud provider isn't trusted with the contents, only to keep the files.** Changed blobs are found by the BLAKE3 checksum and the encryption, but nothing can stop a provider from deleting them.
-4. **One vault is open at a time.** A device can have several vaults, but `SessionManager` holds one session.
+4. **One vault is open at a time.** A device can have several vaults, but `SessionManager` holds one open vault.
 5. **No codes from authenticator apps.** The key is derived from the login, so every factor must give the same value each time. The key file does, and a time-based code doesn't.
 6. **A share is a copy from the moment it was made.** Later changes to the file aren't shared.
 7. **The cloud can see the vault's tier** (password only, or password and key file). Recovery on a new device needs it to ask for the right things.

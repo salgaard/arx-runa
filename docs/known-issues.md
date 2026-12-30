@@ -40,12 +40,12 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 134` | One open vault, and one way to lock it | 58, 144 | Large |
+| `/fix-issue 134` | The other commands borrow the open vault too | 144 | Medium |
 | `/fix-issue 141` | The backend signs in to a cloud, and saves renewed logins | 57, 63 | Medium |
 | `/fix-issue 135` | The window starts over after a lock | 70, 71, 125 | Small |
 | `/fix-issue 41` | Starting the app twice | | Small |
 | `/fix-issue 66` | Lock when the computer sleeps or the USB drive is removed | 59 | Medium |
-| `/fix-issue 111` | Copies of the keys aren't protected | | Medium |
+| `/fix-issue 111` | Some keys are for a moment in memory that isn't locked | | Small |
 | `/fix-issue 94` | A vault key of its own, in keyrings that are never overwritten | 4, 22, 38, 45, 49, 67, 72, 80, 105, 107, 112, 118, 123, 145 | Large |
 | `/design-review 121` | Sharing, and if Backblaze B2 stays | 19, 20, 64, 65, 98, 109, 114, 146, part of 15 | Review |
 | `/fix-issue 95` | Lists of files that are never overwritten, and one way to merge them. In three parts | 2, 5, 23, 52, 54, 84, 87, 130 | Large |
@@ -63,7 +63,6 @@ This list is also the plan, and there is no other one. So it must be right after
 | 122 | A password change refuses a second recovery phrase | Tested | Small |
 | 101 | A vault with a damaged database can't be fetched again | Read | Small |
 | 136 | Small files that are packed together can be lost in a power cut | Read | Small |
-| 142 | Of two files that are added to an empty vault at the same moment, one can disappear | Tested | Small |
 | 15 | Some points that aren't described here | Read | Large |
 
 ### Everything else: breaks something that people rely on, or weakens the protection
@@ -262,7 +261,7 @@ None of these change how the app works.
 
 ### 41. Starting the app twice can lose a file
 
-**After issue 134:** the lock file belongs to the open vault ([Decision-014](architecture-decisions/014-one-open-vault.md)).
+The lock file belongs to the open vault, `OpenVault` in `src-tauri/src/auth/session` ([Decision-014](architecture-decisions/014-one-open-vault.md)).
 
 **What happens** (only simulated): nothing stops the app from being started twice. If both have the same vault open, the second one takes the parts of a file that the first one is adding for leftovers, and deletes them. And two syncs from one device can run at the same time.
 
@@ -346,17 +345,15 @@ Try the first one after issue 141, because that changes it.
 
 **How to test:** fetch a vault from a backup destination while the primary one is unreachable. Files must open, and the next sync must go to the storage that was chosen.
 
-### 54. A file added during "Pull & Sync" can disappear
+### 54. A change during "Pull & Sync" can disappear
 
-**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The database is then never replaced, only changed row by row.
+**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The database is then never replaced, only changed row by row. Issue 134 already makes it rarer: commands that work in `finish` wait until the database has been replaced.
 
-**What happens:** you add a file while "Pull & Sync" or "Pull latest" is running. The upload says it worked, but the file isn't in the vault afterwards. The encrypted copy on the computer is deleted the next time the vault is opened. New folders and other changes made in the same seconds are lost too.
+**What happens:** you make a folder, or delete, rename or move something, just when "Pull & Sync" or "Pull latest" replaces the local database. It seems to work, but afterwards the change isn't there. That is a moment of normally less than a second. A file that you add then isn't lost any more. Only if its folder is gone after the pull, an error says that it wasn't added.
 
-**Why:** `pull_and_reconcile` (`src-tauri/src/ui/sync_commands.rs`) downloads the cloud's database, adds the files that only this device has, and replaces the local one. Nothing stops `upload_file` from writing to the old database in between. A sync can't run at the same time.
+**Why:** `take_over_list` (`src-tauri/src/ui/sync_commands.rs`) makes a new database from the one of the cloud and the local one, and then puts it in place. The short commands still write to the old one in between. A sync can't run at the same time.
 
-**Suggested fix:** make everything that changes the vault wait until the database has been replaced.
-
-**How to test:** pull from a slow simulated cloud, upload a file while it downloads, and check that the file is there afterwards. A test can call the command, as `test_pull_and_change_of_primary_wait_for_a_running_sync` does.
+**How to test:** make a folder at that moment, and check that it is there afterwards. A test can call the command, as `test_pull_and_change_of_primary_wait_for_a_running_sync` does.
 
 ### 57. The OneDrive login stops working after about 90 days
 
@@ -367,21 +364,6 @@ Try the first one after issue 141, because that changes it.
 **Why:** a [OneDrive login lasts 90 days](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens), and Microsoft gives rclone a new one each time it is used. rclone keeps it in its memory, which is gone when the vault is locked, and the app never copies the new login to the vault. `RunningRclone::login_setting` can already read it. Every session starts with the one from the first day. This follows from the code and Microsoft's documentation. Nobody has waited 90 days to see it.
 
 **An expired login isn't recognised either**, also for Google Drive (tested with an imitation of the sign-in server). rclone says `couldn't fetch token: invalid_grant`. `is_authentication_failure` (`src-tauri/src/storage/cloud/rclone_error.rs`) doesn't look for that, and `sanitise_stderr` then hides the whole line, because it has the word "token" in it. So the user only gets a general error, and doesn't learn that signing in again helps.
-
-### 58. The automatic lock stops a long sync
-
-**Don't fix this on its own:** issue 134 will solve it ([Decision-014](architecture-decisions/014-one-open-vault.md)).
-
-**What happens:** the vault locks after 15 minutes without a click, also while it is syncing. The rest of the upload fails, because the lock ends the connection to the cloud. A first sync of many files easily takes longer than that. The files aren't lost, and the next sync continues where it stopped. A video that plays for more than 15 minutes is stopped in the same way.
-
-**Why:** sync, backup and download only restart the 15 minutes when they begin, and `video_stream.rs` never does.
-
-**Suggested fix:**
-
-- Let the progress of all long commands count as activity, as `add_file` in `src-tauri/src/auth/session/vault_files.rs` does. With `begin_operation`, the vault would stay open forever if a command stands still. Restart the 15 minutes when they end, and when a video asks for more data.
-- The lock button must still work within seconds. So let `lock` send a stop signal: key changes are finished first, but sync, backup and download stop between two blobs. Today, the lock closes their connections at once (`OpenConnections`), and drops a backup. `run_until_locked` in the session manager already does this for the check in "Set as Primary" and for files that are added, but it stops at once and not between two blobs. "Pull & Sync" needs it too: until it notices the lock, the database and two keys stay in memory.
-
-**How to test:** use a session with a short time limit and a slow simulated cloud. The sync must finish, and the vault must lock afterwards. Then lock during a sync: the vault must lock within a few seconds, and the next sync must upload the rest.
 
 ### 59. Removing the USB drive doesn't lock the vault
 
@@ -449,7 +431,7 @@ Smaller points about the structure:
 - **On Backblaze B2, the files are only hidden** when you revoke a share, and B2 keeps them for 30 days. The login is removed, but if that fails, whoever noted the IDs of the files while downloading can still get them until the login expires, at most a week later. Deleting the copies under `shared/` for good (`delete_for_good`) solves that, because the vault still has the file. The removal of the login wasn't tried on the real B2, because the key for the tests may not make other keys: `test_b2_login_of_a_share_works_until_it_is_removed` does it with a key for the whole account.
 - **If revoking fails completely**, the window doesn't show an error.
 
-**Why:** `sweep_expired_shares` (`src-tauri/src/ui/sharing_commands.rs`) is only called by `pull_and_reconcile`, and only calls `sharing::revoke_share`, which doesn't know about logins. The command `revoke_share` removes the login (`remove_share_login` in `src-tauri/src/sharing/revocation.rs`) after the share has been marked as revoked, and only writes an error to the log. `src/shares.rs:285` ignores the error.
+**Why:** `sweep_expired_shares` (`src-tauri/src/ui/sharing_commands.rs`) is only called by `pull_and_reconcile`, and only calls `sharing::revoke_share`, which doesn't know about logins. The command `revoke_share` removes the login first (`remove_share_login` in `src-tauri/src/sharing/revocation.rs`), but marks the share as revoked also if that fails, and only writes an error to the log. `src/shares.rs:285` ignores the error.
 
 **Suggested fix:** put all of it in one function in `sharing`: delete the files, remove the login, and mark the share as revoked last. If a step fails, the share stays active, so it can be tried again. Use the function for expired shares too, call it after every sync, and show errors in the window.
 
@@ -469,7 +451,7 @@ Smaller points about the structure:
 
 ### 66. Sleep doesn't lock the vault, and memory can end up on disk
 
-**After issue 134:** all that is needed then is to call the one way to lock ([Decision-014](architecture-decisions/014-one-open-vault.md)).
+All that is needed is to call the one way to lock, `SessionManager::lock` ([Decision-014](architecture-decisions/014-one-open-vault.md)).
 
 **What happens:** the vault stays open when the computer goes to sleep. If the computer hibernates, everything in memory is saved to disk, also the keys. Decrypted files can be saved to disk without that, because the system may move memory to the disk when it runs low. The app doesn't write any of this itself.
 
@@ -636,7 +618,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 - **How long a device waits in K8.** In the trial, all 912 new files were in the first listing, at most about 2 seconds after the upload. But that was from one place. The trial suggests 10 minutes. Until this is decided, it is one hour.
 - **The exact format of the keyring:** how the password and the phrase lock it, and how each vault key proves it (K12). Try to use only what the app already uses today. Issues 22 and 38 are about what can be read without the password.
 - **What the window offers if a keyring stops the sync and nobody knows its password.** It can be a fake by someone with an old password, or the user has forgotten it. If it is a fake and somebody types the old password, the attacker can read everything new. Refusing every password that was replaced isn't enough as a rule: adding a phrase also makes a new vault key, but keeps the password (K13).
-- How the local database is locked. A password change shouldn't change its key: then nothing has to be replaced while the vault is open ([Decision-014](architecture-decisions/014-one-open-vault.md)). Today, a file that is added during a password change isn't saved, and the error says "Vault database key mismatch" (tested). Solve issue 105 with it, so the format of the database only changes once.
+- How the local database is locked. A password change shouldn't change its key: then nothing has to be replaced while the vault is open ([Decision-014](architecture-decisions/014-one-open-vault.md)). Today, a file that is added during a password change sometimes isn't saved, and the error says "Vault database key mismatch" (tested). That only happens if the password changes while a photo is read, before its encryption begins. Solve issue 105 with it, so the format of the database only changes once.
 
 Then check it as the decision describes under "How the keyring is checked": the list of attacks before it is built, a test for each of them, and at the end a new session that tries to break it.
 
@@ -687,7 +669,7 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 
 **Why:** `authenticate` in `src-tauri/src/auth/session/manager.rs` turns every error of `SqlCipherMetadataStore::open` into `InvalidCredentials`. `StorageError::Io` says that the file can't be used now, and nothing about the password.
 
-**Suggested fix:** return `VaultFilesInUse` for `StorageError::Io`, as `finalize_session_install` does, and don't count it as a wrong try. `swap_active_session` has the same line.
+**Suggested fix:** return `VaultFilesInUse` for `StorageError::Io`, as `finalize_session_install` does, and don't count it as a wrong try. `replace_keys` in `open_vault.rs` has the same line.
 
 **How to test:** on Windows, open `vault.db` without sharing it (`hold_open` in `src-tauri/src/auth/ceremonies/test_support.rs`), and unlock. The error must be `VaultFilesInUse`, and the next try must not have to wait.
 
@@ -729,13 +711,13 @@ The same happens if the user has moved the vault's folder to another drive and p
 
 **How to test:** let the removal fail in the mock cloud and sync: the storage must show it. After a sync where it works, it must be gone.
 
-### 109. An empty shared file arrives as a file full of zeros
+### 109. An empty file can't be shared
 
 **Don't fix this on its own:** the review of sharing (issue 121) decides how.
 
-**What happens** (tested): if you share an empty file from a vault that packs small files together, the other person gets a file of one whole chunk (normally 4 MiB) with only zeros. In other vaults, an empty file can't be shared at all: the error is "Sharing storage error".
+**What happens:** the error is only "Sharing storage error". An empty file that somebody shared with version 0.1.10 or older, from a vault that packs small files together, arrives as a file of one whole chunk (normally 4 MiB) with only zeros.
 
-**Why:** `import_share_package` (`src-tauri/src/sharing/packages.rs`) only saves the size if it is larger than zero. Without it, `ReceivedShare::file_size` returns the size of all chunks, and the package of an empty file has one. In other vaults an empty file has no chunks, and `build_new_file_share` (`src-tauri/src/sharing/cloud.rs`) refuses that.
+**Why:** `import_share_package` (`src-tauri/src/sharing/packages.rs`) only saves the size if it is larger than zero. Without it, `ReceivedShare::file_size` returns the size of all chunks. So `build_new_file_share` (`src-tauri/src/sharing/cloud.rs`) refuses an empty file.
 
 **Suggested fix:** always save the size, and refuse a package that has none. Allow an empty file without chunks in `build_new_file_share`. `EncryptedFile::new` expects no chunks for an empty file, so the package should have none. Check that Google Drive then still has the folder of the share, because it is made by the first upload.
 
@@ -857,27 +839,15 @@ When you connect Backblaze B2, the window says where to make a key, but not whic
 
 **Fix:** say in the window which key to make: one for a single bucket if you don't share, and what the other one can do if you do. Look for a way to share without `writeKeys` in the review. **Test:** with a key for one bucket on a real cloud, sharing must say what is missing, and everything else must work.
 
-### 111. Copies of the keys aren't protected against being written to disk
+### 111. Some keys are for a moment in memory that isn't locked
 
-**After issue 134:** the open vault holds the keys, and running work borrows them ([Decision-014](architecture-decisions/014-one-open-vault.md)). Each key also holds the marker that the lock waits for, so that a key in another thread is counted too. Issue 94 replaces the keys after that, and keeps the new ones in the same place. The names below are those from before issue 94.
+**What happens:** the three keys of the open vault are shared and never copied, in memory that the system can't write to its swap file. But some other keys are in ordinary memory for a short time. If the computer runs low on memory at that moment, such a key can end up on the disk. All of them are wiped after use.
 
-**What happens:** the keys of the open vault are locked in memory, so the system never writes them to its swap file. But while the app uploads, downloads, shares or syncs, it works with copies that aren't locked. If the computer runs low on memory during a long upload, such a copy can end up on the disk. The copies are wiped after use.
+**Which ones:** the master key and the key of the recovery phrase while a vault is opened or its keys change, the keys of single files (`FileKey` in `src-tauri/src/crypto/types/mod.rs`), the copy of the database key that `create` in `src-tauri/src/storage/sqlcipher.rs` gets, and the text with which SQLCipher gets its key.
 
-**Why:** the session has its keys in `SecureBytes`, but the functions that use them want a `KeyEncryptionKey`, `SqlcipherKey` or `ManifestKey` (`src-tauri/src/crypto/types/mod.rs`). Those keep their bytes in a `SecretBox`, which is ordinary memory that is wiped, but not locked. So the keys are copied each time: in `extract_kek`, `extract_sqlcipher_key` and `extract_manifest_key` in the command files, in `auth/ceremonies/helpers.rs`, and in `storage` where the work goes on in another thread. They are also in a `SecretBox` while they are derived (`src-tauri/src/crypto/hkdf.rs`).
+**Suggested fix:** decide for each if it should use `SecureBytes` too. `vault_key.rs` in the same folder shows how. All keys share one locked page, so a few more cost almost nothing. Issue 94 replaces some of these keys, so look at its rules first. SQLCipher keeps its own copy, which only its option `cipher_memory_security` can protect: measure what that costs.
 
-**Suggested fix:** share the keys instead of copying them.
-
-1. The three key types keep their bytes in `SecureBytes`, and `derive_vault_keys` writes straight into them. All keys share one locked page, so this costs almost no locked memory.
-2. `SessionKeys` holds them as `Arc<KeyEncryptionKey>` and so on. An `Arc` is a counted reference: whoever needs a key gets another reference to the same bytes, and the key is wiped when the last one is gone.
-3. The functions that copy a key are removed.
-
-Only deriving the keys can then fail because memory can't be locked, and no longer an upload that is about to start. Most functions already borrow the keys (`&KeyEncryptionKey`), so they stay as they are. Locking the vault already waits for running work before it drops the keys, so they are still wiped then.
-
-The simpler way is to do only the first step and keep copying. But then every copy can fail, and there are still more copies than needed.
-
-**What stays:** the master key, the keys of single files and what SQLCipher needs to open the database are also in ordinary memory for a short time. Decide for each if it should use `SecureBytes` too.
-
-**How to test:** take each key as an upload or a sync gets it, and ask the system if its memory is locked, with `is_locked` from `src-tauri/src/memory/platform`. After the vault is locked, no reference to a key may be left.
+**How to test:** ask the system if the memory of each key is locked, with `is_locked` from `src-tauri/src/memory/platform`, as the tests in `vault_key.rs` do.
 
 ### 112. A new key file is left behind when a key change fails early
 
@@ -1038,38 +1008,25 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **How to test:** add the storage of a vault as a backup too. Put a blob there that isn't on the list yet, and sync. The blob must stay.
 
-### 134. One open vault, and one way to lock it
+### 134. The other commands borrow the open vault too
 
-**What to build:** [Decision-014](architecture-decisions/014-one-open-vault.md). It says what the open vault holds, what a lock stops, and what it waits for.
+**What is there already:** the open vault, the one way to lock and the one timer of [Decision-014](architecture-decisions/014-one-open-vault.md), and all commands that can take long. They get a `VaultHandle` as an argument, and work with the vault in `run` or `finish`.
 
-**Today:**
-
-- Locking is written twice in `src-tauri/src/auth/session/manager.rs`: in `lock` and in `run_timer`. `lock_session`, `delete_vault` and the closing of the window (`src-tauri/src/lib.rs`) each clean up something else after it. The timer leaves the most: the ID in `AppState`, the closed connection, which can have the Google service account for sharing in it, and the downloaded parts of files.
-- A command that has begun goes on after a lock, with copies of the keys and the database.
-- **Quitting with Cmd+Q on a Mac, and an update, don't lock the vault** (read). Only the button that closes the window does it.
+**What is left:** the short commands, such as making a folder or showing the contacts, still ask `SessionManager` for the database (`get_metadata_store`), and call `reset_timer` and `require_active_session` themselves. That is safe: a lock waits until the database is dropped. But a new command can forget one of them, and a command with two steps can get another vault for the second one.
 
 **Steps:**
 
-1. `OpenVault` in `auth/session` gets all parts. The connections are there already (`OpenConnections` in `src-tauri/src/storage/cloud/connection.rs`): a lock closes all of them, and `OpenVault` takes them over from the session. The parts are: keys, database, connection and login, paths, unlock methods, sync status, the paths that may be shown in the file manager, and the locks for syncing and packing. It is made complete, and only then can it be borrowed. A cloud that can't be connected doesn't stop it.
-2. `run` and `finish`, and the marker that the lock waits for. A command gets the vault as an argument (Tauri's `CommandArg`), so it can't forget to ask if one is open. Move all commands to it, a file at a time.
-3. One way to lock, one timer that looks once a second, and `RunEvent::Exit` for every end of the app. On Windows, the updater ends the app itself, so it needs its hook `on_before_exit`.
-4. Remove what isn't needed any more: the gate and its counter, `begin_vault_operation`, `run_until_locked`, `NoOpCloudTransport`, and `active_vault_id` in `AppState`. Downloaded parts of files are removed at the end of a lock, and again when the vault is opened, for after a crash.
+1. Give all commands in `src-tauri/src/ui` that need an open vault a `VaultHandle`, a file at a time. Commands that change the database use `finish`, the others `run`. Only one `finish` runs at a time, so nothing can be written to a database that a pull is replacing (issue 54), and a first folder and a first file can't each make a top folder (`get_or_create_root`).
+2. Remove `get_metadata_store`, `active_vault_id`, `unlock_methods` and `reset_timer` from `SessionManager`, and `require_active_session` from `commands_common.rs`. Tests get the database from the handle.
+3. Send the receipts for shared files in the background (issue 144). In the same command: a lock just after a shared file was saved, while its encrypted parts are removed, gives an error although the file is there.
 
-**Packing small files at a lock must stay for now**, although the decision removes it because a sync packs them. A small file can only be opened once it is packed, and a vault without a storage never syncs. So first let `download_file` read a file that waits in the database.
+`replace_store` and `replace_keys` in `open_vault.rs` stay until issues 94 and 95 are done.
 
-**The last step of adding a file must not be stopped halfway:** the database works on another thread, which goes on when the work is dropped. It could then put the file on the list after the next unlock has removed its parts. So `add_file` in `src-tauri/src/auth/session/vault_files.rs` only stops the encryption, and the lock waits for the rest. The tests in `src-tauri/src/tests/scenarios_lock.rs` check it, and stay. Look for the same in the other commands.
-
-**Work that stands still must not hold back the automatic lock.** The decision says that the timer only counts while nothing is borrowed. But reading a file from a network drive that is gone can take forever without an error, and the vault would then stay open. So `add_file` counts each piece of data that arrives as activity, and the timer goes on in between. Finished parts aren't enough: a photo is read completely before its first part is done, which can take long on a slow drive. Tests check both. Do the same in `run`: a sync gets such signs from its connection (`while_it_moves` in `src-tauri/src/storage/cloud/movement.rs`), or from each blob that is sent or deleted. A pause that a cloud asks for must count as a sign too (`Pause` in `src-tauri/src/storage/cloud/pause.rs`): it can be longer than the time after which the vault locks.
-
-**Look at each step that changes something in the cloud and notes it here:** a lock now stops it halfway, as a crash does. Making or removing the login of a share belongs in `finish` together with the note. Adding a file, a sync and "Pull & Sync" were stopped at every point, and no file was missing. A test does the same with a backup (`test_backup_that_a_lock_stops_anywhere_is_complete_after_the_next_one`). Sharing wasn't tried.
-
-`replace_metadata_store` and `swap_active_session` stay until issues 94 and 95 are done.
-
-**How to test:** for each long command, lock halfway: the lock must be done within a second or two, no key, database or login may be left, and the next try must work. A key change must be finished. With a short time limit and a slow simulated cloud, a sync must finish, and the vault must lock afterwards. Stop each of these flows at every point, lock, open the vault and compare the files. Update the invariants 7 and 17, `.claude/rules/auth.md`, `tauri.md` and `storage.md`, and `docs/how-it-works/unlocking.md`.
+**How to test:** the existing tests, and one that calls each command with a locked vault: the answer must be `vaultLocked`. Correct `.claude/rules/tauri.md` and `auth.md`.
 
 ### 135. The window starts over after a lock
 
-**What to build:** when the backend says that the vault is locked, the window loads itself again ([Decision-014](architecture-decisions/014-one-open-vault.md)). So nothing of the vault is left in it, and answers that come too late have nowhere to go. After issue 134.
+**What to build:** when the backend says that the vault is locked, the window loads itself again ([Decision-014](architecture-decisions/014-one-open-vault.md)). So nothing of the vault is left in it, and answers that come too late have nowhere to go.
 
 **Try this first**, on Windows and Linux, and by hand on a Mac: lock during an upload and during a sync. The list of vaults must be shown within a second, and nothing may be left in the window or go wrong in the next vault. During development, the window already loads itself again while a vault is open, but nobody has tried it at a lock. If it doesn't work, all state of the open vault moves into a component that only exists while a vault is open. That solves the same, but it is more work.
 
@@ -1084,7 +1041,7 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 ### 136. Small files that are packed together can be lost in a power cut
 
-**What happens:** this only affects vaults that pack small files together, which you choose when you make the vault. If the power goes out within seconds after a sync or a lock has packed them, they can be on the list without their contents, and can't be opened. If you delete the originals, they are lost. A sync that has uploaded them is safe.
+**What happens:** this only affects vaults that pack small files together, which you choose when you make the vault. If the power goes out within seconds after a sync has packed them, they can be on the list without their contents, and can't be opened. If you delete the originals, they are lost. A sync that has uploaded them is safe.
 
 **Why:** `pack_into_blob` (`src-tauri/src/storage/vault_ops/epoch_flush.rs`) writes the packed blob with `tokio::fs::write`, which doesn't wait until it is really on the drive. The database does wait, and removes its own copy of the files in the same step. Large files don't have this problem: `write_owner_only` waits for each part.
 
@@ -1112,18 +1069,6 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **How to test:** with an imitation of the sign-in server: a whole sign-in, one that is stopped by a lock, and one that is started while another waits. After that, no rclone may run and the port 53682 must be free. A renewed login is there after a lock and an unlock. If the user signs in again during a sync, the new login must stay. An expired login must lead to "Sign in again". By hand: sign in to both on the real clouds, and change the login of a vault that is in use (issue 46).
 
-### 142. Of two files that are added to an empty vault at the same moment, one can disappear
-
-**What happens:** one of the two files is in the list, and the other isn't, without an error. Its contents are still in the vault, but nothing in the app shows them. If you delete the original, you can't get at the file any more.
-
-It only happens with the very first files of a vault, if both start within a few milliseconds. By hand that is almost impossible: you would have to use "Upload File" and drop another file at once. It was tested with two drops at the same time. The window no longer accepts the second one, but the backend still has the problem.
-
-**Why:** `get_or_create_root` (`src-tauri/src/storage/vault_ops/root_folder.rs`) looks if there is a top folder, and makes one if not. Both files find none, so each makes its own, and only the last one is remembered in `root_id`.
-
-**Suggested fix:** make the top folder together with the vault, so that it is always there. Then `list_directory` doesn't need an answer for a vault without one either. Look at the vaults that are fetched or pulled too: `pull.rs` also calls `get_or_create_root`.
-
-**How to test:** add two files with `SessionManager::add_file` at the same time to a new vault, many times. Both must be in the list each time.
-
 ### 143. The progress of dropped files disappears when a sync ends
 
 **What happens:** you drop files on the window while a sync is running. When the sync ends, the window with the progress disappears, although the files are still being added. They do arrive, and the list shows them at the end. Until then, nothing says that the app is busy, and you can drop more files, which are then added at the same time.
@@ -1136,7 +1081,7 @@ It only happens with the very first files of a vault, if both start within a few
 
 ### 144. Saving a shared file waits for the receipt
 
-**Don't fix this on its own:** issue 134 will solve it. Then a lock and the end of the app stop everything that still runs.
+**Don't fix this on its own:** what is left of issue 134 solves it. A lock and the end of the app already stop everything that still runs.
 
 **What happens:** after you save a file that somebody shared with you, the window with the progress stays until the sender's receipt is sent. It says that the file is already saved. That normally takes a few seconds. But if the connection stops at that moment, it can take some minutes, and meanwhile the window covers the whole app, also the lock button.
 
