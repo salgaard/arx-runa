@@ -31,8 +31,9 @@ The goal is the best design for the problem: optimal, simple, and fitting the re
 
 1. Think of three designs that really differ. The suggested fix in the issue is only a first guess. If there are fewer real choices, say so instead of inventing one.
 2. Test each one against your lists from step 2, and against the decisions in `docs/architecture-decisions/` and the open issues that will change the same code.
-3. Show the user, in plain words: the problem, why you chose this issue if they didn't, each design with its weak points and price, and which one you recommend. Say if the best one goes against a decision, or leaves the cause of another issue in place. Also say what the old code does that will go, and why. Limits and retries are a part of the design, not details for later.
-4. If it is too much for one session, split it into parts that each work on their own, and do the first one.
+3. **Try what the designs depend on** before you show them. Where one only works if a library, tool, system or service behaves in a certain way, try that with a small throwaway test, also if the docs promise it. Say what you couldn't try.
+4. Show the user, in plain words: the problem, why you chose this issue if they didn't, each design with its weak points and price, and which one you recommend. Say if the best one goes against a decision, or leaves the cause of another issue in place. Also say what the old code does that will go, and why. Limits and retries are a part of the design, not details for later.
+5. If it is too much for one session, split it into parts that each work on their own, and do the first one.
 
 **Wait for the user's choice before you build.**
 
