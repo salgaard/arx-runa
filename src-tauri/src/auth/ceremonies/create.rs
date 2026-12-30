@@ -285,6 +285,7 @@ pub async fn create_vault(
 
 #[cfg(test)]
 mod tests {
+    use crate::storage::pipeline::LARGEST_BLOB_BYTES;
     use std::collections::HashMap;
 
     use super::super::test_support::*;
@@ -319,6 +320,7 @@ mod tests {
             &self,
             _remote_path: &str,
             _local_path: &std::path::Path,
+            _: u64,
         ) -> Result<(), CloudTransportError> {
             Err(CloudTransportError::NotFound)
         }
@@ -559,6 +561,7 @@ mod tests {
             .download_blob(
                 VAULT_HEADER_BLOB_NAME,
                 &temp.path().join("header-before.json"),
+                LARGEST_BLOB_BYTES,
             )
             .await
             .expect("existing header must be available");
@@ -591,6 +594,7 @@ mod tests {
             .download_blob(
                 VAULT_HEADER_BLOB_NAME,
                 &temp.path().join("header-after.json"),
+                LARGEST_BLOB_BYTES,
             )
             .await
             .expect("existing header must remain available");
@@ -699,8 +703,11 @@ mod tests {
                 &self,
                 remote_path: &str,
                 local_path: &std::path::Path,
+                largest_size: u64,
             ) -> Result<(), CloudTransportError> {
-                self.0.download_blob(remote_path, local_path).await
+                self.0
+                    .download_blob(remote_path, local_path, largest_size)
+                    .await
             }
 
             async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
@@ -763,8 +770,7 @@ mod tests {
             label: "Local Storage".to_owned(),
             destination_type:
                 crate::storage::cloud::destination_session::DestinationType::LocalPath,
-            rclone_remote_name: "local_storage".to_owned(),
-            rclone_config_blob: String::new(),
+            login: crate::storage::cloud::login::Login::for_folder(),
             bucket: String::new(),
             path_prefix: String::new(),
             is_primary: true,

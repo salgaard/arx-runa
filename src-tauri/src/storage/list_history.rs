@@ -257,7 +257,7 @@ mod tests {
         let list = TestList { store, ..list };
 
         let version = list.store.get_meta("schema_version").await.unwrap();
-        assert_eq!(version.as_deref(), Some("12"));
+        assert_eq!(version.as_deref(), Some("13"));
         list.execute("DELETE FROM nodes WHERE node_id IS NULL")
             .await;
         let history = list.history().await;

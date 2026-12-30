@@ -15,13 +15,6 @@ fn allowlist_regex() -> &'static Regex {
     REGEX.get_or_init(|| Regex::new(REMOTE_PATH_REGEX).expect("remote path regex must compile"))
 }
 
-fn remote_name_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$").expect("remote name regex must compile")
-    })
-}
-
 /// Validates a cloud-relative path used for upload/download/delete/list operations.
 pub fn validate_remote_path(remote_path: &str) -> Result<&str, CloudTransportError> {
     if remote_path.is_empty() {
@@ -60,51 +53,17 @@ pub fn validate_remote_prefix(remote_prefix: &str) -> Result<&str, CloudTranspor
     validate_remote_path(remote_prefix)
 }
 
-/// Validates remote root components and composes a canonical `remote:root` target.
-pub fn compose_remote_root(
-    remote_name: &str,
+/// Checks the bucket and the folder of a vault, and returns the path of that folder in the storage. Both can be
+/// empty.
+pub(crate) fn compose_storage_path(
     bucket: &str,
     path_prefix: &str,
 ) -> Result<String, CloudTransportError> {
-    let remote_name = validate_remote_name(remote_name)?;
     let bucket = validate_remote_root_component("bucket", bucket, true)?;
     let path_prefix = validate_remote_root_component("path_prefix", path_prefix, true)?;
-
-    let mut root_path = String::new();
-    if !bucket.is_empty() {
-        root_path.push_str(bucket);
-    }
-    if !path_prefix.is_empty() {
-        if !root_path.is_empty() {
-            root_path.push('/');
-        }
-        root_path.push_str(path_prefix);
-    }
-
-    if root_path.is_empty() {
-        Ok(format!("{remote_name}:"))
-    } else {
-        Ok(format!("{remote_name}:{root_path}"))
-    }
-}
-
-pub(crate) fn validate_remote_name(remote_name: &str) -> Result<&str, CloudTransportError> {
-    if remote_name.is_empty() {
-        return Err(CloudTransportError::Other(
-            "remote root rejected: remote_name is empty".to_owned(),
-        ));
-    }
-    if remote_name.chars().any(char::is_control) {
-        return Err(CloudTransportError::Other(
-            "remote root rejected: remote_name contains control characters".to_owned(),
-        ));
-    }
-    if !remote_name_regex().is_match(remote_name) {
-        return Err(CloudTransportError::Other(
-            "remote root rejected: remote_name must match [a-zA-Z0-9][a-zA-Z0-9._-]*".to_owned(),
-        ));
-    }
-    Ok(remote_name)
+    let parts = [bucket, path_prefix].into_iter();
+    let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+    Ok(parts.join("/"))
 }
 
 pub(crate) fn validate_remote_root_component<'a>(
@@ -160,9 +119,7 @@ pub(crate) fn validate_remote_root_component<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        compose_remote_root, validate_remote_name, validate_remote_path, validate_remote_prefix,
-    };
+    use super::{compose_storage_path, validate_remote_path, validate_remote_prefix};
     use crate::storage::cloud::CloudTransportError;
 
     #[test]
@@ -207,49 +164,18 @@ mod tests {
     }
 
     #[test]
-    fn test_compose_remote_root_with_bucket_and_prefix() {
-        let root = compose_remote_root("remote-a", "bucket", "vault").unwrap();
-        assert_eq!(root, "remote-a:bucket/vault");
-    }
-
-    #[test]
-    fn test_compose_remote_root_allows_prefix_without_bucket() {
-        let root = compose_remote_root("remote-a", "", "vault").unwrap();
-        assert_eq!(root, "remote-a:vault");
-    }
-
-    #[test]
-    fn test_compose_remote_root_rejects_invalid_remote_name() {
-        let result = compose_remote_root("bad:name", "bucket", "vault");
-        assert!(matches!(result, Err(CloudTransportError::Other(_))));
-    }
-
-    #[test]
-    fn test_compose_remote_root_rejects_bucket_with_slash_boundary() {
-        let result = compose_remote_root("remote", "/bucket", "vault");
-        assert!(matches!(result, Err(CloudTransportError::Other(_))));
-    }
-
-    #[test]
-    fn test_validate_remote_name_rejects_closing_bracket() {
-        let result = validate_remote_name("bad]name");
-        assert!(matches!(result, Err(CloudTransportError::Other(_))));
-    }
-
-    #[test]
-    fn test_validate_remote_name_rejects_newline() {
-        let result = validate_remote_name("bad\nname");
-        assert!(matches!(result, Err(CloudTransportError::Other(_))));
-    }
-
-    #[test]
-    fn test_validate_remote_name_rejects_equals_sign() {
-        let result = validate_remote_name("bad=name");
-        assert!(matches!(result, Err(CloudTransportError::Other(_))));
-    }
-
-    #[test]
-    fn test_validate_remote_name_accepts_arx_uuid_prefix_format() {
-        assert!(validate_remote_name("arx_550e8400").is_ok());
+    fn test_storage_path_has_the_bucket_and_the_folder() {
+        for (bucket, folder, expected) in [
+            ("bucket", "vault", "bucket/vault"),
+            ("bucket", "", "bucket"),
+            ("", "a/vault", "a/vault"),
+            ("", "", ""),
+        ] {
+            assert_eq!(compose_storage_path(bucket, folder).unwrap(), expected);
+        }
+        for (bucket, folder) in [("/bucket", "vault"), ("bucket", "/vault"), ("a:b", "vault")] {
+            let result = compose_storage_path(bucket, folder);
+            assert!(matches!(result, Err(CloudTransportError::Other(_))));
+        }
     }
 }

@@ -562,6 +562,15 @@ async fn test_opening_a_vault_only_removes_lists_that_nobody_uses_any_more() {
         // What rclone leaves when it is stopped during a download.
         lists.push(directory.join("manifest-backup-staging.read-back.e9d9ca26.partial"));
         lists.push(directory.join("vault-header-upload.read-back.e9d9ca26.partial"));
+        lists.push(directory.join("manifest-backup-download.blob"));
+        lists.push(directory.join("manifest-backup-download.blob.e9d9ca26.partial"));
+        for database in [
+            "manifest-export.e9d9ca26.db",
+            "manifest-backup-conflict-probe.db",
+        ] {
+            lists.push(directory.join(database));
+            lists.push(directory.join(format!("{database}-journal")));
+        }
     }
     std::fs::create_dir_all(&staging_dir).unwrap();
     for list in &lists {
@@ -610,6 +619,7 @@ impl<Action: Future<Output = ()> + Send + 'static> CloudTransport for CloudWithS
         &self,
         remote_path: &str,
         local_path: &Path,
+        largest_size: u64,
     ) -> Result<(), CloudTransportError> {
         if remote_path == MANIFEST_BACKUP_BLOB_NAME
             && self.downloads.fetch_add(1, Ordering::SeqCst) == 1
@@ -617,7 +627,9 @@ impl<Action: Future<Output = ()> + Send + 'static> CloudTransport for CloudWithS
             let action = self.action.lock().await.take();
             action.expect("it only happens once").await;
         }
-        self.cloud.download_blob(remote_path, local_path).await
+        self.cloud
+            .download_blob(remote_path, local_path, largest_size)
+            .await
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
@@ -917,8 +929,11 @@ impl CloudTransport for CloudThatNeverAnswers {
         &self,
         remote_path: &str,
         local_path: &Path,
+        largest_size: u64,
     ) -> Result<(), CloudTransportError> {
-        self.cloud.download_blob(remote_path, local_path).await
+        self.cloud
+            .download_blob(remote_path, local_path, largest_size)
+            .await
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {

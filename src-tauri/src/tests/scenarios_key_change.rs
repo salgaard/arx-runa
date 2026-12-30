@@ -19,6 +19,7 @@ use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
+use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 
 /// A storage that can be read, but where every upload fails because it is full.
 #[derive(Debug)]
@@ -45,8 +46,11 @@ impl CloudTransport for FullCloud {
         &self,
         remote_path: &str,
         local_path: &std::path::Path,
+        largest_size: u64,
     ) -> Result<(), CloudTransportError> {
-        self.0.download_blob(remote_path, local_path).await
+        self.0
+            .download_blob(remote_path, local_path, largest_size)
+            .await
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
@@ -126,7 +130,7 @@ pub(super) async fn vault_header_in(cloud: &dyn CloudTransport) -> VaultHeader {
     let directory = temp_dir();
     let path = directory.path().join("header.json");
     cloud
-        .download_blob("vault-header.json", &path)
+        .download_blob("vault-header.json", &path, LARGEST_BLOB_BYTES)
         .await
         .expect("the cloud must have a header");
     serde_json::from_slice(&std::fs::read(path).expect("the header must be readable"))

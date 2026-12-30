@@ -1228,6 +1228,7 @@ pub fn RecoverWithPhrasePage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc_types::ChosenLogin;
 
     #[test]
     fn test_clamp_chunk_size_below_min_returns_min() {
@@ -1291,7 +1292,7 @@ mod tests {
     #[test]
     fn test_describe_storage_shows_only_a_complete_storage() {
         let cloud = Ok(ChosenStorage::Cloud {
-            login: "[secret]".into(),
+            login: ChosenLogin::PastedSection("[secret]".into()),
             bucket: String::new(),
             folder: "arx-runa".into(),
         });

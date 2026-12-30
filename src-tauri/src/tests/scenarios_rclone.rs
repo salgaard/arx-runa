@@ -2,58 +2,31 @@
 
 use std::collections::HashMap;
 
-use crate::storage::{
-    CloudTransport, DestinationSessionPublic, DestinationType, RcloneTransport, SyncConfig,
-    delete_vault_from_cloud,
-};
+use crate::storage::cloud::destination_session::DestinationSession;
+use crate::storage::cloud::login::Login;
+use crate::storage::pipeline::LARGEST_BLOB_BYTES;
+use crate::storage::{CloudTransport, DestinationType, RcloneTransport, delete_vault_from_cloud};
 use crate::tests::bundled_rclone::bundled_rclone;
 
 #[tokio::test]
 async fn test_rclone_transport_round_trip_with_local_remote() {
-    let rclone = bundled_rclone();
     let temp = tempfile::tempdir().expect("tempdir should be created");
-    let remote_name = format!("arx-runa-test-{}", uuid::Uuid::new_v4());
-    let config_path = temp.path().join("rclone.conf");
     let remote_root_dir = temp.path().join("remote-root");
-    let bucket_dir = remote_root_dir.join("bucket");
-    tokio::fs::create_dir_all(&bucket_dir)
-        .await
-        .expect("bucket directory should be created");
+    std::fs::create_dir_all(remote_root_dir.join("bucket")).unwrap();
 
-    let status = tokio::process::Command::new(&rclone)
-        .arg("config")
-        .arg("create")
-        .arg(&remote_name)
-        // Not "local": that has no setting for a folder, and would write in the current one.
-        .arg("alias")
-        .arg(format!("remote={}", remote_root_dir.display()))
-        .arg("--non-interactive")
-        .arg("--config")
-        .arg(&config_path)
-        .status()
-        .await
-        .expect("rclone config create should execute");
-    assert!(status.success(), "rclone config create failed");
-
-    let destination = DestinationSessionPublic {
+    let destination = DestinationSession {
         destination_id: uuid::Uuid::new_v4().hyphenated().to_string(),
         label: "integration".to_owned(),
         destination_type: DestinationType::Cloud,
-        rclone_remote_name: remote_name,
+        // Not "local": that has no setting for a folder, and would write in the current one.
+        login: Login::new("alias", [("remote", remote_root_dir.to_str().unwrap())]),
         bucket: "bucket".to_owned(),
         path_prefix: "vault".to_owned(),
         is_primary: true,
+        device_id: None,
     };
-    let transport = RcloneTransport::new(
-        rclone,
-        config_path.clone(),
-        &destination,
-        SyncConfig {
-            max_concurrent: 1,
-            operation_timeout_seconds: 60,
-        },
-    )
-    .expect("transport should be constructed");
+    let transport = RcloneTransport::new(bundled_rclone(), &destination)
+        .expect("transport should be constructed");
 
     let upload_source = temp.path().join("upload.bin");
     let download_target = temp.path().join("download.bin");
@@ -87,7 +60,7 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
     assert_eq!(found, HashMap::from([(paths[0].clone(), Some(size))]));
 
     transport
-        .download_blob("round-trip/test.blob", &download_target)
+        .download_blob("round-trip/test.blob", &download_target, LARGEST_BLOB_BYTES)
         .await
         .expect("download should succeed");
     assert_eq!(
@@ -109,7 +82,7 @@ async fn test_rclone_transport_round_trip_with_local_remote() {
         .await
         .expect("upload should succeed");
     transport
-        .download_blob("round-trip/test.blob", &download_target)
+        .download_blob("round-trip/test.blob", &download_target, LARGEST_BLOB_BYTES)
         .await
         .expect("download should succeed");
     let replaced = std::fs::read(&download_target).unwrap();

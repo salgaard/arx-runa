@@ -23,15 +23,17 @@ The goal is the best design for the problem: optimal, simple, and fitting the re
 
 1. Read the issue, the ones that the plan says it solves, everything they name, and the code. Line numbers and code may have moved.
 2. Show that the problem is real, with a failing test if you can. If it isn't there any more, stop and say so.
-3. List what a solution must survive here: no connection, a drive that is gone, a lock or crash halfway, two actions or devices at once, another system.
-4. Look for open issues with the same cause.
+3. List what a solution must survive here: no connection, a slow one, a server or drive that is gone or says nothing, a lock or crash halfway, a computer that has slept, two actions or devices at once, another system.
+4. If code will be replaced, list what the old code does that is easy to miss: retries, limits, fallbacks, clean-up, error texts. Its tests show a part of it.
+5. Look for open issues with the same cause.
 
 ## 3. Choose the design with the user
 
 1. Think of three designs that really differ. The suggested fix in the issue is only a first guess. If there are fewer real choices, say so instead of inventing one.
-2. Test each one against your list from step 2, and against the decisions in `docs/architecture-decisions/` and the open issues that will change the same code.
-3. Show the user, in plain words: the problem, why you chose this issue if they didn't, each design with its weak points and price, and which one you recommend. Say if the best one goes against a decision, or leaves the cause of another issue in place.
-4. If it is too much for one session, split it into parts that each work on their own, and do the first one.
+2. Test each one against your lists from step 2, and against the decisions in `docs/architecture-decisions/` and the open issues that will change the same code.
+3. **Try what the designs depend on** before you show them. Where one only works if a library, tool, system or service behaves in a certain way, try that with a small throwaway test, also if the docs promise it. Say what you couldn't try.
+4. Show the user, in plain words: the problem, why you chose this issue if they didn't, each design with its weak points and price, and which one you recommend. Say if the best one goes against a decision, or leaves the cause of another issue in place. Also say what the old code does that will go, and why. Limits and retries are a part of the design, not details for later.
+5. If it is too much for one session, split it into parts that each work on their own, and do the first one.
 
 **Wait for the user's choice before you build.**
 
@@ -39,13 +41,19 @@ The goal is the best design for the problem: optimal, simple, and fitting the re
 
 With several issues, do them one at a time, the most important first. If one that you added yourself is bigger than it looked, leave it in the list and say so.
 
+**Don't build what a later step of the plan replaces.** Write what you learned in the text of that step instead. There are two exceptions, and then the smallest safe fix is enough:
+
+- this change causes the problem or makes it worse
+- it can lose files or let the wrong person in, and there can be a release before that step
+
 1. **Tests first.** See them fail for the right reason. Use the first type that can show the problem, because the later ones are slower and need more setup:
    - a unit test
    - a scenario test, for a whole flow in the backend (`add-scenario-test`)
    - a test on a real cloud, if a mock can't show the problem (`add-scenario-test`)
    - an e2e test, if only the window can show it (`add-e2e-test`)
-2. **Fix the cause**, and look for the same mistake in other places.
-3. **Run all tests.** If the window is affected, also run e2e, and look at the result with `run-app`.
+2. **The riskiest part first**, if other code will use it. Test it, and run `/code-review high` on its files, before the rest uses it.
+3. **Fix the cause**, and look for the same mistake in other places. Only delete a test if the user has agreed in step 3 that what it checks goes.
+4. **Run all tests.** If the window is affected, also run e2e, and look at the result with `run-app`.
 
 ## 5. Judge the design
 
@@ -60,9 +68,15 @@ If you now see a better design, go back to step 3.
 
 ## 6. Review
 
-Run `/code-review`. Fix what is real, important and part of this issue, with a test for each. Everything else goes in `docs/known-issues.md`, by the rules at its top. The repo is public, so those also say where a security hole goes.
+Run `/code-review high`, and sort what it finds before you fix anything:
 
-Review again if a fix changed how something works, and stop when a review finds nothing important. **Go back to step 3 instead of fixing more** if the same part needs a second correction, or if a third review still finds real problems: the design is probably wrong.
+1. **Group it by cause.** If three findings have the same cause, the design of that part is wrong. Go back to step 3 with it, instead of fixing them one by one.
+2. **Fix** what is real, important and part of this issue, with a test for each.
+3. **Everything else** goes in `docs/known-issues.md`, by the rules at its top. The repo is public, so those also say where a security hole goes. What a later step replaces goes in the text of that step, see step 4.
+
+If a fix changed how something works, review again, but only the files that changed: `/code-review low <paths>`. A full review is only needed again after a new design. Stop when a review finds nothing important.
+
+**Also go back to step 3** if the same part needs a second correction, or if a third review still finds real problems.
 
 ## 7. Hand over
 

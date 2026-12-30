@@ -509,6 +509,7 @@ mod sync_to_destination_tests {
         CloudTransport, CloudTransportError, VAULT_HEADER_BLOB_NAME, read_cloud_vault_id,
         upload_vault_header,
     };
+    use crate::storage::pipeline::LARGEST_BLOB_BYTES;
     use crate::storage::staging::ensure_staging_directory;
 
     const DEST_ID: &str = "test-backup-dest";
@@ -602,9 +603,13 @@ mod sync_to_destination_tests {
         );
 
         let verify = ctx.mirror_tmp.path().join("verify.bin");
-        dest.download_blob(&format!("vault/{blob_name}.blob"), &verify)
-            .await
-            .expect("uploaded blob must be reachable on dest transport");
+        dest.download_blob(
+            &format!("vault/{blob_name}.blob"),
+            &verify,
+            LARGEST_BLOB_BYTES,
+        )
+        .await
+        .expect("uploaded blob must be reachable on dest transport");
     }
 
     /// A backup deletes blobs that aren't in this vault, so a folder that holds another
@@ -742,7 +747,7 @@ mod sync_to_destination_tests {
 
         let verify = ctx.staging.path().join("verify.bin");
         let result = dest
-            .download_blob(&format!("vault/{orphan}.blob"), &verify)
+            .download_blob(&format!("vault/{orphan}.blob"), &verify, LARGEST_BLOB_BYTES)
             .await;
         assert!(
             matches!(result, Err(CloudTransportError::NotFound)),
@@ -872,20 +877,28 @@ mod sync_to_destination_tests {
         let verify = ctx.mirror_tmp.path().join("verify.bin");
 
         let result = dest
-            .download_blob(&format!("vault/{orphan}.blob"), &verify)
+            .download_blob(&format!("vault/{orphan}.blob"), &verify, LARGEST_BLOB_BYTES)
             .await;
         assert!(
             matches!(result, Err(CloudTransportError::NotFound)),
             "orphan blob must have been deleted from dest transport"
         );
 
-        dest.download_blob(&format!("vault/{legitimate}.blob"), &verify)
-            .await
-            .expect("legitimate blob must remain");
+        dest.download_blob(
+            &format!("vault/{legitimate}.blob"),
+            &verify,
+            LARGEST_BLOB_BYTES,
+        )
+        .await
+        .expect("legitimate blob must remain");
 
-        dest.download_blob(&format!("vault/{non_uuid}.blob"), &verify)
-            .await
-            .expect("non-UUID-v4 blob must be skipped (not deleted)");
+        dest.download_blob(
+            &format!("vault/{non_uuid}.blob"),
+            &verify,
+            LARGEST_BLOB_BYTES,
+        )
+        .await
+        .expect("non-UUID-v4 blob must be skipped (not deleted)");
     }
 
     /// Empty pending list → returns all-zero counts, no panic.

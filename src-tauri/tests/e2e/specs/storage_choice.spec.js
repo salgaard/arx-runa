@@ -85,8 +85,10 @@ describe("Signing in to a storage", function () {
           throw { kind: "alreadyExists", message: "There is already a vault in this folder." };
         },
       };
+      // Tauri sends a Map as an object too.
+      const asSent = (key, value) => (value instanceof Map ? Object.fromEntries(value) : value);
       const invoke = (command, args) => {
-        window.testCalls.push({ command, args });
+        window.testCalls.push({ command, args: JSON.parse(JSON.stringify(args ?? null, asSent)) });
         return answers[command] ? answers[command]() : core.invoke(command, args);
       };
       window.__TAURI__ = { ...window.__TAURI__, core: { ...core, invoke } };
@@ -111,7 +113,7 @@ describe("Signing in to a storage", function () {
 
   it("lets the user correct the folder name after signing in", async function () {
     await browser.execute(() => {
-      window.testPollAnswer = async () => ({ status: "completed", rclone_config_blob: "[a]\ntype = onedrive\n" });
+      window.testPollAnswer = async () => ({ status: "completed", login: { type: "onedrive", token: "t" } });
     });
     await (await browser.$('//*[contains(text(),"connected successfully")]')).waitForExist({ timeout: 10000 });
     const submit = await browser.$('[data-testid="create-vault-submit"]');
@@ -124,7 +126,7 @@ describe("Signing in to a storage", function () {
     await submit.click();
     await waitForCalls("create_vault", 2);
 
-    const login = "[a]\ntype = onedrive\n";
+    const login = { type: "onedrive", token: "t" };
     assert.deepStrictEqual(
       (await callsOf("create_vault")).map((args) => args.storage),
       ["arx-runa", "second-vault"].map((folder) => ({ kind: "cloud", login, bucket: "", folder })),

@@ -10,6 +10,7 @@ use crate::sharing::cloud::{fetch_received_share_to_local, remove_fetched_blobs}
 use crate::sharing::error::SharingError;
 use crate::sharing::store::{ReceivedShare, SharingStore};
 use crate::storage::CloudTransport;
+use crate::storage::cloud::connection::Connector;
 use crate::storage::error::StorageError;
 use crate::storage::pipeline::{EncryptedChunk, EncryptedFile};
 
@@ -22,12 +23,13 @@ const LARGEST_FILE_TO_OPEN_BYTES: u64 = 50 * 1024 * 1024;
 /// database while something uses it, and decrypting a large file can take minutes.
 pub(crate) struct ReceivedFiles<'a> {
     pub(crate) sharing_store: Arc<dyn SharingStore>,
-    /// Only used if the share package has no login of its own.
+    /// Only used if the share package has no login that rclone knows.
     pub(crate) cloud: &'a dyn CloudTransport,
     pub(crate) key_encryption_key: &'a KeyEncryptionKey,
     /// Gets the encrypted chunks while they are needed.
     pub(crate) staging_directory: &'a Path,
-    pub(crate) rclone_binary_path: Option<PathBuf>,
+    /// Connects to the sender's cloud. Without it, `cloud` is used for every share.
+    pub(crate) connector: Option<Connector>,
 }
 
 impl<'a> ReceivedFiles<'a> {
@@ -106,7 +108,7 @@ impl<'a> ReceivedFiles<'a> {
             blob_length,
             self.cloud,
             self.staging_directory,
-            self.rclone_binary_path,
+            self.connector.as_ref(),
         )
         .await
     }

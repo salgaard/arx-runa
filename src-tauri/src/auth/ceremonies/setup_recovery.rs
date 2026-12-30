@@ -150,6 +150,7 @@ async fn save_new_slot(
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::storage::pipeline::LARGEST_BLOB_BYTES;
     use base64::Engine;
     use bip39::{Language, Mnemonic};
 
@@ -250,6 +251,7 @@ mod tests {
             .download_blob(
                 VAULT_HEADER_BLOB_NAME,
                 &vault._temp.path().join("setup-recovery-header.json"),
+                LARGEST_BLOB_BYTES,
             )
             .await
             .expect("header must be present");

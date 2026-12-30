@@ -97,7 +97,7 @@ pub struct AppState {
     pub(crate) active_vault_id: Arc<RwLock<Option<String>>>,
     /// Mutex preventing concurrent `sync_to_cloud` / `sync_backup` invocations.
     ///
-    /// Guards the shared rclone config files and mirror-temp directory from
+    /// Guards the files in the staging and mirror-temp directories from
     /// races when the UI issues a second sync before the first completes.
     pub(crate) sync_mutex: Arc<tokio::sync::Mutex<()>>,
     /// In-flight OAuth setup subprocesses keyed by opaque setup ID.
@@ -144,6 +144,7 @@ impl CloudTransport for NoOpCloudTransport {
         &self,
         _remote_path: &str,
         _local_path: &std::path::Path,
+        _: u64,
     ) -> Result<(), CloudTransportError> {
         Err(CloudTransportError::Other(
             "cloud transport not configured".into(),

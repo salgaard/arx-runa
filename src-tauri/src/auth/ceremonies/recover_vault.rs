@@ -127,6 +127,7 @@ mod tests {
     use super::super::VAULT_HEADER_BLOB_NAME;
     use super::super::test_support::*;
     use super::*;
+    use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 
     use crate::auth::error::AuthenticationError;
     use crate::auth::{Argon2Params, CreateVaultRequest, Tier, create_vault};
@@ -157,7 +158,11 @@ mod tests {
         let header_bytes = {
             let header_download_path = temp.path().join("recover-vault-header.json");
             cloud
-                .download_blob(VAULT_HEADER_BLOB_NAME, &header_download_path)
+                .download_blob(
+                    VAULT_HEADER_BLOB_NAME,
+                    &header_download_path,
+                    LARGEST_BLOB_BYTES,
+                )
                 .await
                 .expect("header must be present after create_vault");
             tokio::fs::read(header_download_path)
@@ -270,6 +275,7 @@ mod tests {
             .download_blob(
                 VAULT_HEADER_BLOB_NAME,
                 &vault._temp.path().join("recover-vault-floor-header.json"),
+                LARGEST_BLOB_BYTES,
             )
             .await
             .expect("header must be present");

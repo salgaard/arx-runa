@@ -2,12 +2,14 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
+use crate::storage::cloud::login::Login;
 use crate::storage::error::StorageError;
 use crate::storage::validation::parse_chunk_size_bytes;
 
 /// The version that a vault has after all migrations.
-const LATEST_SCHEMA_VERSION: u32 = 12;
+const LATEST_SCHEMA_VERSION: u32 = 13;
 
 /// Canonical SQL schema for Phase 3 manifest storage.
 pub(crate) const CANONICAL_SCHEMA: &str = r#"
@@ -64,8 +66,8 @@ CREATE TABLE destination_sessions (
     label            TEXT NOT NULL,             -- human-readable name
     destination_type TEXT NOT NULL              -- 'cloud', 'external_drive', 'local_path'
                          CHECK (destination_type IN ('cloud', 'external_drive', 'local_path')),
-    rclone_remote_name TEXT NOT NULL,           -- remote name in the session-lived rclone.conf
-    rclone_config_blob TEXT NOT NULL,           -- encrypted Rclone config section (credentials)
+    rclone_remote_name TEXT NOT NULL,           -- removed in version 13
+    rclone_config_blob TEXT NOT NULL,           -- named `login` since version 13
     bucket           TEXT NOT NULL DEFAULT '',  -- bucket/container; empty for local paths
     path_prefix      TEXT NOT NULL DEFAULT '',  -- path prefix within the destination
     is_primary       INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
@@ -719,9 +721,93 @@ pub(crate) fn apply_backup_mode_v12_migration(conn: &Connection) -> Result<(), S
     Ok(())
 }
 
+/// Gives the login of a storage its own form (schema v13): JSON instead of a section of an rclone config, and
+/// without a name for it.
+///
+/// Idempotent: if `schema_version` is already `'13'`, commits immediately and returns.
+/// Must be called after `apply_backup_mode_v12_migration` on any vault opened from disk.
+///
+/// A cloud whose login can't be read is removed from the list, and the user adds it again. A folder has no login.
+pub(crate) fn apply_login_v13_migration(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(StorageError::from_rusqlite)?;
+
+    let version = conn
+        .query_row(
+            "SELECT value FROM manifest_meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(StorageError::from_rusqlite)?
+        .ok_or_else(|| {
+            StorageError::Database("missing manifest_meta key: schema_version".to_owned())
+        })?;
+
+    if is_at_least(&version, 13) {
+        conn.execute_batch("COMMIT")
+            .map_err(StorageError::from_rusqlite)?;
+        return Ok(());
+    }
+
+    let clouds = {
+        let mut statement = conn
+            .prepare(
+                "SELECT destination_id, rclone_config_blob FROM destination_sessions
+                 WHERE destination_type = 'cloud'",
+            )
+            .map_err(StorageError::from_rusqlite)?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                Zeroizing::new(row.get::<_, String>(1)?),
+            ))
+        });
+        rows.and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(StorageError::from_rusqlite)?
+    };
+    for (destination_id, section) in clouds {
+        let login = Login::from_section(&section).ok();
+        let login = login.and_then(|login| serde_json::to_string(&login).ok());
+        let changed = match login.map(Zeroizing::new) {
+            Some(login) => conn.execute(
+                "UPDATE destination_sessions SET rclone_config_blob = ?2 WHERE destination_id = ?1",
+                (&destination_id, &*login),
+            ),
+            None => {
+                tracing::warn!(
+                    destination_id,
+                    "the login of a storage can't be read any more"
+                );
+                conn.execute(
+                    "DELETE FROM destination_sessions WHERE destination_id = ?1",
+                    [&destination_id],
+                )
+            }
+        };
+        changed.map_err(StorageError::from_rusqlite)?;
+    }
+
+    conn.execute_batch(
+        "
+        ALTER TABLE destination_sessions RENAME COLUMN rclone_config_blob TO login;
+        ALTER TABLE destination_sessions DROP COLUMN rclone_remote_name;
+        UPDATE manifest_meta SET value = '13' WHERE key = 'schema_version';
+        ",
+    )
+    .map_err(StorageError::from_rusqlite)?;
+
+    conn.execute_batch("COMMIT")
+        .map_err(StorageError::from_rusqlite)?;
+
+    Ok(())
+}
+
 /// SQL that turns the database of a new vault into one from version 0.1.10, which had schema v10.
 #[cfg(test)]
 pub(crate) const BACK_TO_SCHEMA_V10: &str = "
+    ALTER TABLE destination_sessions RENAME COLUMN login TO rclone_config_blob;
+    ALTER TABLE destination_sessions ADD COLUMN rclone_remote_name TEXT NOT NULL DEFAULT '';
     ALTER TABLE destination_sessions ADD COLUMN backup_mode TEXT
         CHECK (backup_mode IS NULL OR backup_mode IN ('mirror', 'accumulating'));
     DROP TRIGGER record_deletion;

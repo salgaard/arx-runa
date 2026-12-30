@@ -8,9 +8,11 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
+use super::scenarios_destinations::StopsAnswering;
 use super::scenarios_key_change::{
     FullCloud, change_test_password, recover_test_vault_with, rotate_test_key_file,
     set_up_test_recovery,
@@ -101,8 +103,11 @@ impl CloudTransport for CloudWithHistory {
         &self,
         remote_path: &str,
         local_path: &Path,
+        largest_size: u64,
     ) -> Result<(), CloudTransportError> {
-        self.cloud.download_blob(remote_path, local_path).await
+        self.cloud
+            .download_blob(remote_path, local_path, largest_size)
+            .await
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
@@ -179,9 +184,12 @@ impl CloudTransport for CloudThatDisconnects {
         &self,
         remote_path: &str,
         local_path: &Path,
+        largest_size: u64,
     ) -> Result<(), CloudTransportError> {
         self.check_connection()?;
-        self.cloud.download_blob(remote_path, local_path).await
+        self.cloud
+            .download_blob(remote_path, local_path, largest_size)
+            .await
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
@@ -386,6 +394,37 @@ async fn test_next_sync_finishes_a_key_change_that_was_interrupted_anywhere() {
         changes += 1;
     }
     assert_eq!(changes, 4);
+}
+
+/// A lock waits for a key change. So a cloud that takes the connection but says nothing must not hold it back forever.
+/// The time is only simulated.
+#[tokio::test]
+async fn test_key_change_ends_when_the_cloud_says_nothing_any_more() {
+    let mut outcomes = Vec::new();
+    while outcomes.last() != Some(&Some(true)) {
+        let answers = outcomes.len();
+        assert!(answers < 50, "it never works: {outcomes:?}");
+        let vault = create_vault_on_disk(Tier::One).await;
+        vault.sync_with(&vault.cloud).await.unwrap();
+        let cloud = StopsAnswering::after(answers, &vault.cloud);
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+
+        let has_new_keys = change_test_password(&vault, &cloud, None).await.ok();
+
+        let took = started.elapsed();
+        tokio::time::resume();
+        assert!(took < Duration::from_secs(16 * 60), "{answers}: {took:?}");
+        if has_new_keys.is_some() {
+            let needs_sync = cloud_needs_new_keys(&vault.session).await;
+            assert_eq!(has_new_keys, needs_sync.map(|needs_sync| !needs_sync));
+        }
+        outcomes.push(has_new_keys);
+        vault.session.lock().await;
+    }
+    // First nothing is changed, then only the cloud isn't complete, and then everything has worked.
+    assert_eq!(outcomes.first(), Some(&None));
+    assert!(outcomes.contains(&Some(false)), "{outcomes:?}");
 }
 
 /// If a backup keeps its old keys, both parts of it are old, and the window must show that.

@@ -29,6 +29,7 @@ use crate::storage::cloud::mock::MockCloudTransport;
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
+use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 use crate::storage::{MetadataStore, SyncError};
 use crate::ui::auth_commands::{
     change_password, recover_vault_from_cloud, rotate_key_file, setup_recovery,
@@ -44,7 +45,7 @@ pub(super) async fn contents_of(cloud: &MockCloudTransport) -> BTreeMap<String, 
     let mut contents = BTreeMap::new();
     for name in cloud.list_blobs("").await.expect("the cloud must answer") {
         cloud
-            .download_blob(&name, &path)
+            .download_blob(&name, &path, LARGEST_BLOB_BYTES)
             .await
             .expect("the file must be there");
         contents.insert(
@@ -146,8 +147,11 @@ impl CloudTransport for CloudWithEvent {
         &self,
         remote_path: &str,
         local_path: &std::path::Path,
+        largest_size: u64,
     ) -> Result<(), CloudTransportError> {
-        self.cloud.download_blob(remote_path, local_path).await
+        self.cloud
+            .download_blob(remote_path, local_path, largest_size)
+            .await
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
@@ -999,8 +1003,11 @@ impl CloudTransport for CloudThatChecksTheNote<'_> {
         &self,
         remote_path: &str,
         local_path: &std::path::Path,
+        largest_size: u64,
     ) -> Result<(), CloudTransportError> {
-        self.cloud.download_blob(remote_path, local_path).await
+        self.cloud
+            .download_blob(remote_path, local_path, largest_size)
+            .await
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {

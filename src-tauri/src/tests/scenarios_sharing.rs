@@ -25,8 +25,10 @@ use crate::sharing::{
     Contact, ContactId, DisplayName, FileShareSnapshot, ReceivedFiles, ReceivedShare, ShareRecord,
     SharingError, SharingStore, X25519PublicKey, create_share_package, import_share_package,
 };
+use crate::storage::cloud::connection::Connector;
 use crate::storage::cloud::mock::MockCloudTransport;
 use crate::storage::mock::MockMetadataStore;
+use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 use crate::storage::{CloudTransport, MetadataStore, Node, NodeType, upload_file};
 use crate::tests::scenarios_two_devices::{contents_of, restore};
 use crate::ui::error::IpcError;
@@ -449,7 +451,7 @@ async fn test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext()
         let remote = format!("{path_prefix}{blob_uuid}.blob");
         let local = download_dir.path().join(format!("{blob_uuid}.blob"));
         cloud
-            .download_blob(&remote, &local)
+            .download_blob(&remote, &local, LARGEST_BLOB_BYTES)
             .await
             .expect("download shared blob");
         let blob_bytes = tokio::fs::read(&local).await.expect("read shared blob");
@@ -793,7 +795,11 @@ async fn test_damaged_received_file_is_refused_and_leaves_nothing() {
     let path = directory.path().join("chunk");
     let refused = IpcError::InternalError("Decryption failed".into());
 
-    vault.cloud.download_blob(last, &path).await.unwrap();
+    vault
+        .cloud
+        .download_blob(last, &path, LARGEST_BLOB_BYTES)
+        .await
+        .unwrap();
     let intact = std::fs::read(&path).unwrap();
     let mut changed = intact.clone();
     changed[1000] ^= 1;
@@ -810,7 +816,11 @@ async fn test_damaged_received_file_is_refused_and_leaves_nothing() {
     vault.cloud.upload_blob(&path, last).await.unwrap();
     vault.preview().await.expect("the intact file must open");
 
-    vault.cloud.download_blob(first, &path).await.unwrap();
+    vault
+        .cloud
+        .download_blob(first, &path, LARGEST_BLOB_BYTES)
+        .await
+        .unwrap();
     vault.cloud.upload_blob(&path, second).await.unwrap();
     assert_refused(&vault, &refused, "a chunk is in the wrong place").await;
     vault.finish().await;
@@ -818,22 +828,24 @@ async fn test_damaged_received_file_is_refused_and_leaves_nothing() {
 
 /// The sender's cloud can hold something else than the package says. It must not fill the disk.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_received_file_with_larger_or_empty_chunks_is_refused_without_downloading_them() {
+async fn test_received_file_with_chunks_of_another_size_is_refused_and_large_ones_are_not_downloaded()
+ {
     let vault = VaultWithReceivedFile::new("report.txt", b"the shared file").await;
     let chunks = vault.chunks_in_cloud().await;
     let directory = temp_dir();
     let path = directory.path().join("chunk");
     let chunk_length = TEST_CHUNK_SIZE_BYTES as usize + 40;
-    let refused = IpcError::CloudError("Cloud share operation failed".into());
+    let too_large = IpcError::CloudError("Cloud share operation failed".into());
+    let damaged = IpcError::InternalError("Decryption failed".into());
 
-    for (length, why) in [
-        (chunk_length + 1, "it is one byte larger"),
-        (chunk_length * 20, "it is much larger"),
-        (0, "it is empty"),
+    for (length, refused, why) in [
+        (chunk_length + 1, &too_large, "it is one byte larger"),
+        (chunk_length * 20, &too_large, "it is much larger"),
+        (0, &damaged, "it is empty"),
     ] {
         std::fs::write(&path, vec![0u8; length]).unwrap();
         vault.cloud.upload_blob(&path, &chunks[0]).await.unwrap();
-        assert_refused(&vault, &refused, why).await;
+        assert_refused(&vault, refused, why).await;
     }
 
     assert!(vault.cloud.largest_download() <= chunk_length);
@@ -867,7 +879,10 @@ async fn test_share_id_that_is_a_path_does_not_touch_other_files() {
         cloud: &vault.cloud,
         key_encryption_key: &key_encryption_key,
         staging_directory: &vault.staging_directory,
-        rclone_binary_path: Some(other_directory.join("no rclone here")),
+        connector: Some(Connector {
+            rclone_binary_path: other_directory.join("no rclone here"),
+            connections: state.session_manager.connections().await.unwrap(),
+        }),
     };
     received_files
         .open(share_id, 1_700_000_000)

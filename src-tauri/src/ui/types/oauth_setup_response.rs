@@ -3,6 +3,7 @@
 use serde::Serialize;
 
 use crate::storage::cloud::DriveChoice as WizardDriveChoice;
+use crate::storage::cloud::login::Login;
 
 /// A drive offered by the OneDrive chooser, surfaced to the UI picker.
 #[derive(Debug, Clone, Serialize)]
@@ -46,10 +47,10 @@ pub enum OauthPollResponse {
         /// Drives to present in the picker.
         drives: Vec<DriveChoice>,
     },
-    /// OAuth completed. `rclone_config_blob` is the credential INI stanza.
+    /// OAuth completed.
     Completed {
-        /// Serialised rclone INI stanza — pass directly to `add_destination`.
-        rclone_config_blob: String,
+        /// Pass it directly to `add_destination`.
+        login: Login,
     },
     /// OAuth flow failed. Show `message` and offer a retry.
     Failed {

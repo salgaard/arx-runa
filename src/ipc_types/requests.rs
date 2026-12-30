@@ -3,7 +3,7 @@
 use serde::Serialize;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::ipc_types::ChosenStorage;
+use crate::ipc_types::{ChosenStorage, Login};
 
 /// Argument payload for the `list_directory` Tauri command.
 #[derive(Debug, Clone, Serialize)]
@@ -318,13 +318,13 @@ pub struct BeginGoogleDriveSetupRequest {
 }
 
 /// Argument payload for the `replace_google_drive_login` Tauri command.
-#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceGoogleDriveLoginRequest {
     /// The Google Drive destination that gets the new login.
     pub destination_id: String,
     /// The login from a finished Google Drive setup.
-    pub rclone_config_blob: String,
+    pub login: Login,
 }
 
 /// Argument payload for the `poll_oauth_setup` Tauri command.

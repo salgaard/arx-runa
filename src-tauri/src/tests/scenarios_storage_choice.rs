@@ -12,14 +12,16 @@ use crate::auth::ceremonies::test_support::{
     test_session_manager,
 };
 use crate::storage::cloud::chosen_storage::{
-    ChosenStorage, ChosenStorageError, StorageUse, TemporaryConnection, prepare_for_new_vault,
+    ChosenLogin, ChosenStorage, ChosenStorageError, StorageUse, prepare_for_new_vault,
 };
 use crate::storage::cloud::destination_session::{
     DestinationType, insert_destination_session, list_destination_sessions, set_primary_destination,
 };
 use crate::storage::cloud::mock::MockCloudTransport;
 use crate::storage::cloud::storage_folder::StorageFolderError;
-use crate::storage::cloud::{CloudTransport, CloudTransportError, VAULT_HEADER_BLOB_NAME};
+use crate::storage::cloud::{
+    CloudTransport, CloudTransportError, RcloneTransport, VAULT_HEADER_BLOB_NAME,
+};
 use crate::storage::device_id::get_or_create_device_id;
 use crate::tests::bundled_rclone::bundled_rclone;
 use crate::ui::auth_commands::{create_vault, setup_recovery, try_build_and_swap_rclone_transport};
@@ -40,7 +42,7 @@ fn folder(path: impl AsRef<Path>) -> ChosenStorage {
 
 fn cloud(login: &str, bucket: &str, folder: &str) -> ChosenStorage {
     ChosenStorage::Cloud {
-        login: login.to_owned(),
+        login: ChosenLogin::PastedSection(login.to_owned()),
         bucket: bucket.to_owned(),
         folder: folder.to_owned(),
     }
@@ -306,30 +308,30 @@ async fn test_new_vault_is_refused_where_a_vault_already_is() {
     assert!(matches!(result, Err(ChosenStorageError::HasAVault)));
 }
 
-/// Saves a file in the folder with the real rclone, and reads it back without rclone.
+/// Saves a file in the folder with the real rclone, and reads it back with and without rclone.
 async fn assert_rclone_can_use(chosen: &Path, on_disk: &Path) {
     let destination = folder(chosen)
         .into_destination(StorageUse::NewVault)
         .await
         .unwrap();
-    let connection = TemporaryConnection::open(&destination, bundled_rclone())
-        .await
-        .unwrap();
-    prepare_for_new_vault(&destination, connection.transport())
+    let connection = RcloneTransport::new(bundled_rclone(), &destination).unwrap();
+    prepare_for_new_vault(&destination, &connection)
         .await
         .unwrap();
     let directory = temp_dir();
     let file = directory.path().join("file");
     std::fs::write(&file, "content").unwrap();
 
-    connection
-        .transport()
-        .upload_blob(&file, "vault/a.blob")
-        .await
-        .unwrap();
+    connection.upload_blob(&file, "vault/a.blob").await.unwrap();
 
     let saved = std::fs::read_to_string(on_disk.join("vault").join("a.blob"));
     assert_eq!(saved.unwrap(), "content", "{}", chosen.display());
+    let fetched = directory.path().join("fetched");
+    connection
+        .download_blob("vault/a.blob", &fetched, 7)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(fetched).unwrap(), "content");
 }
 
 #[tokio::test]
@@ -341,6 +343,7 @@ async fn test_rclone_saves_in_exactly_the_folder_that_was_chosen() {
         "my vault, version 1..2 (æ)",
         "写真：2024？",
         "a‛b．",
+        "my [vault], #1 %20 ; 'x'",
     ] {
         let chosen = directory.path().join(name);
         assert_rclone_can_use(&chosen, &chosen).await;

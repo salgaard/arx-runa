@@ -19,7 +19,7 @@ use crate::storage::metadata_store::MetadataStore;
 use crate::storage::schema::{
     apply_backup_mode_v12_migration, apply_backup_v5_migration, apply_canonical_schema,
     apply_device_id_v7_migration, apply_epoch_v2_migration, apply_file_shares_v10_migration,
-    apply_gdrive_sharing_v8_migration, apply_list_history_v11_migration,
+    apply_gdrive_sharing_v8_migration, apply_list_history_v11_migration, apply_login_v13_migration,
     apply_pending_backup_v6_migration, apply_shares_cascade_v9_migration,
     apply_sharing_v3_migration, apply_sharing_v4_migration, seed_manifest_meta,
     validate_manifest_meta, validate_schema_integrity, verify_sqlcipher_key,
@@ -55,8 +55,7 @@ pub(crate) struct DestinationSessionRow {
     pub destination_id: String,
     pub label: String,
     pub destination_type: String,
-    pub rclone_remote_name: String,
-    pub rclone_config_blob: String,
+    pub login: String,
     pub bucket: String,
     pub path_prefix: String,
     pub is_primary: bool,
@@ -81,6 +80,7 @@ impl SqlCipherMetadataStore {
             apply_file_shares_v10_migration(&conn)?;
             apply_list_history_v11_migration(&conn)?;
             apply_backup_mode_v12_migration(&conn)?;
+            apply_login_v13_migration(&conn)?;
             validate_schema_integrity(&conn)?;
             validate_manifest_meta(&conn)?;
             Ok(conn)
@@ -118,6 +118,7 @@ impl SqlCipherMetadataStore {
             apply_file_shares_v10_migration(&conn)?;
             apply_list_history_v11_migration(&conn)?;
             apply_backup_mode_v12_migration(&conn)?;
+            apply_login_v13_migration(&conn)?;
             validate_schema_integrity(&conn)?;
             validate_manifest_meta(&conn)?;
             validate_create_immutable_meta_matches(
@@ -413,8 +414,7 @@ impl SqlCipherMetadataStore {
         destination_id: String,
         label: String,
         destination_type: String,
-        rclone_remote_name: String,
-        rclone_config_blob: String,
+        login: String,
         bucket: String,
         path_prefix: String,
         is_primary: bool,
@@ -443,15 +443,14 @@ impl SqlCipherMetadataStore {
             }
             tx.execute(
                 "INSERT INTO destination_sessions (
-                    destination_id, label, destination_type, rclone_remote_name, rclone_config_blob,
-                    bucket, path_prefix, is_primary, created_at, device_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    destination_id, label, destination_type, login, bucket, path_prefix, is_primary,
+                    created_at, device_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     destination_id,
                     label,
                     destination_type,
-                    rclone_remote_name,
-                    rclone_config_blob,
+                    login,
                     bucket,
                     path_prefix,
                     if is_primary { 1 } else { 0 },
@@ -477,8 +476,8 @@ impl SqlCipherMetadataStore {
         self.with_connection_blocking(move |conn| {
             let mut statement = conn
                 .prepare(
-                    "SELECT destination_id, label, destination_type, rclone_remote_name,
-                            rclone_config_blob, bucket, path_prefix, is_primary, device_id
+                    "SELECT destination_id, label, destination_type, login, bucket, path_prefix,
+                            is_primary, device_id
                      FROM destination_sessions
                      ORDER BY created_at ASC, destination_id ASC",
                 )
@@ -489,12 +488,11 @@ impl SqlCipherMetadataStore {
                         destination_id: row.get(0)?,
                         label: row.get(1)?,
                         destination_type: row.get(2)?,
-                        rclone_remote_name: row.get(3)?,
-                        rclone_config_blob: row.get(4)?,
-                        bucket: row.get(5)?,
-                        path_prefix: row.get(6)?,
-                        is_primary: row.get::<_, i64>(7)? == 1,
-                        device_id: row.get(8)?,
+                        login: row.get(3)?,
+                        bucket: row.get(4)?,
+                        path_prefix: row.get(5)?,
+                        is_primary: row.get::<_, i64>(6)? == 1,
+                        device_id: row.get(7)?,
                     })
                 })
                 .map_err(StorageError::from_rusqlite)?;
@@ -517,8 +515,8 @@ impl SqlCipherMetadataStore {
     ) -> Result<Option<DestinationSessionRow>, StorageError> {
         self.with_connection_blocking(move |conn| {
             conn.query_row(
-                "SELECT destination_id, label, destination_type, rclone_remote_name,
-                        rclone_config_blob, bucket, path_prefix, is_primary, device_id
+                "SELECT destination_id, label, destination_type, login, bucket, path_prefix,
+                        is_primary, device_id
                  FROM destination_sessions
                  WHERE is_primary = 1
                  LIMIT 1",
@@ -528,12 +526,11 @@ impl SqlCipherMetadataStore {
                         destination_id: row.get(0)?,
                         label: row.get(1)?,
                         destination_type: row.get(2)?,
-                        rclone_remote_name: row.get(3)?,
-                        rclone_config_blob: row.get(4)?,
-                        bucket: row.get(5)?,
-                        path_prefix: row.get(6)?,
-                        is_primary: row.get::<_, i64>(7)? == 1,
-                        device_id: row.get(8)?,
+                        login: row.get(3)?,
+                        bucket: row.get(4)?,
+                        path_prefix: row.get(5)?,
+                        is_primary: row.get::<_, i64>(6)? == 1,
+                        device_id: row.get(7)?,
                     })
                 },
             )
@@ -567,16 +564,16 @@ impl SqlCipherMetadataStore {
     /// Returns `StorageError::NotFound` if `destination_id` does not exist.
     /// Intentionally SQLCipher-specific; this method is not exposed on
     /// [`MetadataStore`].
-    pub(crate) async fn update_destination_rclone_config(
+    pub(crate) async fn update_destination_login(
         &self,
         destination_id: String,
-        rclone_config_blob: String,
+        login: String,
     ) -> Result<(), StorageError> {
         self.with_connection_blocking(move |conn| {
             let rows_changed = conn
                 .execute(
-                    "UPDATE destination_sessions SET rclone_config_blob = ?2 WHERE destination_id = ?1",
-                    params![destination_id, rclone_config_blob],
+                    "UPDATE destination_sessions SET login = ?2 WHERE destination_id = ?1",
+                    params![destination_id, login],
                 )
                 .map_err(StorageError::from_rusqlite)?;
             if rows_changed == 0 {

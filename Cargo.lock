@@ -131,6 +131,7 @@ dependencies = [
  "base64 0.22.1",
  "bip39",
  "blake3",
+ "bytes",
  "chacha20 0.9.1",
  "chacha20poly1305",
  "core-foundation",

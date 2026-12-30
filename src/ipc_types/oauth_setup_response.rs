@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use super::Login;
+
 /// A drive offered by the OneDrive chooser, shown in the drive-picker dialog.
 ///
 /// Mirror of `src-tauri/src/ui/types/oauth_setup_response.rs::DriveChoice`.
@@ -27,7 +29,7 @@ pub struct BeginOauthSetupResponse {
 /// Returned by `poll_oauth_setup`.
 ///
 /// Mirror of `src-tauri/src/ui/types/oauth_setup_response.rs::OauthPollResponse`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "status")]
 pub enum OauthPollResponse {
     /// OAuth callback not yet received; poll again.
@@ -39,11 +41,11 @@ pub enum OauthPollResponse {
         /// Drives to present in the picker.
         drives: Vec<DriveChoice>,
     },
-    /// OAuth completed; `rclone_config_blob` must be passed to `add_destination`.
+    /// OAuth completed; the login must be passed to `add_destination`.
     #[serde(rename = "completed")]
     Completed {
-        /// Serialised rclone INI stanza.
-        rclone_config_blob: String,
+        /// What the user has signed in with.
+        login: Login,
     },
     /// OAuth flow failed; display `message` and offer a retry.
     #[serde(rename = "failed")]

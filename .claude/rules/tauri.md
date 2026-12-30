@@ -24,7 +24,7 @@ paths:
 - `tauri::State<T>` for config — never for keys (mlocked memory)
 - Errors reach the window only as `IpcError`: map them in `ui/error.rs`, not in each command
 - The open database belongs to the session, not to `AppState`: get it with `session_manager.get_metadata_store()`, which returns `Option<Arc<SqlCipherMetadataStore>>` (`None` when the vault is locked)
-- `AppState.cloud_transport` is `Arc<RwLock<Arc<dyn CloudTransport>>>`; `NoOpCloudTransport` default; `RcloneTransport` installed on `authenticate`/`create_vault`, reset by `lock_session` and `delete_vault`, and before another vault is connected, but not by the idle-timeout lock; a command that is useless without a storage gets it with `connected_storage(&state)`, which tells the user how to add one; write lock held only during swap — never across long ops
+- `AppState.cloud_transport` is `Arc<RwLock<Arc<dyn CloudTransport>>>`; `NoOpCloudTransport` default; `RcloneTransport` installed on `authenticate`/`create_vault`, reset by `lock_session` and `delete_vault`, and before another vault is connected. After the idle-timeout lock it is still there, but closed; a command that is useless without a storage gets it with `connected_storage(&state)`, which tells the user how to add one; write lock held only during swap — never across long ops
 - `"device-event"` Tauri event: `{ kind: "mounted" | "unmounted", mountPath: String }` (camelCase serde); emitted from `DeviceMonitor::watch()` via `Builder::setup()` subscriber; `emit` errors logged at `warn!`, don't terminate loop
 - Zero-Trace audit tests: `src-tauri/src/ui/security_audit.rs` `#[cfg(test)] mod security_audit`; `cargo test -p arx-runa-tauri ui::security`; must NOT embed real secret data
 
@@ -33,4 +33,4 @@ paths:
 - Capabilities: deny-by-default; never `"windows": ["*"]` with sensitive permissions; no remote URLs. The window gets `core:default`, the two file dialogs and the app's own commands, nothing else: a test in `ui/security_audit.rs` checks it
 - Command whitelist: `AppManifest::commands()` in `src-tauri/build.rs`; a new command goes there, in `generate_handler!`, and as `allow-<command>` in `src-tauri/capabilities/default.json`
 - Never expose: key material, internal paths, debug commands
-- Plugins: minimal surface; never `shell`, `http`, `clipboard` or file system access. Only the backend starts rclone, with `tokio::process`. Links open through the `open_url` command; `dialog:allow-save` only where a command needs a destination path
+- Plugins: minimal surface; never `shell`, `http`, `clipboard` or file system access. Only the backend starts rclone, with `ProgramOfTheApp` (`platform/program_of_the_app.rs`), so that it ends with the app, also after a crash. Links open through the `open_url` command; `dialog:allow-save` only where a command needs a destination path

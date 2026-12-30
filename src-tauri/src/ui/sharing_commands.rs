@@ -14,14 +14,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::crypto::{FileId, WrappedFileKey, unwrap_file_key};
-use crate::sharing::received_remote::{DriveScope, b2_remote, drive_remote};
 use crate::sharing::{
-    Contact, ContactId, DisplayName, ReceivedFiles, SharingStore, X25519PublicKey,
+    Contact, ContactId, DisplayName, ReceiptKind, ReceivedFiles, SharingStore, X25519PublicKey,
     export_public_key_bytes, import_share_package, public_key_qr_string, read_receipt,
+    remove_share_login, send_receipt,
 };
+use crate::storage::cloud::connection::Connector;
 use crate::storage::{MetadataStore, StorageError};
 use crate::ui::commands_common::{
-    ProgressChannel, extract_kek, require_active_session, unix_ts_to_iso8601,
+    ProgressChannel, connector, extract_kek, require_active_session, unix_ts_to_iso8601,
 };
 use crate::ui::error::IpcError;
 use crate::ui::file_commands::detect_mime_type;
@@ -36,99 +37,12 @@ use crate::ui::vault_paths::vault_staging_dir;
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
 
-/// Resolves the rclone binary path.
-///
-/// Delegates to the canonical [`rclone_binary_path`](crate::ui::commands_common::rclone_binary_path)
-/// resolver so the sidecar is located the same way everywhere (next to the executable
-/// in production, then resource dir, then `PATH`).
-fn resolve_rclone_bin(h: &tauri::AppHandle) -> PathBuf {
-    crate::ui::commands_common::rclone_binary_path(Some(h))
-}
-
-/// Best-effort cleanup: revoke the SA reader permission on a shared GDrive folder.
-async fn cleanup_gdrive_share_permission(
-    conf_path: &std::path::Path,
-    perm_id: &str,
-    folder_id: &str,
-) {
-    let Ok(conf) = tokio::fs::read_to_string(conf_path).await else {
-        return;
-    };
-    let remote_name = conf
-        .lines()
-        .filter(|l| l.trim().starts_with('[') && l.trim().ends_with(']'))
-        .find_map(|l| {
-            let name = &l.trim()[1..l.trim().len() - 1];
-            crate::sharing::gdrive_api::parse_gdrive_oauth_from_conf(&conf, name)
-                .map(|_| name.to_owned())
-        });
-    let Some(name) = remote_name else {
-        return;
-    };
-    let Some((client_id, client_secret, refresh_token, _)) =
-        crate::sharing::gdrive_api::parse_gdrive_oauth_from_conf(&conf, &name)
-    else {
-        return;
-    };
-    let client = reqwest::Client::new();
-    let token_result = if client_id.is_empty() {
-        crate::sharing::gdrive_api::parse_gdrive_access_token_from_conf(&conf, &name)
-            .map(|access_token| crate::sharing::gdrive_api::GdriveAccessToken { access_token })
-            .ok_or_else(|| {
-                crate::sharing::gdrive_api::GdriveApiError::TokenRefresh(
-                    "access token not found in config".to_owned(),
-                )
-            })
-    } else {
-        crate::sharing::gdrive_api::gdrive_refresh_token(
-            &client,
-            &client_id,
-            &client_secret,
-            &refresh_token,
-        )
-        .await
-    };
-    match token_result {
-        Ok(token) => {
-            if let Err(error) = crate::sharing::gdrive_api::gdrive_delete_permission(
-                &client,
-                &token.access_token,
-                folder_id,
-                perm_id,
-            )
-            .await
-            {
-                tracing::warn!(%error, permission_id = %perm_id, "Drive permission deletion failed after revoke");
-            } else {
-                tracing::debug!(permission_id = %perm_id, "deleted Drive permission after revoke");
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, "Drive token refresh failed during revoke cleanup");
-        }
-    }
-}
-
-/// Best-effort cleanup: delete the scoped B2 application key so recipients lose access.
-async fn cleanup_b2_share_key(conf_path: &std::path::Path, key_id: &str) {
-    let Ok(conf) = tokio::fs::read_to_string(conf_path).await else {
-        return;
-    };
-    let Some((master_key_id, master_app_key, _)) =
-        crate::sharing::b2_api::parse_b2_credentials_from_conf(&conf)
-    else {
-        return;
-    };
-    let Ok(auth) =
-        crate::sharing::b2_api::b2_authorize_account(&master_key_id, &master_app_key).await
-    else {
-        return;
-    };
-    let client = reqwest::Client::new();
-    if let Err(error) = crate::sharing::b2_api::b2_delete_key(&client, &auth, key_id).await {
-        tracing::warn!(%error, key_id = %key_id, "B2 key deletion failed after revoke");
-    } else {
-        tracing::debug!(key_id = %key_id, "deleted B2 scoped key after revoke");
+/// Returns what connects to the clouds of people who have shared a file. `None` before the window is there, as in
+/// tests: their shares are in the vault's own cloud.
+async fn sender_connector(state: &AppState) -> Result<Option<Connector>, IpcError> {
+    match state.app_handle.get() {
+        Some(_) => connector(state).await.map(Some),
+        None => Ok(None),
     }
 }
 
@@ -501,7 +415,7 @@ pub async fn import_share(
         .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
     let staging_dir = vault_staging_dir(&vault_id);
 
-    let rclone_bin: Option<PathBuf> = state.app_handle.get().map(resolve_rclone_bin);
+    let connector = sender_connector(&state).await?;
 
     // Scope the DB lock: import, look up sender name, then release before async upload.
     let (share_id, file_name, sender_name, import_receipt_ctx) = {
@@ -601,9 +515,8 @@ pub async fn import_share(
             &sender_pub_key,
             &cloud_endpoint,
             &staging_dir,
-            rclone_bin,
-            "import-receipts",
-            "imported_at",
+            connector.as_ref(),
+            ReceiptKind::Imported,
         )
         .await;
     }
@@ -661,19 +574,12 @@ pub async fn revoke_share(share_id: String, state: State<'_, AppState>) -> Resul
         .await
         .map_err(IpcError::from)?;
 
-    let Some(conf_path) = state.session_manager.rclone_conf_path().await else {
-        tracing::warn!("revoke_share: no session rclone conf; skipping cloud share cleanup");
-        return Ok(());
-    };
-
-    match (download_key_id, download_folder_id) {
-        (Some(perm_id), Some(folder_id)) => {
-            cleanup_gdrive_share_permission(&conf_path, &perm_id, &folder_id).await;
+    if let Some(login_id) = download_key_id {
+        let connector = connector(&state).await?;
+        let folder_id = download_folder_id.as_deref();
+        if let Err(error) = remove_share_login(db, &connector, &login_id, folder_id).await {
+            tracing::warn!(%error, "the login of a revoked share could not be removed");
         }
-        (Some(key_id), None) => {
-            cleanup_b2_share_key(&conf_path, &key_id).await;
-        }
-        _ => {}
     }
 
     Ok(())
@@ -855,7 +761,7 @@ pub async fn download_received_share(
     let kek = extract_kek(&state).await?;
     let transport = state.cloud_transport.read().await.clone();
 
-    let rclone_bin: Option<PathBuf> = state.app_handle.get().map(resolve_rclone_bin);
+    let connector = sender_connector(&state).await?;
 
     let destination = std::path::Path::new(&destination_path);
     let store = state
@@ -868,7 +774,7 @@ pub async fn download_received_share(
         cloud: &*transport,
         key_encryption_key: &kek,
         staging_directory: &staging_dir,
-        rclone_binary_path: rclone_bin.clone(),
+        connector: connector.clone(),
     };
     let share = received_files
         .save(&share_id, now_unix_seconds(), destination, || {
@@ -913,15 +819,13 @@ pub async fn download_received_share(
         status: status.into(),
     });
     if receipt_requested {
-        // Waited for, because the sender's login is in a file until the receipt is sent.
         write_receipt_blob(
             &share_id,
             &share.sender_public_key,
             &share.cloud_endpoint,
             &staging_dir,
-            rclone_bin,
-            "receipts",
-            "downloaded_at",
+            connector.as_ref(),
+            ReceiptKind::Downloaded,
         )
         .await;
     }
@@ -952,7 +856,7 @@ pub async fn get_received_share_content(
     let kek = extract_kek(&state).await?;
     let transport = state.cloud_transport.read().await.clone();
 
-    let rclone_bin: Option<PathBuf> = state.app_handle.get().map(resolve_rclone_bin);
+    let connector = sender_connector(&state).await?;
 
     let store = state
         .session_manager
@@ -964,7 +868,7 @@ pub async fn get_received_share_content(
         cloud: &*transport,
         key_encryption_key: &kek,
         staging_directory: &staging_dir,
-        rclone_binary_path: rclone_bin,
+        connector,
     };
     let bytes = received_files.open(&share_id, now_unix_seconds()).await?;
 
@@ -979,137 +883,33 @@ pub async fn get_received_share_content(
     })
 }
 
-/// Seals and uploads a delivery receipt blob to the sender's share folder.
+/// Sends a receipt to the person who has shared a file.
 ///
-/// Supports B2 (scoped key) and Google Drive (writer-granted Service Account)
-/// destinations; the blob lands under `{receipt_prefix}/<uuid>.blob`.
-///
-/// Non-fatal: all errors are logged at `warn` level; the download is already complete.
+/// Non-fatal: all errors are logged at `warn` level; the share works without it.
 async fn write_receipt_blob(
     share_id: &str,
-    sender_pub_key: &crate::sharing::X25519PublicKey,
+    sender_pub_key: &X25519PublicKey,
     cloud_endpoint: &serde_json::Value,
     staging_dir: &std::path::Path,
-    rclone_bin: Option<PathBuf>,
-    receipt_prefix: &str,
-    timestamp_key: &str,
+    connector: Option<&Connector>,
+    kind: ReceiptKind,
 ) {
-    use crate::storage::cloud::{CloudTransport as _, RcloneTransport};
-
-    let now = now_unix_seconds();
-    let payload = serde_json::json!({ "share_id": share_id, timestamp_key: now });
-    let plaintext = match serde_json::to_vec(&payload) {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(%e, "receipt payload serialisation failed");
-            return;
-        }
-    };
-
-    let wire = match crate::sharing::hpke::seal(sender_pub_key, &plaintext) {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::warn!(%e, "receipt HPKE seal failed");
-            return;
-        }
-    };
-
-    let Some(provider) = cloud_endpoint.get("provider").and_then(|v| v.as_str()) else {
-        tracing::warn!("receipt: no provider in cloud_endpoint");
+    let Some(connector) = connector else {
         return;
     };
-
-    let Some(rclone_binary) = rclone_bin else {
-        tracing::warn!("receipt: no rclone binary available");
-        return;
-    };
-
-    let receipt_uuid = Uuid::new_v4();
-    let conf_path = staging_dir.join(format!("rcpt-{receipt_uuid}.conf"));
-
-    // Build the provider-specific rclone conf and the remote target. Both the B2
-    // and Drive recipients have write access scoped to the share folder, so the
-    // receipt blob lands under `{receipt_prefix}/<uuid>.blob` inside it.
-    let conf_target = match provider {
-        "b2" => receipt_conf_b2(cloud_endpoint, receipt_prefix, receipt_uuid),
-        "drive" => receipt_conf_gdrive(cloud_endpoint, receipt_prefix),
-        other => {
-            tracing::warn!(provider = %other, "receipt: unsupported provider");
-            return;
-        }
-    };
-    let Some((conf_content, remote_root, remote_path)) = conf_target else {
-        // The helper already logged the specific missing field.
-        return;
-    };
-
-    let local_receipt = staging_dir.join(format!("receipt-{receipt_uuid}.blob"));
-    if let Err(e) = tokio::fs::write(&local_receipt, &wire).await {
-        tracing::warn!(%e, "receipt: failed to write local receipt blob");
-        return;
+    let sent = send_receipt(
+        kind,
+        share_id,
+        sender_pub_key,
+        cloud_endpoint,
+        staging_dir,
+        connector,
+        now_unix_seconds(),
+    )
+    .await;
+    if let Err(error) = sent {
+        tracing::warn!(%error, ?kind, "a receipt could not be sent");
     }
-
-    if let Err(e) =
-        crate::storage::staging::write_owner_only(&conf_path, conf_content.as_bytes()).await
-    {
-        tracing::warn!(%e, "receipt: failed to write rclone conf");
-        let _ = tokio::fs::remove_file(&local_receipt).await;
-        return;
-    }
-
-    let upload_transport =
-        RcloneTransport::new_for_share_download(rclone_binary, conf_path.clone(), remote_root);
-
-    if let Err(e) = upload_transport
-        .upload_blob(&local_receipt, &remote_path)
-        .await
-    {
-        tracing::warn!(%e, "receipt: upload failed");
-    } else {
-        tracing::debug!(%share_id, "receipt blob uploaded");
-    }
-
-    let _ = tokio::fs::remove_file(&local_receipt).await;
-    let _ = tokio::fs::remove_file(&conf_path).await;
-}
-
-/// Builds the B2 rclone conf, remote root, and remote path for a receipt upload.
-///
-/// Returns `None` (after logging) if the cloud endpoint lacks valid B2 credentials.
-fn receipt_conf_b2(
-    cloud_endpoint: &serde_json::Value,
-    receipt_prefix: &str,
-    receipt_uuid: Uuid,
-) -> Option<(String, String, String)> {
-    let Ok(remote) = b2_remote("arxshare-rcpt", cloud_endpoint) else {
-        tracing::warn!("receipt: missing or invalid B2 credentials in cloud_endpoint");
-        return None;
-    };
-
-    let remote_root = format!("{}/{receipt_prefix}", remote.root);
-    let remote_path = format!("{receipt_uuid}.blob");
-    Some((remote.config, remote_root, remote_path))
-}
-
-/// Builds the Google Drive rclone conf, remote root, and remote path for a receipt upload.
-///
-/// Uses `scope = drive` (writable, unlike the read-only share-download config) so the
-/// recipient Service Account can create the `{receipt_prefix}/` subfolder and upload the
-/// blob. `folder_id` is the share folder, so the receipt path is relative to it.
-/// Returns `None` (after logging) if the cloud endpoint lacks valid Drive credentials.
-fn receipt_conf_gdrive(
-    cloud_endpoint: &serde_json::Value,
-    receipt_prefix: &str,
-) -> Option<(String, String, String)> {
-    let Ok(remote) = drive_remote("arxshare-rcpt", DriveScope::ReadWrite, cloud_endpoint) else {
-        tracing::warn!("receipt: missing or invalid Drive credentials in cloud_endpoint");
-        return None;
-    };
-
-    // Fixed name: overwrite the owner-pre-created placeholder in place. The SA has
-    // no Drive quota to create a new file, but can update this existing one.
-    let remote_path = format!("{receipt_prefix}/{}", crate::sharing::RECEIPT_BLOB_NAME);
-    Some((remote.config, remote.root, remote_path))
 }
 
 /// Checks for delivery receipts on all active shares that requested one.
@@ -1383,56 +1183,6 @@ mod tests {
         let share_id_1 = Uuid::new_v4().hyphenated().to_string();
         let share_id_2 = Uuid::new_v4().hyphenated().to_string();
         assert_ne!(share_id_1, share_id_2);
-    }
-
-    #[test]
-    fn test_receipt_conf_b2_builds_prefixed_remote() {
-        let endpoint = serde_json::json!({
-            "provider": "b2",
-            "bucket": "my-bucket",
-            "key_id": "k123",
-            "application_key": "secret",
-            "path_prefix": "shared/abc/",
-        });
-        let uuid = Uuid::new_v4();
-        let (conf, remote_root, remote_path) =
-            super::receipt_conf_b2(&endpoint, "receipts", uuid).expect("b2 conf");
-        assert!(conf.contains("type = b2"));
-        assert!(conf.contains("account = k123"));
-        assert_eq!(remote_root, "arxshare-rcpt:my-bucket/shared/abc/receipts");
-        assert_eq!(remote_path, format!("{uuid}.blob"));
-    }
-
-    #[test]
-    fn test_receipt_conf_b2_missing_credentials_returns_none() {
-        let endpoint = serde_json::json!({ "provider": "b2", "bucket": "b" });
-        assert!(super::receipt_conf_b2(&endpoint, "receipts", Uuid::new_v4()).is_none());
-    }
-
-    #[test]
-    fn test_receipt_conf_gdrive_uses_writable_scope_and_relative_path() {
-        let endpoint = serde_json::json!({
-            "provider": "drive",
-            "folder_id": "fld_xyz",
-            "sa_credentials_json": "{\"client_email\":\"sa@example.com\"}",
-        });
-        let (conf, remote_root, remote_path) =
-            super::receipt_conf_gdrive(&endpoint, "import-receipts").expect("drive conf");
-        assert!(conf.contains("type = drive"));
-        assert!(conf.contains("scope = drive\n"));
-        assert!(conf.contains("root_folder_id = fld_xyz"));
-        assert_eq!(remote_root, "arxshare-rcpt:");
-        // Fixed placeholder name (overwritten in place), not a per-event UUID.
-        assert_eq!(
-            remote_path,
-            format!("import-receipts/{}", crate::sharing::RECEIPT_BLOB_NAME)
-        );
-    }
-
-    #[test]
-    fn test_receipt_conf_gdrive_missing_credentials_returns_none() {
-        let endpoint = serde_json::json!({ "provider": "drive", "folder_id": "f" });
-        assert!(super::receipt_conf_gdrive(&endpoint, "receipts").is_none());
     }
 }
 

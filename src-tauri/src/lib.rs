@@ -212,8 +212,8 @@ pub fn run() {
             // install it. Never blocks launch — see `spawn_update_check`.
             spawn_update_check(app_handle.clone());
 
-            // Sweep any orphaned rclone temp dirs left by previous crashes / forced
-            // kills.  Directories are named `arx-runa-<16 hex>` in the OS temp dir.
+            // Sweep any orphaned temp dirs left by a sign-in when the app crashed or was
+            // killed.  Directories are named `arx-runa-<16 hex>` in the OS temp dir.
             // This is best-effort — errors are silently ignored.
             tauri::async_runtime::spawn(async move {
                 let temp = std::env::temp_dir();
@@ -291,7 +291,7 @@ pub fn run() {
                 let _ = window.set_icon(icon.clone());
             }
 
-            // On window close: lock the session (zeroizes keys + deletes rclone.conf),
+            // On window close: lock the session (zeroizes keys + stops every rclone),
             // wipe staging/cache, then programmatically destroy the window.
             // `prevent_close()` + async spawn is required because `lock()` is async
             // and `on_window_event` is synchronous.
@@ -312,7 +312,7 @@ pub fn run() {
 
                         let sm = session_manager.clone();
                         tauri::async_runtime::spawn(async move {
-                            // lock() zeroizes all keys and calls destroy_rclone_conf().
+                            // lock() zeroizes all keys and stops every rclone.
                             let _ = sm.lock().await;
 
                             // Wipe preview cache blobs (fast, directory-entries only).

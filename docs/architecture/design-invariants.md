@@ -60,15 +60,15 @@ These are the rules the code must always follow. This page is kept up to date wi
 
 - A file that the user saves from the vault, in the folder they chose.
 - The key file, where the user chose to save it, but never in the folder with the vaults.
-- Cloud logins for rclone, only while they are needed: `rclone.conf` while the vault is open (issue 18 in [Known Issues](../known-issues.md)), and temporary files when you sign in, fetch a vault, back up or share.
+- The new login while the user signs in to OneDrive or Google Drive, in a folder in the system's temporary folder. After a crash, the next start of the app removes it. Issue 141 in [Known Issues](../known-issues.md) will end this.
 
-The code breaks this in one place: some of the temporary login files can stay there after a crash (issue 60).
+**Cloud logins** are otherwise only in the vault's encrypted database, and in memory while the vault is open: in the app, and in the rclone of each connection ([Decision-015](../architecture-decisions/015-rclone-runs-in-the-background.md)). A lock closes every connection and waits until its rclone has ended. So connect only through the session's `OpenConnections`, or with a `RcloneTransport` that is dropped when the work ends. rclone's log and the `input` in its errors can have the login, so they are never logged or shown.
 
 **Accepted limitation — video buffer handoff**: The video streaming handler (`video_stream.rs`) copies decrypted frame bytes into a plain `Vec<u8>` via `.to_vec()` before passing them to Tauri's URI-scheme `ResponseBuilder::body()`. Once Tauri takes ownership the bytes cannot be zeroized; no `Zeroizing` wrapper or explicit wipe is possible within the current Tauri URI-scheme responder API. This is a known, scoped exception to the in-memory transient-plaintext rule. The inline source comment marks the site for future review if the Tauri API gains a zeroize-after-send callback.
 
-**Code**: `storage/pipeline/encrypted_file.rs`, `sharing/received_file.rs`, `ui/video_stream.rs`, `src/state` in the window
+**Code**: `storage/pipeline/encrypted_file.rs`, `sharing/received_file.rs`, `ui/video_stream.rs`, `storage/cloud/connection.rs`, `storage/cloud/running_rclone.rs`, `src/state` in the window
 
-**Tests**: all of `ui/security_audit.rs`
+**Tests**: all of `ui/security_audit.rs` and `tests/scenarios_login.rs`
 
 ### 8) Hybrid epoch routing contract (`epoch_buffer_enabled`)
 
@@ -104,11 +104,11 @@ The code breaks this in one place: some of the temporary login files can stay th
 
 ### 12) Share revocation semantics
 
-**Invariant**: Revocation defaults to future-fetch blocking and does not claim recall of plaintext already fetched/decrypted. Soft revocation sets `revoked_at` in the DB and deletes the shared cloud blobs (when this is the last active share for the file), and always revokes the cloud-level download credential (GDrive permission or B2 key). The code doesn't always do the last part yet, see issue 64 in [Known Issues](../known-issues.md). Re-encryption revocation is not implemented — the threat model does not justify the complexity given that a determined recipient can retain plaintext during the download window.
+**Invariant**: Revocation defaults to future-fetch blocking and does not claim recall of plaintext already fetched/decrypted. Soft revocation sets `revoked_at` in the DB and deletes the shared cloud blobs (when this is the last active share for the file), and always revokes the cloud-level download credential (GDrive permission or B2 key). The code doesn't do the last part for shares that expire, and a failure isn't shown, see issue 64 in [Known Issues](../known-issues.md). Re-encryption revocation is not implemented — the threat model does not justify the complexity given that a determined recipient can retain plaintext during the download window.
 
-**Code**: `sharing/revocation.rs`, `ui/sharing_commands.rs` (`revoke_share`)
+**Code**: `sharing/revocation.rs`, `storage/cloud/share_login.rs`, `ui/sharing_commands.rs` (`revoke_share`)
 
-**Tests**: `test_revoke_share_last_active_deletes_blobs_then_marks_revoked`, `test_revoke_share_not_last_active_preserves_blobs_and_marks_revoked`. Nothing tests that the login is removed
+**Tests**: `test_revoke_share_last_active_deletes_blobs_then_marks_revoked`, `test_revoke_share_not_last_active_preserves_blobs_and_marks_revoked`, and on the real cloud `test_b2_login_of_a_share_works_until_it_is_removed`, which needs a key for the whole account. Nothing tests that the login for Google Drive is removed
 
 ### 13) Vault identity ownership and read-only sharing access
 
@@ -192,9 +192,11 @@ Backblaze B2 keeps every version of every file forever, and a deleted file is on
 
 - **Old headers and lists** are removed by whoever has sent new ones, as soon as both are there: a sync, a backup, a key change or a recovery with the phrase. What fails, or doesn't fit in 30 seconds, is tried again at the next sync.
 - **Deleted blobs** are removed 30 days after they were hidden, once a day, at the end of a sync or backup. This goes by B2's time, because the computer's clock can be wrong. It takes at most a minute, and the next sync goes on where it stopped.
-- **The newest version of a file is only deleted after all others.** B2 would show the one before it again. rclone's `--b2-hard-delete` only deletes the newest one, so never use it.
+- **The newest version of a file is only deleted after all others.** B2 would show the one before it again. rclone's `hard_delete` for B2 only deletes the newest one, so never use it.
 
-**Limits**: Google Drive and OneDrive keep old versions of the header and the list for a while, because those are still replaced (issue 94 in [Known Issues](../known-issues.md)). Local folders and S3-compatible storages have no trash, so there blobs are gone at once. If an S3 bucket keeps versions, everything stays there. That is the default for B2 when it is connected through its S3 address. The app doesn't know the trash of other providers that rclone supports (issue 108).
+An upload to a folder that was stopped can leave a part of a header, a list or a blob there, named `<name>.<letters>.partial`. The next sync removes those of a header or a list, and the daily look for deleted blobs those of blobs. Only if they are older than an hour, because another device can be sending one.
+
+**Limits**: Google Drive and OneDrive keep old versions of the header and the list for a while, because those are still replaced (issue 94 in [Known Issues](../known-issues.md)). Local folders and S3-compatible storages have no trash, so there blobs are gone at once. If an S3 bucket keeps versions, everything stays there. That is the default for B2 when it is connected through its S3 address. Some other providers have a trash that rclone can't avoid, such as Box, Dropbox and pCloud. The app knows those that rclone has an option for (`TRASH_SETTINGS`), and a test compares them with rclone's own list.
 
 **Code**: `storage/cloud/mod.rs` (`CloudTransport`), `storage/cloud/rclone.rs`, `storage/cloud/b2_versions.rs`, `storage/cloud/old_versions.rs`
 
@@ -202,15 +204,15 @@ Backblaze B2 keeps every version of every file forever, and a deleted file is on
 
 ### 23) An upload only counts when the storage shows it
 
-**Invariant**: An upload without an error isn't enough. If the vault's folder was put in the trash meanwhile, a file can go there without an error, or into a new folder without the older files. So the copies of blobs on this computer stay until the sync is done: the storage has shown all of them after the last upload, each with the right size, and has the new list and header. Each blob has a name of its own and never changes, so its size is enough. A list of files or a header replaces an older one, often of the same size, so it is read back and must have the same contents. Whoever looks always asks the provider, and never answers from memory.
+**Invariant**: An upload without an error isn't enough. If the vault's folder was put in the trash meanwhile, a file can go there without an error, or into a new folder without the older files. So the copies of blobs on this computer stay until the sync is done: the storage has shown all of them after the last upload, each with the right size, and has the new list and header. Each blob has a name of its own and never changes, so its size is enough. A list of files or a header replaces an older one, often of the same size, so it is read back and must have the same contents. Whoever looks always asks the provider, and never answers from memory. rclone remembers where each folder is, and goes on writing in one that is in the trash. So the connection lets rclone forget that before every listing, every look for files, and every download that isn't a blob (`forget_folders`). A blob never changes.
 
 **A storage that was filled is never used as a new one**: if the vault has seen its list in its storage (`last_seen_manifest`), and there is neither a list nor a header now, every sync, pull, key change and new share stops with `StorageEmptied`, before anything is written. If only one of the two is missing, the next sync sends it again. It stays so until the folder is back or the user chooses another storage. The app tells the user to delete the new folder that rclone may have made, so its files must still be on this computer.
 
 **Limits**: If the folder goes in the seconds between the last check and sending the list or the header, the new folder gets it, and the app doesn't notice. The files are then in the trash. That was accepted because it is so rare. A copy in a backup isn't looked up after each upload: the next backup lists the folder, and sends what is missing. Backups that were emptied are filled again (issue 72 in [Known Issues](../known-issues.md)). Shared files aren't looked up.
 
-**Code**: `storage/cloud/confirmed_upload.rs`, `storage/cloud/folder_check.rs` (`check_folder_before_writing`, `is_storage_emptied`), `storage/cloud/sync.rs` (`push_vault`, `send_blobs`), `look_up` in `storage/cloud/mod.rs` (`CloudTransport`)
+**Code**: `storage/cloud/confirmed_upload.rs`, `storage/cloud/folder_check.rs` (`check_folder_before_writing`, `is_storage_emptied`), `storage/cloud/sync.rs` (`push_vault`, `send_blobs`), `look_up` in `storage/cloud/mod.rs` (`CloudTransport`), `storage/cloud/rclone.rs`
 
-**Tests**: all of `tests/scenarios_folder_in_trash.rs` and `storage/cloud/confirmed_upload.rs`, `test_send_blobs_only_sends_what_is_not_there_yet`, `test_send_blobs_finishes_what_has_begun_after_a_failure`, `test_backup_that_does_not_show_its_files_is_a_failure_until_it_does`, `test_file_is_not_shared_from_a_storage_that_was_emptied`, `test_fetch_with_the_phrase_uses_the_copy_here_if_the_cloud_has_no_list`
+**Tests**: `test_gdrive_folder_in_the_trash_is_noticed_and_nothing_is_lost` on the real cloud, all of `tests/scenarios_folder_in_trash.rs` and `storage/cloud/confirmed_upload.rs`, `test_send_blobs_only_sends_what_is_not_there_yet`, `test_send_blobs_finishes_what_has_begun_after_a_failure`, `test_backup_that_does_not_show_its_files_is_a_failure_until_it_does`, `test_file_is_not_shared_from_a_storage_that_was_emptied`, `test_fetch_with_the_phrase_uses_the_copy_here_if_the_cloud_has_no_list`
 
 ---
 

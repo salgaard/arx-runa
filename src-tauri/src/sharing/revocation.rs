@@ -2,8 +2,10 @@
 
 use crate::sharing::error::SharingError;
 use crate::sharing::store::SharingStore;
-use crate::storage::CloudTransport;
 use crate::storage::cloud::CloudTransportError;
+use crate::storage::cloud::connection::Connector;
+use crate::storage::cloud::destination_session::list_destination_sessions;
+use crate::storage::{CloudTransport, SqlCipherMetadataStore};
 
 /// Cooperatively revokes a share by deleting the per-recipient cloud blobs
 /// and marking the share row as revoked.
@@ -64,6 +66,40 @@ pub(crate) async fn revoke_share(
     }
 
     Ok(())
+}
+
+/// Removes the login that the receiver of a share has got, so that it can't be used outside the app either.
+///
+/// Tries all of the vault's storages of this kind, the primary one first: the vault can have got another primary
+/// storage since. `folder_id` is only there for Google Drive, and says which one the login is for.
+///
+/// # Errors
+/// If no storage has this login.
+pub(crate) async fn remove_share_login(
+    store: &SqlCipherMetadataStore,
+    connector: &Connector,
+    login_id: &str,
+    folder_id: Option<&str>,
+) -> Result<(), SharingError> {
+    let wanted_type = if folder_id.is_some() { "drive" } else { "b2" };
+    let mut destinations = list_destination_sessions(store)
+        .await
+        .map_err(|error| SharingError::Backend(error.to_string()))?;
+    destinations.retain(|destination| destination.rclone_type() == Some(wanted_type));
+    destinations.sort_by_key(|destination| !destination.is_primary);
+
+    let mut last_error = "the vault has no such storage any more".to_owned();
+    for destination in &destinations {
+        let removed = match connector.connect(destination) {
+            Ok(storage) => storage.remove_share_login(login_id, folder_id).await,
+            Err(error) => Err(error),
+        };
+        match removed {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    Err(SharingError::CloudOperation(last_error))
 }
 
 #[cfg(test)]

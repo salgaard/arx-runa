@@ -28,6 +28,8 @@ pub const VAULT_HEADER_BLOB_NAME: &str = "vault-header.json";
 /// that fits a vault under that name, see [`crate::auth::local_header`].
 pub const VAULT_HEADER_UPLOAD_STAGING_FILE_NAME: &str = "vault-header-upload.json";
 const VAULT_HEADER_DOWNLOAD_STAGING_FILE_NAME: &str = "pending-vault-header-download.json";
+/// Far more than a header has.
+const LARGEST_VAULT_HEADER_BYTES: u64 = 1024 * 1024;
 
 /// Errors produced while syncing `vault-header.json`.
 #[derive(Debug, Error)]
@@ -92,7 +94,11 @@ pub async fn download_vault_header(
         .await
         .map_err(|error| VaultHeaderSyncError::StagingIo(error.to_string()))?;
     if let Err(error) = cloud_transport
-        .download_blob(VAULT_HEADER_BLOB_NAME, &temp_path)
+        .download_blob(
+            VAULT_HEADER_BLOB_NAME,
+            &temp_path,
+            LARGEST_VAULT_HEADER_BYTES,
+        )
         .await
     {
         if let Err(cleanup_error) = remove_staging_file_if_present(&temp_path).await {
@@ -104,15 +110,9 @@ pub async fn download_vault_header(
         return Err(VaultHeaderSyncError::Transport(error));
     }
 
-    // For bucket storage, rclone reports no error when the file isn't there.
     let bytes = tokio::fs::read(&temp_path)
         .await
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => {
-                VaultHeaderSyncError::Transport(CloudTransportError::NotFound)
-            }
-            _ => VaultHeaderSyncError::StagingIo(error.to_string()),
-        });
+        .map_err(|error| VaultHeaderSyncError::StagingIo(error.to_string()));
     let cleanup_result = remove_staging_file_if_present(&temp_path).await;
     if let Err(cleanup_error) = cleanup_result {
         tracing::warn!(
@@ -227,6 +227,7 @@ fn parameters_below_arx_defaults(parameters: &Argon2ParametersJson) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::storage::pipeline::LARGEST_BLOB_BYTES;
     use std::collections::HashMap;
 
     use async_trait::async_trait;
@@ -287,7 +288,7 @@ mod tests {
     async fn read_uploaded_header(cloud: &MockCloudTransport, root: &Path) -> Vec<u8> {
         let download_path = root.join("downloaded-vault-header.json");
         cloud
-            .download_blob(VAULT_HEADER_BLOB_NAME, &download_path)
+            .download_blob(VAULT_HEADER_BLOB_NAME, &download_path, LARGEST_BLOB_BYTES)
             .await
             .expect("uploaded header should be present");
         tokio::fs::read(download_path)
@@ -314,6 +315,7 @@ mod tests {
             &self,
             _remote_path: &str,
             local_path: &Path,
+            _: u64,
         ) -> Result<(), CloudTransportError> {
             tokio::fs::write(local_path, &self.bytes).await?;
             Err(CloudTransportError::Timeout)
@@ -381,9 +383,8 @@ mod tests {
         cloud
             .inject_failure(
                 VAULT_HEADER_BLOB_NAME,
-                CloudTransportErrorKind::RcloneProcessFailed {
-                    exit_code: 9,
-                    stderr_sanitised: "forced".to_owned(),
+                CloudTransportErrorKind::RcloneFailed {
+                    message: "forced".to_owned(),
                 },
             )
             .await;
@@ -696,71 +697,6 @@ mod tests {
             read_cloud_vault_id(&cloud, staging.path()).await.unwrap(),
             Some(header.vault_id)
         );
-    }
-
-    /// Bucket storage, such as Backblaze B2: rclone reports no error for a file that isn't there.
-    #[derive(Debug)]
-    struct EmptyBucket;
-
-    #[async_trait]
-    impl CloudTransport for EmptyBucket {
-        async fn upload_blob(&self, _: &Path, _: &str) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn download_blob(&self, _: &str, _: &Path) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn delete_for_good(&self, _: &str) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn move_to_trash(&self, _: &str) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn look_up(
-            &self,
-            _: &[String],
-        ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
-            Ok(HashMap::new())
-        }
-
-        async fn list_blobs(&self, _: &str) -> Result<Vec<String>, CloudTransportError> {
-            Ok(Vec::new())
-        }
-    }
-
-    #[tokio::test]
-    async fn test_download_vault_header_from_an_empty_bucket_is_not_found() {
-        let staging = tempdir().unwrap();
-        // Left behind by a download that was interrupted. It isn't what the bucket holds.
-        let left_behind = staging.path().join(VAULT_HEADER_DOWNLOAD_STAGING_FILE_NAME);
-        std::fs::write(
-            &left_behind,
-            serde_json::to_vec(&sample_tier_one_header()).unwrap(),
-        )
-        .unwrap();
-
-        for _ in 0..2 {
-            let result = download_vault_header(
-                &EmptyBucket,
-                staging.path(),
-                VaultHeaderTrustPolicy::Bootstrap,
-            )
-            .await;
-
-            assert!(
-                matches!(
-                    result,
-                    Err(VaultHeaderSyncError::Transport(
-                        CloudTransportError::NotFound
-                    ))
-                ),
-                "{result:?}"
-            );
-        }
     }
 
     #[tokio::test]

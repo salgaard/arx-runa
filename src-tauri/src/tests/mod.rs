@@ -7,6 +7,7 @@ mod scenarios_folder_in_trash;
 mod scenarios_interrupted_key_upload;
 mod scenarios_key_change;
 mod scenarios_lock;
+mod scenarios_login;
 mod scenarios_rclone;
 mod scenarios_real_cloud;
 mod scenarios_sharing;

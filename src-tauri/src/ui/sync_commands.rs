@@ -1,6 +1,5 @@
 //! Cloud sync commands.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,8 +14,7 @@ use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::backup::sync_to_destination;
 use crate::storage::cloud::destination_session::{
-    DestinationSession, DestinationType, connection_config, destroy_session_rclone_conf,
-    list_destination_sessions,
+    DestinationSession, DestinationType, list_destination_sessions,
 };
 use crate::storage::cloud::folder_check::check_folder_before_writing;
 use crate::storage::cloud::key_upload::{FetchedManifest, download_manifest_to_pull};
@@ -26,14 +24,12 @@ use crate::storage::cloud::pull::{
 };
 use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{
-    DestinationSessionPublic, PushReport, RcloneTransport, SyncConfig, VAULT_HEADER_BLOB_NAME,
-    push_vault,
+    CloudTransportError, PushReport, SyncConfig, VAULT_HEADER_BLOB_NAME, push_vault,
 };
 use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::metadata_store::MetadataStore;
-use crate::storage::staging::write_owner_only;
 use crate::ui::commands_common::{
-    ProgressChannel, connected_storage, lock_out_sync, rclone_binary_path, require_active_session,
+    ProgressChannel, connected_storage, connector, lock_out_sync, require_active_session,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
@@ -147,38 +143,6 @@ async fn extract_manifest_key(
         })
         .await
         .map_err(IpcError::from)
-}
-
-/// Writes a single-remote rclone config blob to `config_path` with
-/// owner-only permissions, then constructs a [`RcloneTransport`] for that
-/// destination.  Caller is responsible for calling
-/// [`destroy_session_rclone_conf`] to wipe the file after use.
-pub(crate) async fn build_destination_transport(
-    binary_path: PathBuf,
-    config_path: &std::path::Path,
-    dest: &DestinationSession,
-) -> Result<RcloneTransport, IpcError> {
-    // Ensure the staging directory exists before writing the config file.
-    if let Some(parent) = config_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| IpcError::InternalError(format!("staging dir creation failed: {e}")))?;
-    }
-
-    let config_blob = connection_config(dest).map_err(|e| IpcError::CloudError(e.to_string()))?;
-    write_owner_only(config_path, config_blob.as_bytes())
-        .await
-        .map_err(IpcError::from)?;
-
-    let dest_public = DestinationSessionPublic::from(dest);
-
-    RcloneTransport::new(
-        binary_path,
-        config_path.to_path_buf(),
-        &dest_public,
-        SyncConfig::default(),
-    )
-    .map_err(|e| IpcError::CloudError(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -541,7 +505,7 @@ pub async fn sync_backup(
         .join("mirror-temp")
         .join(uuid::Uuid::new_v4().to_string());
 
-    let binary_path = rclone_binary_path(state.app_handle.get());
+    let connector = connector(&state).await?;
     let primary_transport = state.cloud_transport.read().await.clone();
 
     let mut total_uploaded: u32 = 0;
@@ -560,33 +524,31 @@ pub async fn sync_backup(
     };
 
     for dest in &backup_dests {
-        let config_path = staging_dir.join(format!(".rclone-backup-{}.conf", dest.destination_id));
-        let connected = build_destination_transport(binary_path.clone(), &config_path, dest).await;
-        let transport = match connected {
+        let transport = match connector.connect(dest) {
             Ok(transport) => transport,
+            // The vault was locked, so there is nobody to copy the next one for.
+            Err(error @ CloudTransportError::ConnectionClosed) => {
+                first_error.get_or_insert(error.into());
+                break;
+            }
             Err(error) => {
                 tracing::warn!(destination_id = %dest.destination_id, error = %error, "can't connect a backup");
-                let _ = destroy_session_rclone_conf(&config_path).await;
                 // Without this, the backup would be shown as in sync.
                 db.record_backup_failure(VAULT_HEADER_BLOB_NAME, &dest.destination_id)
                     .await?;
-                first_error.get_or_insert(match error {
-                    // Only the folder or the login can give this one. The others are about this computer.
-                    IpcError::CloudError(_) => IpcError::InvalidInput(format!(
-                        "The backup \"{}\" can't be used any more, because of its folder or its \
-                         login. Delete it on the Destinations page, and add it again.",
-                        dest.label
-                    )),
-                    error => error,
-                });
+                first_error.get_or_insert(IpcError::InvalidInput(format!(
+                    "The backup \"{}\" can't be used any more, because of its folder or its login. \
+                     Delete it on the Destinations page, and add it again.",
+                    dest.label
+                )));
                 continue;
             }
         };
 
-        let result = sync_to_destination(
+        let backup = sync_to_destination(
             &dest.destination_id,
             &all_blob_names,
-            &transport,
+            &*transport,
             &*primary_transport,
             db,
             &db_path,
@@ -597,9 +559,15 @@ pub async fn sync_backup(
             &staging_dir,
             &mirror_temp_dir,
             &report_progress,
-        )
-        .await;
-        let _ = destroy_session_rclone_conf(&config_path).await;
+        );
+        // Otherwise it would go on after a lock, fail for every file that is left, and note all of them.
+        let result = match state.session_manager.run_until_locked(backup).await {
+            Ok(result) => result,
+            Err(error) => {
+                first_error.get_or_insert(error.into());
+                break;
+            }
+        };
 
         match result {
             Ok(counts) => {

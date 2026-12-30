@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::stream::StreamExt;
 #[cfg(test)]
@@ -33,18 +33,17 @@ use super::remote_path::validate_remote_path;
 use super::vault_header::VaultHeader;
 use super::vault_header_io::{VAULT_HEADER_BLOB_NAME, VaultHeaderSyncError, upload_vault_header};
 use super::{CloudTransport, CloudTransportError, SyncConfig};
-#[cfg(test)]
-use crate::crypto::compute_checksum;
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::error::StorageError;
 use crate::storage::list_history::ListHistory;
 use crate::storage::metadata_store::MetadataStore;
+use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 use crate::storage::sqlcipher::{SqlCipherMetadataStore, read_snapshot_state_from_database};
 use crate::storage::types::SyncChunkRecord;
 use crate::storage::validation::validate_blob_name_uuid_v4;
 use uuid::Uuid;
 
-const CONFLICT_PROBE_DB_FILE_NAME: &str = "manifest-backup-conflict-probe.db";
+pub(super) const CONFLICT_PROBE_DB_FILE_NAME: &str = "manifest-backup-conflict-probe.db";
 const PENDING_DELETIONS_BATCH_LIMIT: usize = 128;
 
 /// `manifest_meta` key flagging that a re-keyed vault still needs its first
@@ -306,17 +305,9 @@ async fn download_blob_task(
     let blob_name = chunk.blob_name;
     let remote_path = build_blob_remote_path(&blob_name)?;
     let local_path = cache_blob_path(staging_dir, &blob_name);
-    let mut result = cloud_transport
-        .download_blob(&remote_path, &local_path)
-        .await;
-    if matches!(result, Err(CloudTransportError::Timeout)) {
-        tracing::warn!(blob_name = %blob_name, "download timed out; retrying");
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        result = cloud_transport
-            .download_blob(&remote_path, &local_path)
-            .await;
-    }
-    result?;
+    cloud_transport
+        .download_blob(&remote_path, &local_path, LARGEST_BLOB_BYTES)
+        .await?;
     let checksum_matches = verify_blob_checksum(&local_path, &chunk.blake3_checksum)
         .await
         .map_err(CloudTransportError::IoError)?;
@@ -382,8 +373,8 @@ async fn send_blobs(
     confirm(cloud_transport, blobs).await
 }
 
-/// Sends a blob, or does nothing if another one has failed. Those that have begun are finished, because rclone
-/// leaves a part behind in the storage when it is stopped.
+/// Sends a blob, or does nothing if another one has failed. Those that have begun are finished, so that the next
+/// sync doesn't have to send them again.
 async fn send_unless(
     has_failed: &AtomicBool,
     blob: &WaitingBlob,
@@ -392,26 +383,11 @@ async fn send_unless(
     if has_failed.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let result = send_blob(blob, cloud_transport).await;
-    if result.is_err() {
-        has_failed.store(true, Ordering::Relaxed);
-    }
-    result
-}
-
-async fn send_blob(
-    blob: &WaitingBlob,
-    cloud_transport: &dyn CloudTransport,
-) -> Result<(), CloudTransportError> {
     let result = cloud_transport
         .upload_blob(&blob.local_path, &blob.remote_path)
         .await;
-    if matches!(result, Err(CloudTransportError::Timeout)) {
-        tracing::warn!(remote_path = %blob.remote_path, "upload timed out; retrying");
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        return cloud_transport
-            .upload_blob(&blob.local_path, &blob.remote_path)
-            .await;
+    if result.is_err() {
+        has_failed.store(true, Ordering::Relaxed);
     }
     result
 }
@@ -500,9 +476,6 @@ pub async fn push_vault(
     sync_config: &SyncConfig,
     progress: Option<&(dyn Fn(u32, u32, Option<&str>) + Send + Sync)>,
 ) -> Result<PushReport, SyncError> {
-    sync_config
-        .validate()
-        .map_err(|source| SyncError::Transport { source })?;
     let vault_uuid = Uuid::parse_str(&vault_header.vault_id).map_err(|_| SyncError::Storage {
         source: StorageError::Database("invalid vault_id in vault header".to_owned()),
     })?;
@@ -561,10 +534,6 @@ pub async fn push_vault(
         cb(0, blobs_total, None);
     }
     if !waiting.is_empty() {
-        cloud_transport
-            .ensure_folder("vault")
-            .await
-            .map_err(|source| SyncError::Transport { source })?;
         let sent = send_blobs(
             &waiting,
             cloud_transport,
@@ -895,7 +864,7 @@ mod tests {
     use tempfile::tempdir;
     use uuid::Uuid;
 
-    use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
+    use crate::crypto::{ManifestKey, SqlcipherKey, VaultId, compute_checksum};
     use crate::storage::MetadataStore;
     use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport};
     use crate::storage::cloud::vault_header::{Argon2ParametersJson, VaultHeader};

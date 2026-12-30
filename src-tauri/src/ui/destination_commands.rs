@@ -1,21 +1,19 @@
 //! Destination session management commands.
 
 use tauri::State;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::auth::local_header::read_current_header;
-use crate::auth::session::VaultOperation;
 use crate::storage::cloud::backup::count_files_missing_from_backup;
 use crate::storage::cloud::chosen_storage::{ChosenStorage, StorageUse};
 use crate::storage::cloud::destination_session::{
-    DestinationSession, TemporaryRcloneConfig, create_session_rclone_dir,
-    delete_destination_session, destroy_session_rclone_conf, get_primary_destination,
-    insert_destination_session, list_destination_sessions, rclone_type_of,
+    DestinationSession, delete_destination_session, get_primary_destination,
+    insert_destination_session, list_destination_sessions,
     set_primary_destination as set_primary_destination_in_db, update_destination_login,
 };
+use crate::storage::cloud::login::Login;
 use crate::storage::cloud::stderr_sanitiser::sanitise_stderr;
 use crate::storage::cloud::{
     CloudTransportError, GoogleClient, OAuthConfigOutcome, OAuthProvider, VaultHeaderSyncError,
@@ -24,10 +22,12 @@ use crate::storage::cloud::{
 };
 use crate::storage::{MetadataStore, SyncError};
 
-use crate::ui::commands_common::{lock_out_sync, rclone_binary_path, require_active_session};
+use crate::ui::commands_common::{
+    connect_primary_destination, connector, lock_out_sync, rclone_binary_path,
+    require_active_session,
+};
 use crate::ui::error::IpcError;
 use crate::ui::state::{AppState, OAuthSetupHandle, PendingDriveSelection};
-use crate::ui::sync_commands::build_destination_transport;
 use crate::ui::types::{
     BeginOauthSetupResponse, DestinationEntry, DriveChoice, OauthPollResponse, SetPrimaryResult,
 };
@@ -44,25 +44,20 @@ fn sharing_supported_for_type(rclone_type: Option<&str>) -> bool {
 ///
 /// Such a login goes through the client ID that rclone shares between all its users, and
 /// stops working when Google shuts that down. Service accounts don't use a client ID.
-fn uses_shared_google_login(blob: &str) -> bool {
-    let has_value = |name: &str| {
-        blob.lines()
-            .filter_map(|line| line.split_once('='))
-            .any(|(key, value)| key.trim() == name && !value.trim().is_empty())
-    };
-    rclone_type_of(blob).as_deref() == Some("drive")
-        && ![
+fn uses_shared_google_login(login: &Login) -> bool {
+    login.storage_type() == "drive"
+        && [
             "client_id",
             "service_account_file",
             "service_account_credentials",
         ]
         .into_iter()
-        .any(has_value)
+        .all(|name| login.get(name).is_none())
 }
 
 /// What the window shows of a destination. It never has the login.
 fn destination_entry(session: &DestinationSession) -> DestinationEntry {
-    let rclone_type = session.rclone_type();
+    let rclone_type = session.rclone_type().map(str::to_owned);
     DestinationEntry {
         destination_id: session.destination_id.clone(),
         label: session.label.clone(),
@@ -71,7 +66,7 @@ fn destination_entry(session: &DestinationSession) -> DestinationEntry {
         rclone_type,
         bucket: session.bucket.clone(),
         is_primary: session.is_primary,
-        uses_shared_google_login: uses_shared_google_login(&session.rclone_config_blob),
+        uses_shared_google_login: uses_shared_google_login(&session.login),
     }
 }
 
@@ -185,7 +180,7 @@ pub async fn delete_destination(
 /// `allow_missing_files` is set. The user decides, because the old primary may be gone for good.
 ///
 /// Also hot-swaps `AppState.cloud_transport` so subsequent syncs use the new
-/// primary's rclone config without requiring a lock/unlock cycle.
+/// primary without requiring a lock/unlock cycle.
 #[tauri::command]
 pub async fn set_primary_destination(
     destination_id: String,
@@ -237,7 +232,7 @@ pub async fn set_primary_destination(
         .map_err(IpcError::from)?
         .ok_or_else(|| IpcError::InternalError("Primary destination missing after swap".into()))?;
 
-    connect_primary_destination(&state, &operation, &new_primary).await?;
+    connect_primary_destination(&state, db, &new_primary).await?;
     Ok(SetPrimaryResult::Changed)
 }
 
@@ -262,11 +257,9 @@ async fn count_files_missing_from(
     let (_, _, header_path) = resolve_vault_by_id(vault_id)?;
     let vault_header = read_current_header(&header_path).await?;
 
-    let config = TemporaryRcloneConfig::create().await?;
-    let binary_path = rclone_binary_path(state.app_handle.get());
-    let transport = build_destination_transport(binary_path, &config.path(), &destination).await?;
+    let transport = connector(state).await?.connect(&destination)?;
     let staging_dir = vault_staging_dir(vault_id);
-    match count_files_missing_from_backup(&db, &staging_dir, &transport, &vault_header).await {
+    match count_files_missing_from_backup(&db, &staging_dir, &*transport, &vault_header).await {
         Ok(count) => Ok(Some(count)),
         Err(SyncError::Transport { source }) => {
             tracing::warn!(error = %source, "could not check the new primary destination");
@@ -276,85 +269,28 @@ async fn count_files_missing_from(
     }
 }
 
-/// Makes `primary` the storage this session syncs with, using its saved login.
-///
-/// Needs the operation because this writes the login to disk, and only the lock removes it.
-async fn connect_primary_destination(
-    state: &AppState,
-    operation: &VaultOperation,
-    primary: &DestinationSession,
-) -> Result<(), IpcError> {
-    let app_handle = state
-        .app_handle
-        .get()
-        .ok_or_else(|| IpcError::InternalError("App handle not initialised".into()))?;
-    let binary_path = rclone_binary_path(Some(app_handle));
-
-    let conf_path = if let Some(p) = state.session_manager.rclone_conf_path().await {
-        p
-    } else {
-        let dir = create_session_rclone_dir().await.map_err(|e| {
-            tracing::warn!(error = %e, "temp dir creation failed in connect_primary_destination");
-            IpcError::InternalError("Internal error".into())
-        })?;
-        let p = dir.join("rclone.conf");
-        state.session_manager.set_rclone_conf_path(p.clone()).await;
-        p
-    };
-
-    let transport = build_destination_transport(binary_path, &conf_path, primary).await?;
-
-    // Load the GDrive SA JSON (if configured) so share operations work immediately
-    // after changing the primary destination, without requiring a vault re-lock/unlock.
-    let sa_config = operation
-        .store()
-        .get_gdrive_sharing_config()
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    let transport = transport.with_sharing_config(sa_config);
-
-    state.swap_cloud_transport(Arc::new(transport)).await;
-
-    Ok(())
-}
-
-/// Puts a new Google login into the config of an existing Google Drive destination.
+/// Puts a new Google login into the one of an existing Google Drive destination.
 ///
 /// Only the login changes. Other settings, such as a chosen root folder, are kept.
-fn with_new_google_login(current: &str, new: &str) -> Result<String, IpcError> {
-    const LOGIN_KEYS: [&str; 3] = ["client_id", "client_secret", "token"];
-    let login_key = |line: &str| {
-        let (key, _) = line.split_once('=')?;
-        LOGIN_KEYS.into_iter().find(|name| *name == key.trim())
-    };
+fn with_new_google_login(current: &Login, new: &Login) -> Result<Login, IpcError> {
+    const LOGIN_SETTINGS: [&str; 3] = ["client_id", "client_secret", "token"];
 
     if [current, new]
-        .into_iter()
-        .any(|blob| rclone_type_of(blob).as_deref() != Some("drive"))
+        .iter()
+        .any(|login| login.storage_type() != "drive")
     {
         return Err(IpcError::InvalidInput(
             "Only a Google Drive destination can get a new Google login".into(),
         ));
     }
-    if !LOGIN_KEYS
-        .into_iter()
-        .all(|name| new.lines().any(|line| login_key(line) == Some(name)))
-    {
+    if LOGIN_SETTINGS.iter().any(|name| new.get(name).is_none()) {
         return Err(IpcError::InvalidInput(
             "The new Google login is incomplete".into(),
         ));
     }
-
-    let mut merged = String::with_capacity(current.len() + new.len());
-    let kept = current
-        .lines()
-        .filter(|line| !line.trim().is_empty() && login_key(line).is_none());
-    let replaced = new.lines().filter(|line| login_key(line).is_some());
-    for line in kept.chain(replaced) {
-        merged.push_str(line);
-        merged.push('\n');
+    let mut merged = current.clone();
+    for name in LOGIN_SETTINGS {
+        merged.take_over(name, new);
     }
     Ok(merged)
 }
@@ -372,15 +308,13 @@ fn leads_to_same_vault(found: Option<&str>, vault_id: &str, was_synced: bool) ->
 
 /// Replace the Google login of an existing Google Drive destination.
 ///
-/// `rclone_config_blob` comes from a finished `begin_google_drive_setup` flow. The new
-/// login is only saved if it leads to this vault.
+/// `login` comes from a finished `begin_google_drive_setup` flow. It is only saved if it leads to this vault.
 #[tauri::command]
 pub async fn replace_google_drive_login(
     destination_id: String,
-    rclone_config_blob: String,
+    login: Login,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let rclone_config_blob = Zeroizing::new(rclone_config_blob);
     state.session_manager.reset_timer().await;
     require_active_session(&state).await?;
 
@@ -404,66 +338,50 @@ pub async fn replace_google_drive_login(
         .into_iter()
         .find(|session| session.destination_id == destination_id)
         .ok_or_else(|| IpcError::NotFound("Destination not found".into()))?;
-    let merged = with_new_google_login(&destination.rclone_config_blob, &rclone_config_blob)?;
-    destination.rclone_config_blob.zeroize();
-    destination.rclone_config_blob = merged;
+    destination.login = with_new_google_login(&destination.login, &login)?;
 
-    let result = async {
-        let staging_dir = vault_staging_dir(&vault_id);
-        let check_config_path = staging_dir.join(".rclone-login-check.conf");
-        let binary_path = rclone_binary_path(state.app_handle.get());
-        let transport =
-            build_destination_transport(binary_path, &check_config_path, &destination).await;
-        let found = match &transport {
-            Ok(transport) => read_cloud_vault_id(transport, &staging_dir)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(error = %error, "could not check the new Google login");
-                    if let VaultHeaderSyncError::Transport(
-                        error @ CloudTransportError::GoogleDriveApiDisabled { .. },
-                    ) = error
-                    {
-                        return IpcError::from(error);
-                    }
-                    IpcError::CloudError(
-                        "Could not check the Google account. Please try again.".into(),
-                    )
-                }),
-            Err(_) => Err(IpcError::CloudError("Could not use the new login".into())),
-        };
-        if let Err(error) = destroy_session_rclone_conf(&check_config_path).await {
-            tracing::warn!(error = %error, "failed to remove the login check config");
-        }
+    let connection = connector(&state).await?.connect(&destination)?;
+    let found = read_cloud_vault_id(&*connection, &vault_staging_dir(&vault_id))
+        .await
+        .map_err(|error| {
+            tracing::warn!(error = %error, "could not check the new Google login");
+            match error {
+                VaultHeaderSyncError::Transport(
+                    error @ (CloudTransportError::GoogleDriveApiDisabled { .. }
+                    | CloudTransportError::ConnectionClosed),
+                ) => IpcError::from(error),
+                _ => IpcError::CloudError(
+                    "Could not check the Google account. Please try again.".into(),
+                ),
+            }
+        })?;
+    drop(connection);
 
-        let was_synced = !destination.is_primary
-            || db
-                .get_meta("last_synced_at")
-                .await
-                .map_err(IpcError::from)?
-                .is_some();
-        if !leads_to_same_vault(found?.as_deref(), &vault_id, was_synced) {
-            return Err(IpcError::InvalidInput(
-                "This vault isn't in that Google account. Sign in with the account you used before."
-                    .into(),
-            ));
-        }
-
-        // The check above can take a while, and the vault may have been locked meanwhile.
-        let operation = state
-            .session_manager
-            .begin_vault_operation(&vault_id)
-            .await?;
-        update_destination_login(operation.store(), &destination)
+    let was_synced = !destination.is_primary
+        || db
+            .get_meta("last_synced_at")
             .await
-            .map_err(IpcError::from)?;
-        if destination.is_primary {
-            connect_primary_destination(&state, &operation, &destination).await?;
-        }
-        Ok(())
+            .map_err(IpcError::from)?
+            .is_some();
+    if !leads_to_same_vault(found.as_deref(), &vault_id, was_synced) {
+        return Err(IpcError::InvalidInput(
+            "This vault isn't in that Google account. Sign in with the account you used before."
+                .into(),
+        ));
     }
-    .await;
-    destination.rclone_config_blob.zeroize();
-    result
+
+    // The check above can take a while, and the vault may have been locked meanwhile.
+    let operation = state
+        .session_manager
+        .begin_vault_operation(&vault_id)
+        .await?;
+    update_destination_login(operation.store(), &destination)
+        .await
+        .map_err(IpcError::from)?;
+    if destination.is_primary {
+        connect_primary_destination(&state, operation.store(), &destination).await?;
+    }
+    Ok(())
 }
 
 /// Begin a Google Drive OAuth setup flow with the user's own Google client ID.
@@ -563,9 +481,9 @@ pub async fn begin_onedrive_setup(
 /// Poll whether an OAuth setup has completed.
 ///
 /// Returns `Pending` while the user is still in the browser, `Completed` with
-/// the raw `rclone_config_blob` once the OAuth callback is received, or
+/// the login once the OAuth callback is received, or
 /// `Failed` if rclone exited with an error.  The caller must pass
-/// `rclone_config_blob` to `add_destination` to persist the credential.
+/// the login to `add_destination` to persist it.
 #[tauri::command]
 pub async fn poll_oauth_setup(
     setup_id: String,
@@ -649,9 +567,7 @@ pub async fn poll_oauth_setup(
     )
     .await
     {
-        Ok(OAuthConfigOutcome::Completed(rclone_config_blob)) => {
-            Ok(OauthPollResponse::Completed { rclone_config_blob })
-        }
+        Ok(OAuthConfigOutcome::Completed(login)) => Ok(OauthPollResponse::Completed { login }),
         Ok(OAuthConfigOutcome::NeedsDriveSelection {
             resume_state,
             drives,
@@ -688,7 +604,7 @@ pub async fn poll_oauth_setup(
 ///
 /// Looks up the paused flow by `setup_id`, validates `drive_id` against the
 /// drives rclone offered, drives the remaining config states to completion, and
-/// returns the credential blob. The temporary config is removed on every path.
+/// returns the login. The temporary config is removed on every path.
 #[tauri::command]
 pub async fn select_oauth_drive(
     setup_id: String,
@@ -728,7 +644,7 @@ pub async fn select_oauth_drive(
     )
     .await
     {
-        Ok(rclone_config_blob) => Ok(OauthPollResponse::Completed { rclone_config_blob }),
+        Ok(login) => Ok(OauthPollResponse::Completed { login }),
         Err(error) => {
             tracing::error!(error = %error, "resume_oauth_with_selected_drive failed");
             cleanup_oauth_temp(&pending.temp_config_path).await;
@@ -812,29 +728,49 @@ pub async fn cancel_oauth_setup(
 mod tests {
     use super::*;
 
-    const NEW_LOGIN: &str = "[setup]\nclient_id = new-id\nclient_secret = new-secret\nscope = drive\ntoken = {\"refresh_token\":\"new=\"}\ntype = drive\n";
+    fn new_login() -> Login {
+        let token = r#"{"refresh_token":"new="}"#;
+        let settings = [
+            ("client_id", "new-id"),
+            ("client_secret", "new-secret"),
+            ("scope", "drive"),
+            ("token", token),
+        ];
+        Login::new("drive", settings)
+    }
 
     #[test]
     fn test_new_google_login_replaces_the_login_and_keeps_other_settings() {
-        let current =
-            "[arx_1]\ntype = drive\nscope = drive\nroot_folder_id = abc\ntoken = {\"old\":1}\n\n";
+        let current = Login::new(
+            "drive",
+            [("root_folder_id", "abc"), ("token", r#"{"old":1}"#)],
+        );
+        let expected = Login::new(
+            "drive",
+            [
+                ("root_folder_id", "abc"),
+                ("client_id", "new-id"),
+                ("client_secret", "new-secret"),
+                ("token", r#"{"refresh_token":"new="}"#),
+            ],
+        );
         assert_eq!(
-            with_new_google_login(current, NEW_LOGIN).unwrap(),
-            "[arx_1]\ntype = drive\nscope = drive\nroot_folder_id = abc\nclient_id = new-id\nclient_secret = new-secret\ntoken = {\"refresh_token\":\"new=\"}\n"
+            with_new_google_login(&current, &new_login()).unwrap(),
+            expected
         );
     }
 
     #[test]
     fn test_new_google_login_is_refused_for_other_storage_or_when_incomplete() {
-        let current = "[arx_1]\ntype = drive\ntoken = old\n";
+        let current = Login::new("drive", [("token", "old")]);
         for (current, new) in [
-            ("[arx_1]\ntype = b2\nkey = k\n", NEW_LOGIN),
-            (current, "[setup]\ntype = onedrive\ntoken = t\n"),
-            (current, "[setup]\ntype = drive\ntoken = t\n"),
+            (Login::new("b2", [("key", "k")]), new_login()),
+            (current.clone(), Login::new("onedrive", [("token", "t")])),
+            (current, Login::new("drive", [("token", "t")])),
         ] {
             assert!(
                 matches!(
-                    with_new_google_login(current, new),
+                    with_new_google_login(&current, &new),
                     Err(IpcError::InvalidInput(_))
                 ),
                 "{current:?} with {new:?}"
@@ -844,17 +780,18 @@ mod tests {
 
     #[test]
     fn test_shared_google_login_is_only_a_drive_login_without_its_own_client() {
-        assert!(uses_shared_google_login("[a]\ntype = drive\ntoken = t\n"));
-        assert!(uses_shared_google_login(
-            "[a]\ntype = drive\nclient_id = \n"
-        ));
-        assert!(!uses_shared_google_login(NEW_LOGIN));
-        assert!(!uses_shared_google_login(
-            "[a]\ntype = drive\nservice_account_file = key.json\n"
-        ));
-        assert!(!uses_shared_google_login(
-            "[a]\ntype = onedrive\ntoken = t\n"
-        ));
+        for (login, expected) in [
+            (Login::new("drive", [("token", "t")]), true),
+            (Login::new("drive", [("client_id", "")]), true),
+            (new_login(), false),
+            (
+                Login::new("drive", [("service_account_file", "key.json")]),
+                false,
+            ),
+            (Login::new("onedrive", [("token", "t")]), false),
+        ] {
+            assert_eq!(uses_shared_google_login(&login), expected, "{login:?}");
+        }
     }
 
     #[test]

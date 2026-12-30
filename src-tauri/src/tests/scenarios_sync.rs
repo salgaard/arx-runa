@@ -164,8 +164,11 @@ async fn test_pull_and_change_of_primary_wait_for_a_running_sync() {
 async fn test_failed_connection_to_a_new_storage_ends_the_one_to_the_old_storage() {
     let vault = create_tier_one_vault().await;
     let store = vault.session.get_metadata_store().await.unwrap();
-    for (name, is_primary) in [("storage", true), ("backup", false)] {
-        insert_destination_session(&store, &destination(name, is_primary))
+    let mut backup = destination("backup", false);
+    // rclone can't have a folder that starts like this, so the connection fails.
+    backup.path_prefix = "/vault".to_owned();
+    for destination in [destination("storage", true), backup] {
+        insert_destination_session(&store, &destination)
             .await
             .expect("the destination must be saved");
     }
@@ -177,7 +180,6 @@ async fn test_failed_connection_to_a_new_storage_ends_the_one_to_the_old_storage
     let app = tauri::test::mock_app();
     app.manage(state);
 
-    // Only the running app can start rclone, so the connection fails here.
     let result = set_primary_destination("backup".to_owned(), true, app.state()).await;
 
     assert!(result.is_err(), "{result:?}");

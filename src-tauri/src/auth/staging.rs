@@ -1,6 +1,6 @@
 //! Writes files that only their owner can read, and finds the folder for temporary headers.
 //!
-//! Used for vault headers, key files and `rclone.conf`, so they all get the same permissions.
+//! Used for vault headers and key files, so they all get the same permissions.
 //!
 //! Platform handling:
 //! - Unix (Linux/macOS): file is created with mode `0o600`.
