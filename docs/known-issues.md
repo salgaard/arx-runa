@@ -108,7 +108,6 @@ This list is also the plan, and there is no other one. So it must be right after
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
 | 61 | The command files hold logic that belongs in the backend | Read | Large |
-| 90 | A library used on Linux has a known security problem | Read | Small |
 | 12 | The database allows more than one primary destination | Read | Small |
 | 25 | One error type sends its text straight to the window | Read | Small |
 | 129 | The tests on the real clouds leave empty folders behind | Tested | Small |
@@ -649,16 +648,6 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 **Suggested fix:** delete each batch with one call. rclone can take a list of files (`rclone delete` with `--files-from`). Give it the options of `move_to_trash`, so that the blobs still go to the trash. Check first what it reports if only some of them can't be deleted, because those must stay in the queue.
 
 **How to test:** delete a few thousand blobs on a real cloud and measure the time. Also let one of them fail: it must be tried again.
-
-### 90. A library used on Linux has a known security problem
-
-**What happens:** another program on the same Linux computer can send a strange message that breaks the app's connection to D-Bus, the system that programs on Linux use to talk to each other. At worst, a click to show a file in the file manager gives an error. Files, keys and syncing don't use it.
-
-**Why:** the app gets `zbus` 5.19.0 through `tauri-plugin-opener`. The problem (RUSTSEC-2026-0724) is fixed in `zbus` 6.9.0, but version 2.7.3 of the plugin still needs version 5. `.cargo/audit.toml` ignores the warning, because `cargo audit` would otherwise fail for every pull request.
-
-**Suggested fix:** wait for a version of `tauri-plugin-opener` that uses `zbus` 6.9.0 or newer ([issue 3716](https://github.com/tauri-apps/plugins-workspace/issues/3716) at Tauri). Update it, and remove the warning from `.cargo/audit.toml`.
-
-**How to test:** `cargo audit` passes without the line in `.cargo/audit.toml`, and showing a file in the file manager still works on Linux.
 
 ### 94. A vault key of its own, in keyrings that are never overwritten
 
