@@ -51,7 +51,7 @@ With several issues, do them one at a time, the most important first. If one tha
    - a scenario test, for a whole flow in the backend (`add-scenario-test`)
    - a test on a real cloud, if a mock can't show the problem (`add-scenario-test`)
    - an e2e test, if only the window can show it (`add-e2e-test`)
-2. **The riskiest part first**, if other code will use it. Test it, and run `/code-review high` on its files, before the rest uses it.
+2. **The riskiest part first**, if other code will use it. Test it, and review its files (step 6, "some files"), before the rest uses it.
 3. **Fix the cause**, and look for the same mistake in other places. Only delete a test if the user has agreed in step 3 that what it checks goes.
 4. **Run all tests.** If the window is affected, also run e2e, and look at the result with `run-app`.
 
@@ -68,13 +68,27 @@ If you now see a better design, go back to step 3.
 
 ## 6. Review
 
-Run `/code-review high`, and sort what it finds before you fix anything:
+Codex does the review, so that another model reads the code. Run it in the background, and write the findings to a file outside the repo:
+
+```
+codex exec --sandbox read-only review <target> -m gpt-6.3-astra -c model_reasoning_effort=<effort> -o <file>
+```
+
+| Review | `<target>` | `<effort>` |
+|---|---|---|
+| Full | `--uncommitted` | `high` |
+| Some files | `"Review the uncommitted changes in <paths> for bugs."` | `high` |
+| After small fixes | the same | `medium` |
+
+If Codex fails or has reached its limit, tell the user, and use `/code-review high` instead (`medium` after small fixes). Never skip the review.
+
+Check each finding against the code, and sort them before you fix anything:
 
 1. **Group it by cause.** If three findings have the same cause, the design of that part is wrong. Go back to step 3 with it, instead of fixing them one by one.
 2. **Fix** what is real, important and part of this issue, with a test for each.
 3. **Everything else** goes in `docs/known-issues.md`, by the rules at its top. The repo is public, so those also say where a security hole goes. What a later step replaces goes in the text of that step, see step 4.
 
-If a fix changed how something works, review again, but only the files that changed: `/code-review low <paths>`. A full review is only needed again after a new design. Stop when a review finds nothing important.
+If a fix changed how something works, review again, but only the files that changed ("after small fixes"). A full review is only needed again after a new design. Stop when a review finds nothing important.
 
 **Also go back to step 3** if the same part needs a second correction, or if a third review still finds real problems.
 
