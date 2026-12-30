@@ -21,7 +21,7 @@ The goal is the best design for the problem: optimal, simple, and fitting the re
 
 ## 2. Understand the problem
 
-1. Read the issue, the ones that the plan says it solves, everything they name, and the code. Line numbers and code may have moved.
+1. Read the issue, the ones that the plan says it solves, everything they name, and the code. Line numbers and code may have moved. Find definitions, callers and types with the LSP tool (load it with ToolSearch), so you miss no caller.
 2. Show that the problem is real, with a failing test if you can. If it isn't there any more, stop and say so.
 3. List what a solution must survive here: no connection, a slow one, a server or drive that is gone or says nothing, a lock or crash halfway, a computer that has slept, two actions or devices at once, another system.
 4. If code will be replaced, list what the old code does that is easy to miss: retries, limits, fallbacks, clean-up, error texts. Its tests show a part of it.
@@ -31,7 +31,7 @@ The goal is the best design for the problem: optimal, simple, and fitting the re
 
 1. Think of three designs that really differ. The suggested fix in the issue is only a first guess. If there are fewer real choices, say so instead of inventing one.
 2. Test each one against your lists from step 2, and against the decisions in `docs/architecture-decisions/` and the open issues that will change the same code.
-3. **Try what the designs depend on** before you show them. Where one only works if a library, tool, system or service behaves in a certain way, try that with a small throwaway test, also if the docs promise it. Say what you couldn't try.
+3. **Try what the designs depend on** before you show them. Where one only works if a library, tool, system or service behaves in a certain way, try that with a small throwaway test, also if the docs promise it, and remove it afterwards. Say what you couldn't try.
 4. Show the user, in plain words: the problem, why you chose this issue if they didn't, each design with its weak points and price, and which one you recommend. Say if the best one goes against a decision, or leaves the cause of another issue in place. Also say what the old code does that will go, and why. Limits and retries are a part of the design, not details for later.
 5. If it is too much for one session, split it into parts that each work on their own, and do the first one.
 
