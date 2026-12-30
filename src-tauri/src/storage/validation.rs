@@ -60,9 +60,12 @@ pub(crate) fn parse_chunk_size_bytes(value: &str) -> Result<u64, StorageError> {
     Ok(chunk_size)
 }
 
+const MIN_CHUNK_SIZE_BYTES: u64 = 131_072;
+pub(crate) const MAX_CHUNK_SIZE_BYTES: u64 = 67_108_864;
+
 /// Checks that a vault can have this chunk size.
 pub(crate) fn validate_chunk_size_bytes(chunk_size: u64) -> Result<(), StorageError> {
-    if !(131_072..=67_108_864).contains(&chunk_size) {
+    if !(MIN_CHUNK_SIZE_BYTES..=MAX_CHUNK_SIZE_BYTES).contains(&chunk_size) {
         return Err(StorageError::Database(
             "invalid chunk_size_bytes: out of range".to_owned(),
         ));

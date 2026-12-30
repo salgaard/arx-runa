@@ -438,10 +438,10 @@ mod security_audit {
         let allowed = [
             // The vault header, which isn't secret.
             "ui/auth_commands.rs",
-            // `rclone.conf`, while the vault is open.
-            "storage/cloud/destination_session.rs",
+            // `rclone.conf`, during a sign-in.
+            "storage/cloud/wizard.rs",
             // The empty receipts of a new share.
-            "storage/cloud/rclone.rs",
+            "storage/cloud/share_login.rs",
             // The database, which is encrypted, next to the place where it belongs.
             "storage/cloud/manifest_backup.rs",
             // An empty file in the storage folder of a new vault, to see if files can be saved there.

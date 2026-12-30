@@ -20,6 +20,7 @@ use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{CloudTransport, CloudTransportError};
 use crate::storage::cloud::{MANIFEST_BACKUP_BLOB_NAME, upload_manifest_backup};
 use crate::storage::metadata_store::MetadataStore;
+use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 
 pub(crate) const TEST_PASSWORD: &[u8] = b"correct horse battery staple";
 pub(crate) const TEST_NEW_PASSWORD: &[u8] = b"stapler battery horse correct";
@@ -100,7 +101,11 @@ pub(crate) async fn create_tier_one_vault() -> TierOneVault {
         .expect("create_vault tier 1 must succeed");
     let header_download_path = temp.path().join("test-support-tier1-header.json");
     cloud
-        .download_blob(VAULT_HEADER_BLOB_NAME, &header_download_path)
+        .download_blob(
+            VAULT_HEADER_BLOB_NAME,
+            &header_download_path,
+            LARGEST_BLOB_BYTES,
+        )
         .await
         .expect("header must be present after create_vault");
     let header_bytes = std::fs::read(header_download_path).expect("header must be readable");
@@ -150,7 +155,11 @@ pub(crate) async fn create_tier_two_vault() -> TierTwoVault {
         .expect("create_vault tier 2 must succeed");
     let header_download_path = temp.path().join("test-support-tier2-header.json");
     cloud
-        .download_blob(VAULT_HEADER_BLOB_NAME, &header_download_path)
+        .download_blob(
+            VAULT_HEADER_BLOB_NAME,
+            &header_download_path,
+            LARGEST_BLOB_BYTES,
+        )
         .await
         .expect("header must be present after create_vault");
     let header_bytes = std::fs::read(header_download_path).expect("header must be readable");
@@ -246,7 +255,7 @@ pub(crate) async fn upload_corrupted_manifest_backup_for(vault: &TierOneVault) {
         .join("test-support-corrupt-manifest-backup.blob");
     vault
         .cloud
-        .download_blob(MANIFEST_BACKUP_BLOB_NAME, &wire_path)
+        .download_blob(MANIFEST_BACKUP_BLOB_NAME, &wire_path, LARGEST_BLOB_BYTES)
         .await
         .expect("manifest backup must exist before corruption");
     let mut wire = tokio::fs::read(&wire_path)
@@ -606,6 +615,7 @@ impl CloudTransport for LocalOnlyCloudTransport {
         &self,
         _remote_path: &str,
         _local_path: &std::path::Path,
+        _: u64,
     ) -> Result<(), CloudTransportError> {
         Err(CloudTransportError::NotFound)
     }

@@ -28,7 +28,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 **The order of the steps:** first what a later step needs, and what can still change a later step, such as a trial or a design review. So nothing is built twice. After that, the most important first.
 
-**A new issue** gets the next number, which is **146**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
+**A new issue** gets the next number, which is **147**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
 
 **When an issue is fixed**, delete its text and its place in the overview in the same pull request. Leave the other numbers as they are. If something is left, change the text to describe that. When a step is done, do the same for the issues in its third column: the ones that aren't solved get a place of their own.
 
@@ -40,7 +40,6 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 139` | One rclone for each storage, with the login only in memory | 18, 60, 108 | Large |
 | `/fix-issue 140` | Delete many files at once, and say when a cloud wants the app to wait | 88, 128, 132 | Medium |
 | `/fix-issue 134` | One open vault, and one way to lock it | 58, 144 | Large |
 | `/fix-issue 141` | The backend signs in to a cloud, and saves renewed logins | 57, 63 | Medium |
@@ -49,8 +48,8 @@ This list is also the plan, and there is no other one. So it must be right after
 | `/fix-issue 66` | Lock when the computer sleeps or the USB drive is removed | 59 | Medium |
 | `/fix-issue 111` | Copies of the keys aren't protected | | Medium |
 | `/fix-issue 94` | A vault key of its own, in keyrings that are never overwritten | 4, 22, 38, 45, 49, 67, 72, 80, 105, 107, 112, 118, 123, 145 | Large |
-| `/design-review 121` | Sharing, and if Backblaze B2 stays | 19, 20, 64, 65, 98, 109, 114, part of 15 | Review |
-| `/fix-issue 95` | Lists of files that are never overwritten, and one way to merge them. In three parts | 2, 5, 23, 52, 54, 84, 85, 87, 130 | Large |
+| `/design-review 121` | Sharing, and if Backblaze B2 stays | 19, 20, 64, 65, 98, 109, 114, 146, part of 15 | Review |
+| `/fix-issue 95` | Lists of files that are never overwritten, and one way to merge them. In three parts | 2, 5, 23, 52, 54, 84, 87, 130 | Large |
 
 ### Before a release
 
@@ -100,7 +99,6 @@ This list is also the plan, and there is no other one. So it must be right after
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
 | 137 | A dropped folder with a named pipe stops the upload without an error | Read | Small |
 | 21 | Argon2id only uses one processor core | Read | Small |
-| 82 | Very large vaults may not be backed up | Not tried | Small |
 | 9 | Large photos are read into memory all at once | Read | Small |
 
 ### Everything else: harmless today
@@ -260,15 +258,13 @@ None of these change how the app works.
 
 **Leftover code:** 27 `allow(dead_code)`, and `VaultHeaderTrustPolicy::ExistingDevice`, `AuthUserStore` and `delete_vault_from_cloud`, which only the tests use.
 
-### 41. Starting the app twice removes the first one's cloud login
+### 41. Starting the app twice can lose a file
 
-**After issue 134:** the lock file belongs to the open vault ([Decision-014](architecture-decisions/014-one-open-vault.md)). Issue 139 already solves the first part below, because then no login is on the disk. What is left is that two apps can have the same vault open, and that can lose a file.
+**After issue 134:** the lock file belongs to the open vault ([Decision-014](architecture-decisions/014-one-open-vault.md)).
 
-**What happens:** if Arx Runa is started while it is already open, the new one deletes the temporary folder with the first one's `rclone.conf`. The first one can then no longer reach the cloud until the vault is locked and opened again. If it is downloading a file that somebody shared with you, that download fails too.
+**What happens** (only simulated): nothing stops the app from being started twice. If both have the same vault open, the second one takes the parts of a file that the first one is adding for leftovers, and deletes them. And two syncs from one device can run at the same time.
 
-**Why:** the clean-up at the start (`src-tauri/src/lib.rs`) removes every folder named `arx-runa-` plus 16 characters, without checking that it is left over from a crash. The login of a shared file is in such a folder too (`TemporaryRcloneConfig`). Nothing stops the app from being started twice.
-
-**It can also lose a file** (only simulated): if both have the same vault open, the second one takes the parts of a file that the first one is adding for leftovers, and deletes them. And two syncs from one device can run at the same time.
+**A sign-in also fails:** if you are signing in to OneDrive or Google Drive in the first one, the second one deletes its temporary folder. The clean-up at the start (`src-tauri/src/lib.rs`) removes every folder named `arx-runa-` plus 16 characters, without checking that it is left over from a crash. Issue 141 removes that folder.
 
 **Suggested fix:**
 
@@ -276,7 +272,7 @@ None of these change how the app works.
 - A second start shows the window that is already open, with Tauri's single-instance plugin. The plugin alone isn't enough: without D-Bus on Linux, the app starts a second time anyway.
 - Deleting or fetching a vault must let go of the lock file before the folder is moved.
 
-**How to test:** open a vault, and try to open it from a second session: it must be refused. After the first one is dropped, it must work. Then start the app twice with a cloud vault open in the first, and sync.
+**How to test:** open a vault, and try to open it from a second session: it must be refused. After the first one is dropped, it must work. Then start the app twice, and open the same vault in both.
 
 ### 44. OneDrive still depends on rclone's shared login
 
@@ -366,22 +362,22 @@ Try the first one after issue 141, because that changes it.
 
 **What happens:** about 90 days after you signed in to OneDrive, the app can't reach your files, also if you use it every day. There is no button to sign in again, as there is for Google Drive. The files are still in OneDrive.
 
-**Why:** a [OneDrive login lasts 90 days](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens), and Microsoft gives rclone a new one each time it is used. rclone saves it in `rclone.conf`, but the app deletes that file when the vault is locked and never copies the new login to the vault. Every session starts with the one from the first day. This follows from the code and Microsoft's documentation. Nobody has waited 90 days to see it.
+**Why:** a [OneDrive login lasts 90 days](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens), and Microsoft gives rclone a new one each time it is used. rclone keeps it in its memory, which is gone when the vault is locked, and the app never copies the new login to the vault. `RunningRclone::login_setting` can already read it. Every session starts with the one from the first day. This follows from the code and Microsoft's documentation. Nobody has waited 90 days to see it.
 
-**An expired login isn't recognised either**, also for Google Drive (tested with an imitation of the sign-in server). rclone says `couldn't fetch token: invalid_grant`. `is_authentication_failure` (`src-tauri/src/storage/cloud/rclone_subprocess.rs`) doesn't look for that, and `sanitise_stderr` then hides the whole line, because it has the word "token" in it. So the user only gets a general error, and doesn't learn that signing in again helps.
+**An expired login isn't recognised either**, also for Google Drive (tested with an imitation of the sign-in server). rclone says `couldn't fetch token: invalid_grant`. `is_authentication_failure` (`src-tauri/src/storage/cloud/rclone_error.rs`) doesn't look for that, and `sanitise_stderr` then hides the whole line, because it has the word "token" in it. So the user only gets a general error, and doesn't learn that signing in again helps.
 
 ### 58. The automatic lock stops a long sync
 
 **Don't fix this on its own:** issue 134 will solve it ([Decision-014](architecture-decisions/014-one-open-vault.md)).
 
-**What happens:** the vault locks after 15 minutes without a click, also while it is syncing. The rest of the upload fails, because the cloud login is deleted. A first sync of many files easily takes longer than that. The files aren't lost, and the next sync continues where it stopped. A video that plays for more than 15 minutes is stopped in the same way.
+**What happens:** the vault locks after 15 minutes without a click, also while it is syncing. The rest of the upload fails, because the lock ends the connection to the cloud. A first sync of many files easily takes longer than that. The files aren't lost, and the next sync continues where it stopped. A video that plays for more than 15 minutes is stopped in the same way.
 
 **Why:** sync, backup and download only restart the 15 minutes when they begin, and `video_stream.rs` never does.
 
 **Suggested fix:**
 
 - Let the progress of all long commands count as activity, as `add_file` in `src-tauri/src/auth/session/vault_files.rs` does. With `begin_operation`, the vault would stay open forever if a command stands still. Restart the 15 minutes when they end, and when a video asks for more data.
-- The lock button must still work within seconds. So let `lock` send a stop signal: key changes are finished first, but sync, backup and download stop between two blobs. `run_until_locked` in the session manager already does this for the check in "Set as Primary" and for files that are added, but it stops at once and not between two blobs. rclone stops when its caller does. "Pull & Sync" needs it too: until its download is done, the database and two keys stay in memory, also after a lock. A backup must not go on with the next storage either: after a lock, `sync_backup` still writes the login for that one to disk, and copies to it.
+- The lock button must still work within seconds. So let `lock` send a stop signal: key changes are finished first, but sync, backup and download stop between two blobs. Today, the lock closes their connections at once (`OpenConnections`), and drops a backup. `run_until_locked` in the session manager already does this for the check in "Set as Primary" and for files that are added, but it stops at once and not between two blobs. "Pull & Sync" needs it too: until it notices the lock, the database and two keys stay in memory.
 
 **How to test:** use a session with a short time limit and a slow simulated cloud. The sync must finish, and the vault must lock afterwards. Then lock during a sync: the vault must lock within a few seconds, and the next sync must upload the rest.
 
@@ -399,27 +395,19 @@ Try the first one after issue 141, because that changes it.
 
 **How to test:** unlock with a key file from a simulated drive and remove it. The vault must lock, and it must stay open when another drive is removed.
 
-### 60. Cloud logins can stay on disk after a crash
-
-**Don't fix this on its own:** issue 139 will solve it ([Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)).
-
-**What happens:** besides `rclone.conf`, the app makes files with cloud logins in the vault's `staging` folder: during a backup, a new Google login and for the receipts of shared files. If the app stops in the middle, the file stays there until the same step runs again, or for good. The clean-up at the start only looks in the temporary folder.
-
-**Why:** they are deleted by hand after use, in `sync_backup`, `replace_google_drive_login` and for the receipts in `sharing_commands.rs`. Some errors also skip the clean-up, for example when `build_destination_transport` fails after it has written the file. If you lock the vault while a new Google login is checked, its file stays until rclone answers, which can take five minutes.
-
 ### 61. The command files hold logic that belongs in the backend
 
 **What happens:** nothing today, but it makes mistakes easier to make and harder to test. `.claude/rules/tauri.md` says that commands only check input, call the backend and translate errors. Several do much more:
 
-- `sharing_commands.rs` and `auth_commands.rs` have 1,000 to 1,400 lines each without tests, and `sync_commands.rs` has 700. Eight commands in them are longer than 100 lines, and `check_share_receipts` is 235.
+- `sharing_commands.rs` and `auth_commands.rs` have more than 1,000 lines each without tests, and `sync_commands.rs` has 600. Eight commands in them are longer than 100 lines, and `check_share_receipts` is 235.
 - `sharing_commands.rs` has its own SQL in eight places.
-- The code that builds a cloud connection is in many places. Issue 139 makes it one. The two ways to fetch a vault are nearly the same, and issue 52 is in the code that they share.
+- The two ways to fetch a vault are nearly the same, and issue 52 is in the code that they share.
 - Commands are hard to test. `tauri::test::mock_app()` lets a scenario test call them, but not the ones that start rclone or need the real window. Issues 5, 52 and 54 are all in such code.
 
 Smaller points about the structure:
 
 - `auth/session/manager.rs` uses `ui::vault_paths`, so the backend depends on the window's code.
-- `storage` and `sharing` depend on each other, because `storage/cloud/rclone.rs` makes the logins for shares.
+- `storage` and `sharing` depend on each other, because `storage/cloud/share_login.rs` makes the logins for shares, and `storage/cloud/b2_versions.rs` uses the API of B2 from `sharing`.
 - `auth` and `storage` depend on each other, but only because of `AuthUserStore`, which only the tests use (issue 13). Without it, `storage` doesn't need `auth`.
 - Three functions write files that only the user can read, and they differ on Windows. The one in `auth/staging.rs` protects the file before anything is written, and wipes its copy of the content from memory. The one in `storage/staging.rs` protects the file after writing and doesn't wipe, although it writes `rclone.conf`. The one in `storage/cloud/vault_header_io.rs` doesn't protect the file on Windows, but it only writes the vault header, which isn't secret.
 - Two files are called `staging.rs`, and the one in `auth` is mostly about writing files.
@@ -427,9 +415,9 @@ Smaller points about the structure:
 **Suggested fix:** don't do it all at once. Move the logic when an issue in it is fixed, with a scenario test. A good order is:
 
 1. `vault_paths` to `platform`, and one function there that writes private files, made from the one in `auth/staging.rs`. Remove `AuthUserStore`.
-2. The two commands that fetch a vault. After issue 139, they only differ in what the user types: the fetching itself is already in `auth/ceremonies`.
+2. The two commands that fetch a vault. They only differ in what the user types: the fetching itself is already in `auth/ceremonies`.
 3. The rest of pull and backup to `storage::cloud`. `storage/cloud/pull.rs` already adds the local files to a pulled database.
-4. Receipts and SQL to `sharing`.
+4. Reading the receipts and the SQL to `sharing`. Sending receipts is there already (`sharing/receipts.rs`).
 5. Split `storage/sqlcipher.rs` (2,200 lines without tests) by subject. `storage/sharing.rs` already shows how.
 
 **How to test:** the existing tests must still pass, and the moved code gets scenario tests.
@@ -456,10 +444,10 @@ Smaller points about the structure:
 
 - **Expired shares** are only cleaned up at the end of "Pull & Sync" or "Pull latest", not by a normal sync as `docs/how-it-works/file-sharing.md` says. If you only use one device, that may never happen. On Backblaze B2 the login in the share expires by itself, but on Google Drive it doesn't. The other person's app refuses to open the share, but the login still works outside the app.
 - **When someone else still has the same file shared**, the files must stay in the cloud, so only the login keeps the first person out. When a share expires, the login isn't removed. When you revoke it and removing the login fails, the app still says that it worked, and the share can't be revoked again.
-- **On Backblaze B2, revoking never removes the login.** `cleanup_b2_share_key` looks for the bucket in the rclone login (`parse_b2_credentials_from_conf`), but the app doesn't write it there, so it stops without a message. The login works until it expires, at most a week later. The files are only hidden, and B2 keeps them for 30 days. So whoever noted their IDs while downloading can still get them with that login. Deleting the copies under `shared/` for good (`delete_for_good`) solves that part, because the vault still has the file. `parse_b2_api_keys_for_remote` doesn't need the bucket.
+- **On Backblaze B2, the files are only hidden** when you revoke a share, and B2 keeps them for 30 days. The login is removed, but if that fails, whoever noted the IDs of the files while downloading can still get them until the login expires, at most a week later. Deleting the copies under `shared/` for good (`delete_for_good`) solves that, because the vault still has the file. The removal of the login wasn't tried on the real B2, because the key for the tests may not make other keys: `test_b2_login_of_a_share_works_until_it_is_removed` does it with a key for the whole account.
 - **If revoking fails completely**, the window doesn't show an error.
 
-**Why:** `sweep_expired_shares` (`src-tauri/src/ui/sharing_commands.rs:149`) is only called by `pull_and_reconcile`, and only calls `sharing::revoke_share`, which doesn't know about logins. The command `revoke_share` (`:623`) removes the login after the share has been marked as revoked, and `cleanup_gdrive_share_permission` and `cleanup_b2_share_key` don't return errors. `src/shares.rs:285` ignores the error.
+**Why:** `sweep_expired_shares` (`src-tauri/src/ui/sharing_commands.rs`) is only called by `pull_and_reconcile`, and only calls `sharing::revoke_share`, which doesn't know about logins. The command `revoke_share` removes the login (`remove_share_login` in `src-tauri/src/sharing/revocation.rs`) after the share has been marked as revoked, and only writes an error to the log. `src/shares.rs:285` ignores the error.
 
 **Suggested fix:** put all of it in one function in `sharing`: delete the files, remove the login, and mark the share as revoked last. If a step fails, the share stays active, so it can be tried again. Use the function for expired shares too, call it after every sync, and show errors in the window.
 
@@ -588,16 +576,6 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **How to test:** change the password on one device, and recover the vault with the phrase on another one. The app must say that the cloud wasn't changed.
 
-### 82. Very large vaults may not be backed up
-
-**What happens:** every backup first lists all blobs in its folder. If that takes more than five minutes, it is stopped, and after three tries the backup shows a failure. It would fail at every sync. That could happen with hundreds of thousands of blobs, which is a vault of 1 TB or more, or a smaller one with small chunks.
-
-**Why:** `list_blobs` (`src-tauri/src/storage/cloud/rclone.rs`) has the same time limit as every other rclone call, `operation_timeout_seconds`.
-
-**Suggested fix:** give the listing a limit of its own, or stop it only when nothing arrives any more.
-
-**How to test:** list a folder with 500,000 small files on a real cloud, and measure the time.
-
 ### 84. A full disk during "Pull & Sync" can damage the vault's database
 
 **Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The database is then never replaced.
@@ -609,18 +587,6 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 **Suggested fix:** never write into the old file. Try the rename again for this error too, as for a file that is in use. If a copy is really needed, make it next to the old file under another name and rename that.
 
 **How to test:** make the rename fail, and let the copy stop halfway. The vault must still open.
-
-### 85. Old lists of files can stay on disk after a crash
-
-**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). A list is then made in memory, and never saved on disk.
-
-**What happens:** a sync puts copies of the list of files in the vault's `staging` folder for a moment: `manifest-backup-conflict-probe.db` and `manifest-export.db`. If the app is stopped then, they stay there until the next sync. They are encrypted, but a password change doesn't reach them, so until then the old password still opens them and shows the names of all files. The same goes for the downloaded `manifest-backup-download.blob`, and after a key change for all three in the app's config folder. What a stopped upload leaves is removed already (`discard_stopped_uploads`).
-
-**Why:** `prepare_opened_vault` (`src-tauri/src/ui/commands_common.rs`) only removes the list of a stopped "Pull & Sync" when a vault is opened.
-
-**Suggested fix:** remove these there as well, with the files that SQLite leaves next to them, and remove the export when a step after it fails.
-
-**How to test:** leave these files in both folders and open the vault: they must be gone.
 
 ### 87. Encrypted leftovers can stay in the cloud
 
@@ -643,7 +609,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **What happens:** after you delete files, the next sync removes their blobs from the cloud one at a time. A folder of 40 GB has about 10,000 blobs, so that can take hours. No other sync can start meanwhile, and the automatic lock can stop it (issue 58). Nothing is lost: the next sync goes on with the rest.
 
-**Why:** `drain_pending_deletions` (`src-tauri/src/storage/cloud/sync.rs`) starts rclone once for every blob.
+**Why:** `drain_pending_deletions` (`src-tauri/src/storage/cloud/sync.rs`) sends one command to rclone for every blob, one after another.
 
 **Suggested fix:** delete each batch with one call. rclone can take a list of files (`rclone delete` with `--files-from`). Give it the options of `move_to_trash`, so that the blobs still go to the trash. Check first what it reports if only some of them can't be deleted, because those must stay in the queue.
 
@@ -692,7 +658,7 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 
 ### 95. Lists of files that are never overwritten, and one way to merge them
 
-**What happens today:** all devices share one list, and each sync replaces it. So "Pull & Sync" has to exchange the whole database, and loses what it doesn't know about (issues 5, 23, 52, 54, 71, 84, 85 and 87).
+**What happens today:** all devices share one list, and each sync replaces it. So "Pull & Sync" has to exchange the whole database, and loses what it doesn't know about (issues 5, 23, 52, 54, 71, 84 and 87).
 
 **What to build:** the parts "Lists and blobs" and "Merging" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules L1 to L12 and M1 to M9, and F1 to F3 for the lists in backups. Issue 94 must be done first. Build it in this order, with `/fix-issue 95` for each part. Each part works on its own:
 
@@ -707,7 +673,7 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
    - An empty or incomplete list counts as damaged (L4), and one that is gone before the download is left out. Both are normal, and not an error.
 3. **Backups** (L11 and F1 to F3): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again. If such a backup already has a list, merge it before anything is deleted there (issue 130).
 
-**Rule L12 is there already in part** (issue 139): the copies are only removed when the sync is done, and all blobs were seen in the storage. What is left is the waiting time of K8, after which it is sent again. The same goes for lists: whether one is there may only be judged by a listing or a lookup, because a running rclone can remember a folder that is in the trash (C5 in [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)). Today each sync downloads its own list again after the upload, because it replaces one that often has the same size. That can be 100 MB for 100,000 files. Once a list has a name of its own, looking at its size is enough (`confirm` in `src-tauri/src/storage/cloud/confirmed_upload.rs`).
+**Rule L12 is there already in part:** the copies are only removed when the sync is done, and all blobs were seen in the storage. What is left is the waiting time of K8, after which it is sent again. The same goes for lists: whether one is there may only be judged by a listing or a lookup, because a running rclone can remember a folder that is in the trash (C5 in [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)). Today each sync downloads its own list again after the upload, because it replaces one that often has the same size. That can be 100 MB for 100,000 files. Once a list has a name of its own, looking at its size is enough (`confirm` in `src-tauri/src/storage/cloud/confirmed_upload.rs`).
 
 **How to test:** a scenario test for each of the rules L1 to L12 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. For L12, let a blob never show up in the mock cloud: its copy must stay on the device, and it must be sent again. For M5, pack two files together and delete one on each device. After the first deletion the other file must still open, and after both devices have synced, the key must be gone. For F1, sync a file to the vault's storage and let its upload to the backup fail: the list in the backup must not have the file. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. The mock cloud must also do what the trial found: a new file is empty at first, and a listed file is gone before the download. Update the invariants 10 and 20 and `.claude/rules`.
 
@@ -773,18 +739,6 @@ The same happens if the user has moved the vault's folder to another drive and p
 
 **How to test:** let the removal fail in the mock cloud and sync: the storage must show it. After a sync where it works, it must be gone.
 
-### 108. Old lists go to the trash of other providers, such as Mega
-
-**Don't fix this on its own:** issue 139 changes how these options are given, and adds the others.
-
-**What happens:** with "Custom (Rclone)" you can use every provider that rclone knows. Some of them have a trash. An old list of files that must be deleted for good goes there, and the app believes that it is gone. The old password still opens it until the trash is emptied.
-
-**Why:** `DELETE_FOR_GOOD` (`src-tauri/src/storage/cloud/rclone.rs`) only has rclone's options for Google Drive and OneDrive.
-
-**Suggested fix:** add the options for the others: `--mega-hard-delete`, `--jottacloud-hard-delete`, `--yandex-hard-delete` and `--pikpak-use-trash=false`, and the opposite ones to `MOVE_TO_TRASH`. After issue 139, each type of storage only gets its own options, so an unknown one can't stop the others. Name the providers without such an option in `docs/how-it-works/cloud-sync.md`.
-
-**How to test:** the rclone of the releases must know each option (`config/providers` lists them). The rest needs an account at the provider.
-
 ### 109. An empty shared file arrives as a file full of zeros
 
 **Don't fix this on its own:** the review of sharing (issue 121) decides how.
@@ -824,14 +778,6 @@ When you open a file, its contents are sent to the window as base64 text in a no
 **Fix:** send files through the `arxvault://` address that video already uses, or at least wipe the text on the Rust side. The video code also has one copy that Tauri owns and the app can't wipe (`src-tauri/src/ui/video_stream.rs:182-186`). That one is accepted.
 
 **Test:** open a file, lock the vault, and look for known text from the file in a memory dump, with the tools in `docs/notes/zero-trace-forensic-tools.md`.
-
-### 18. `rclone.conf` is on disk while the vault is open
-
-**Don't fix this on its own:** issue 139 will solve it ([Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)).
-
-The login for the cloud is in a file while the vault is open. It is in a randomly named temporary folder that only you can read, it is deleted when the vault is locked, and leftovers from a crash are deleted at the next start. Backups and shared files use other files, see issue 60.
-
-**Test:** no `rclone.conf` on disk during upload, download and sharing.
 
 ### 19. Contact fingerprints are short and can't be marked as verified
 
@@ -1070,11 +1016,11 @@ It doesn't wait for issue 94, because it is small, and somebody can lose their o
 
 **Don't fix this on its own:** issue 140 will solve it ([Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)).
 
-**What happens:** after many requests in a few minutes, OneDrive answers "Too many requests" and asks the app to wait for about two minutes. rclone waits, but nobody else knows about it. The window looks as if the upload hangs. If it takes longer than five minutes, the app stops rclone, and the user gets an error that doesn't name the reason. It is most likely in the first upload of a large vault.
+**What happens:** after many requests in a few minutes, OneDrive answers "Too many requests" and asks the app to wait for about two minutes. rclone waits, but nobody else knows about it. The window looks as if the upload hangs. It is most likely in the first upload of a large vault.
 
 **How sure:** partly tested. The trial of Decision-013 met this limit with two vaults that synced without a pause for some minutes, and rclone's log shows the answer. In the app, it was only read in the code: nothing in `src-tauri/src/storage/cloud` looks for it.
 
-**Why:** `run_rclone` (`src-tauri/src/storage/cloud/rclone_subprocess.rs`) only sees how rclone ends. The five minutes are `operation_timeout_seconds` in `sync_config.rs`.
+**Why:** rclone only writes it to its log, and `RunningRclone` (`src-tauri/src/storage/cloud/running_rclone.rs`) reads that without looking at it.
 
 **It can be related to issue 44:** all users of rclone share one login for OneDrive, and may share a limit too. That wasn't tested.
 
@@ -1122,7 +1068,7 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **What happens:** if you delete a large file or many files, the next sync can take very long, and the bar doesn't move. A file of 4 GB has about 1000 blobs. Until the sync is done, you can't change the password or the primary storage. If you close the app, the next sync goes on where it stopped.
 
-**Why:** the app starts rclone once for each blob, one after another (`drain_pending_deletions` in `src-tauri/src/storage/cloud/sync.rs` and `delete_removed_blobs` in `src-tauri/src/storage/cloud/backup.rs`). Each start costs 1 to 4 seconds. It is worst for a backup that had the mode "Accumulating" in version 0.1.10 or older, because its first sync has to delete everything that was ever deleted from the vault.
+**Why:** the app sends one command to rclone for each blob, one after another (`drain_pending_deletions` in `src-tauri/src/storage/cloud/sync.rs` and `delete_removed_blobs` in `src-tauri/src/storage/cloud/backup.rs`). Each one costs about a second. It is worst for a backup that had the mode "Accumulating" in version 0.1.10 or older, because its first sync has to delete everything that was ever deleted from the vault.
 
 **Suggested fix:** give rclone a list of all blobs at once (`rclone delete --files-from`), and show the progress. Don't only add a time limit: then a backup on a slow cloud can grow faster than it is cleaned up.
 
@@ -1134,13 +1080,13 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **Today:**
 
-- Locking is written twice in `src-tauri/src/auth/session/manager.rs`: in `lock` and in `run_timer`. `lock_session`, `delete_vault` and the closing of the window (`src-tauri/src/lib.rs`) each clean up something else after it. The timer leaves the most: the connection, the ID in `AppState` and the downloaded parts of files.
+- Locking is written twice in `src-tauri/src/auth/session/manager.rs`: in `lock` and in `run_timer`. `lock_session`, `delete_vault` and the closing of the window (`src-tauri/src/lib.rs`) each clean up something else after it. The timer leaves the most: the ID in `AppState`, the closed connection, which can have the Google service account for sharing in it, and the downloaded parts of files.
 - A command that has begun goes on after a lock, with copies of the keys and the database.
 - **Quitting with Cmd+Q on a Mac, and an update, don't lock the vault** (read). Only the button that closes the window does it.
 
 **Steps:**
 
-1. `OpenVault` in `auth/session` gets all parts. The connections are those of issue 139: dropping one stops its rclone, so a lock has no file to remove. The parts are: keys, database, connection and login, paths, unlock methods, sync status, the paths that may be shown in the file manager, and the locks for syncing and packing. It is made complete, and only then can it be borrowed. A cloud that can't be connected doesn't stop it.
+1. `OpenVault` in `auth/session` gets all parts. The connections are there already (`OpenConnections` in `src-tauri/src/storage/cloud/connection.rs`): a lock closes all of them, and `OpenVault` takes them over from the session. The parts are: keys, database, connection and login, paths, unlock methods, sync status, the paths that may be shown in the file manager, and the locks for syncing and packing. It is made complete, and only then can it be borrowed. A cloud that can't be connected doesn't stop it.
 2. `run` and `finish`, and the marker that the lock waits for. A command gets the vault as an argument (Tauri's `CommandArg`), so it can't forget to ask if one is open. Move all commands to it, a file at a time.
 3. One way to lock, one timer that looks once a second, and `RunEvent::Exit` for every end of the app. On Windows, the updater ends the app itself, so it needs its hook `on_before_exit`.
 4. Remove what isn't needed any more: the gate and its counter, `begin_vault_operation`, `run_until_locked`, `NoOpCloudTransport`, and `active_vault_id` in `AppState`. Downloaded parts of files are removed at the end of a lock, and again when the vault is opened, for after a crash.
@@ -1149,9 +1095,9 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **The last step of adding a file must not be stopped halfway:** the database works on another thread, which goes on when the work is dropped. It could then put the file on the list after the next unlock has removed its parts. So `add_file` in `src-tauri/src/auth/session/vault_files.rs` only stops the encryption, and the lock waits for the rest. The tests in `src-tauri/src/tests/scenarios_lock.rs` check it, and stay. Look for the same in the other commands.
 
-**Work that stands still must not hold back the automatic lock.** The decision says that the timer only counts while nothing is borrowed. But reading a file from a network drive that is gone can take forever without an error, and the vault would then stay open. So `add_file` counts each piece of data that arrives as activity, and the timer goes on in between. Finished parts aren't enough: a photo is read completely before its first part is done, which can take long on a slow drive. Tests check both. Do the same in `run`: a sync gets such signs from its connection (issue 140), or from each blob that is done.
+**Work that stands still must not hold back the automatic lock.** The decision says that the timer only counts while nothing is borrowed. But reading a file from a network drive that is gone can take forever without an error, and the vault would then stay open. So `add_file` counts each piece of data that arrives as activity, and the timer goes on in between. Finished parts aren't enough: a photo is read completely before its first part is done, which can take long on a slow drive. Tests check both. Do the same in `run`: a sync gets such signs from its connection (`while_it_moves` in `src-tauri/src/storage/cloud/movement.rs`), or from each blob that is done.
 
-**Look at each step that changes something in the cloud and notes it here:** a lock now stops it halfway, as a crash does. Making or removing the login of a share belongs in `finish` together with the note. Adding a file, a sync and "Pull & Sync" were stopped at every point, and no file was missing. A backup and sharing weren't tried.
+**Look at each step that changes something in the cloud and notes it here:** a lock now stops it halfway, as a crash does. Making or removing the login of a share belongs in `finish` together with the note. Adding a file, a sync and "Pull & Sync" were stopped at every point, and no file was missing. A test does the same with a backup (`test_backup_that_a_lock_stops_anywhere_is_complete_after_the_next_one`). Sharing wasn't tried.
 
 `replace_metadata_store` and `swap_active_session` stay until issues 94 and 95 are done.
 
@@ -1188,45 +1134,14 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **Suggested fix:** let `encrypt_new_file` refuse what isn't an ordinary file, with an error that names the reason. **How to test:** on Linux, add a pipe made with `mkfifo`. It must fail at once.
 
-### 139. One rclone for each storage, with the login only in memory
-
-**What to build:** [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md), rules C1 to C5, C7, C10 and C12, and the time limit in C8.
-
-**Done already:** rule C6 (invariant 23), and the code and commands that nothing used are gone. C6 had to come first, because a running rclone can upload into a folder that is in the trash without an error.
-
-**Today:** the vault's storage, each backup, the check of a new login, a new vault, a fetch, and shares with their receipts each write a login file and start rclone in their own way.
-
-**The design was chosen on 29 December 2026:** the connection starts rclone at its first use, so opening a vault never waits for it. If rclone is gone, the work that needed it fails, and the next work starts a new one, with a new port and password. The connection does this itself, because about 15 places use it and one of them would forget it. After a lock it is closed for good: a command that still runs can't start rclone again. The session owns it, in place of the path to `rclone.conf`, so the automatic lock stops it too. The app keeps the login in its own memory while the vault is open, because it needs it for a new start and for B2's own API. Not chosen: starting rclone when the vault opens, and one rclone for each task.
-
-**Steps:**
-
-1. A type for a login, saved as JSON. The code that reads and writes rclone's config format goes, except for a section that the user pastes. Old vaults don't have to work.
-2. The connection: start, port, password, stopping, and the commands. Use `operations/copyfile` for an upload, `--rc-serve` for a download, `operations/list` to list, and `operations/stat` for `look_up`: up to eight at the same time, after one `fscache/clear`. For more than 256 files, one listing is faster, as now. A copy must replace a file that looks the same, in both directions, as `--ignore-times` does now. Forget rclone's memory also before a header or a list is downloaded (C5), because a sync decides by them what it may replace. A blob never changes, so it doesn't need that. Start rclone with `--rc-server-write-timeout 0`: without it, an upload that takes longer than an hour works but gives an error, and a download is cut off (tested with a shorter limit). rclone doesn't try a whole command again in this mode, so the app does that, three times as now. But it waits longer in between, at least half a minute in total: after a sleep, the internet took 15 seconds to come back, and three quick tries all failed. Never log an error with its `input`, because that can be the login.
-   How rclone ends with the app (C4) worked on all three systems, also when the app was killed while it started eight at once. The code is in the git history: `git show 8ab8bbc:trial/src/main.rs`, the functions `start` and the constant `STOP_WITH_THE_APP`. Don't use `kill_on_drop` on macOS and Linux: it kills the shell, and rclone goes on.
-3. All places use it. The tests with a mock cloud stay as they are, because `CloudTransport` stays.
-4. Remove what isn't needed any more: `TemporaryRcloneConfig`, `TemporaryConnection`, the session's `rclone.conf` with its clean-up at a lock and at the start, `ensure_folder` (the connection does it now, C12), `SyncConfig`'s time limit, and one of the two ways to download.
-
-Trash or for good is chosen for each command, as `name,use_trash=false:` for example. Take the options from a table by type of storage, with those of issue 108.
-
-The sign-in may keep its file until issue 141. A new login that is checked already uses the new connection.
-
-**Tried with rclone 1.76.1 on Windows:**
-
-- It starts in 0.33 seconds. The first command after that takes about a second, because it signs in.
-- The login goes in with `config/create`, with `nonInteractive` and `noObscure`. A login that is sent with each command can't have a name, and then a renewed one isn't kept.
-- A missing file or folder is always status 404, and `operations/stat` gives `"item": null`.
-- If the app drops a request, rclone stops the copy and removes the partial file. But if rclone itself is killed during an upload to a folder or a drive, `<name>.<letters>.partial` stays there. Check that nothing removes such files today, and let the new connection do it.
-- `--rc-serve` gives an error for a folder in the place of a file. But with a `/` at the end of the path, it gives a web page.
-
-**How to test:** open a vault with a cloud, and look for its login in the vault's folder and in the app's folders in the temporary folder: today it is there. Then no login on the disk during a sync, a backup, a share and a fetch, and rclone is gone after a lock, on all three systems. On a real Google Drive: put the vault's folder in the trash from another connection during a sync. The sync must stop with the message about the emptied storage, also the next time, and the copies on this computer must stay. When the folder is back, the next sync must send them. Do the same before a sync that only changes the list: it must not end up in the trash. Four uploads at the same moment into a new folder, with an `fscache/clear` in between: there must be one folder, with all four files in it. Another program without the password must be refused. The tests on the real clouds must pass. Update invariants 7, 10, 22 and 23, `.claude/rules/storage.md` and `sharing.md`, `docs/how-it-works/cloud-sync.md`, the security model and the glossary.
-
 ### 140. Delete many files at once, and say when a cloud wants the app to wait
 
-**What to build:** rule C8 of [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md), and deleting in batches. After issue 139.
+**What to build:** rule C8 of [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md), and deleting in batches.
 
 - **Deleting:** `CloudTransport` gets one function that deletes many files and says for each one if it worked. It uses rclone's `job/batch`. The queue of a sync, a backup and the deletion of a vault use it, a few hundred at a time, so that the bar moves and a lock loses little. A file that isn't there counts as deleted. What fails stays in the queue.
 - **Waiting:** with the detailed log (`-vv`), rclone 1.76.1 writes this when OneDrive wants the app to wait: `DEBUG : Too many requests. Trying again in 35 seconds.` Look for that line. `pacer: Rate limited, increasing sleep to …` isn't enough, because rclone also writes that when there is no internet. The detailed log can have the login in it, so follow C10. The window says that the cloud wants the app to wait, and for how long.
-- **No time limit for a transfer:** the five minutes in `sync_config.rs` go. They also stop a large list on a slow line, every time. rclone gives up by itself when no data arrives (`--timeout` and `--contimeout`, shorter than their defaults).
+
+**A pause must not count as standing still:** the app gives up when nothing has moved for five minutes (`while_it_moves` in `src-tauri/src/storage/cloud/movement.rs`). A cloud can ask for a longer pause, so that function must know about it. Deleting many files in one command would look like standing still too: `moved_by` in `running_rclone.rs` only counts bytes and list entries, and must also count what was deleted. It also sees when something moves, which the window can show. The log of rclone is read and thrown away in `RunningRclone::start` (`src-tauri/src/storage/cloud/running_rclone.rs`), so look for the line there.
 
 **Measured:** 10,000 deletions, calculated from 21 with four at once: 4 minutes on Backblaze B2, 40 on Google Drive and 25 on OneDrive, instead of 3 to 8 hours.
 
@@ -1242,6 +1157,7 @@ The sign-in may keep its file until issue 141. A new login that is checked alrea
 - **Renewed logins:** after the first command of a connection, and when work with it ends, the open vault compares the login and saves a new one (C9). A lock may lose the last one: Microsoft still accepts the one before it for 90 days.
 - **An expired login:** `invalid_grant` becomes an error of its own. The window says that the login has expired, and offers "Sign in again" there and on the Destinations page, for Google Drive and OneDrive. `replace_google_drive_login` becomes one command for both, and still refuses an account without this vault. For a pasted login, the user pastes a new one.
 - Leave a place for the user's own client ID for OneDrive (issue 44).
+- **What goes then:** the temporary folder for a sign-in with its clean-up at the start of the app (`src-tauri/src/lib.rs`), `src-tauri/src/storage/cloud/rclone_subprocess.rs`, and the part of the invariant 7 about them. Only the sign-in still uses these.
 
 **How to test:** with an imitation of the sign-in server: a whole sign-in, one that is stopped by a lock, and one that is started while another waits. After that, no rclone may run and the port 53682 must be free. A renewed login is there after a lock and an unlock. If the user signs in again during a sync, the new login must stay. An expired login must lead to "Sign in again". By hand: sign in to both on the real clouds, and change the login of a vault that is in use (issue 46).
 
@@ -1269,11 +1185,11 @@ It only happens with the very first files of a vault, if both start within a few
 
 ### 144. Saving a shared file waits for the receipt
 
-**Don't fix this on its own:** issue 134 will solve it. Then a lock and the end of the app stop everything that still runs, and since issue 139 there is no login on the disk.
+**Don't fix this on its own:** issue 134 will solve it. Then a lock and the end of the app stop everything that still runs.
 
-**What happens:** after you save a file that somebody shared with you, the window with the progress stays until the sender's receipt is sent. It says that the file is already saved. That normally takes a few seconds. But if the connection stops at that moment, it can take five minutes, and meanwhile the window covers the whole app, also the lock button.
+**What happens:** after you save a file that somebody shared with you, the window with the progress stays until the sender's receipt is sent. It says that the file is already saved. That normally takes a few seconds. But if the connection stops at that moment, it can take some minutes, and meanwhile the window covers the whole app, also the lock button.
 
-**Why:** `download_received_share` (`src-tauri/src/ui/sharing_commands.rs`) waits for `write_receipt_blob`. Until that is done, the login for the sender's cloud is in a file in the vault's `staging` folder. If the receipt were sent in the background today, closing the app would leave that file behind (see issue 60).
+**Why:** `download_received_share` (`src-tauri/src/ui/sharing_commands.rs`) waits for `write_receipt_blob`. That was needed while the login for the sender's cloud was in a file. It is only in memory now, and a lock ends that connection too.
 
 **Suggested fix:** end the command when the file is saved, and send the receipt in the background as a part of the open vault, so that a lock stops it. `import_share` waits for its receipt too.
 
@@ -1290,6 +1206,16 @@ It only happens with the very first files of a vault, if both start within a few
 **Suggested fix:** note the new checksum next to the old one before the upload, and accept both until one of them was seen.
 
 **How to test:** let the read-back fail in the mock cloud, recover with the phrase, and sync. It must work.
+
+### 146. A file shared from a folder in a Backblaze B2 bucket can't be fetched
+
+**Don't fix this on its own:** the review of sharing (issue 121) decides if Backblaze B2 stays.
+
+**What happens:** if the vault has a folder of its own in the bucket, the person who gets a share can't fetch the file, and no receipt arrives. A vault at the top of the bucket isn't affected.
+
+**Why:** the app puts the shared files in `<folder>/shared/<id>/`. But the key for the other person, and the place in the package, are for `shared/<id>/` at the top of the bucket (`make_b2_share_login` in `src-tauri/src/storage/cloud/share_login.rs`). The one for Google Drive adds the vault's folder.
+
+**Fix:** put the vault's folder in front in both. `path_prefix` in the package is then the whole way from the bucket. **How to test:** `test_b2_login_of_a_share_works_until_it_is_removed` with a folder for the vault. It needs a key for the whole account.
 
 ## Ideas for later
 

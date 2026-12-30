@@ -1,23 +1,91 @@
 //! Cloud provider setup helpers.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt as _;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::CloudTransportError;
-use super::destination_session::{create_session_rclone_dir, destroy_session_rclone_conf};
+use super::login::Login;
 use super::rclone_subprocess::run_rclone;
 use crate::storage::staging::write_owner_only;
 
-fn extract_remote_blob_from_dump(
-    dump_output: &str,
-    remote_name: &str,
-) -> Result<String, CloudTransportError> {
+/// Creates a process-owned restricted temporary directory for the `rclone.conf` of a sign-in.
+///
+/// The directory is named `arx-runa-<16 random hex chars>` inside the OS temp dir and is
+/// created with permissions that allow access only to the current process owner:
+/// - Unix: mode `0700`
+/// - Windows: owner-only DACL (including SYSTEM and Built-in Administrators for compatibility)
+///
+/// Returns the path to the created directory. The caller is responsible for removing it.
+async fn create_session_rclone_dir() -> Result<std::path::PathBuf, CloudTransportError> {
+    let raw: [u8; 8] = rand::random();
+    let suffix = hex::encode(raw);
+    let dir = std::env::temp_dir().join(format!("arx-runa-{suffix}"));
+
+    tokio::fs::create_dir(&dir).await?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_clone = dir.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::set_permissions(&dir_clone, std::fs::Permissions::from_mode(0o700))
+        })
+        .await
+        .map_err(|e| CloudTransportError::IoError(std::io::Error::other(e)))??;
+    }
+
+    #[cfg(windows)]
+    {
+        let dir_clone = dir.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::platform::permissions::apply_owner_only_acl_windows(&dir_clone)
+        })
+        .await
+        .map_err(|e| CloudTransportError::IoError(std::io::Error::other(e)))??;
+    }
+
+    Ok(dir)
+}
+
+/// Overwrites and removes the `rclone.conf` of a sign-in.
+async fn destroy_session_rclone_conf(path: &std::path::Path) -> Result<(), CloudTransportError> {
+    let path_buf = path.to_path_buf();
+    let metadata = match tokio::fs::metadata(&path_buf).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(CloudTransportError::IoError(error)),
+    };
+
+    let size = metadata.len() as usize;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&path_buf)
+        .await?;
+    if size > 0 {
+        let zeros = vec![0u8; size];
+        file.write_all(&zeros).await?;
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+
+    match tokio::fs::remove_file(&path_buf).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CloudTransportError::IoError(error)),
+    }
+}
+
+/// Reads the login from the output of `rclone config dump`.
+fn login_from_dump(dump_output: &str, remote_name: &str) -> Result<Login, CloudTransportError> {
     let parsed: serde_json::Value = serde_json::from_str(dump_output).map_err(|error| {
         CloudTransportError::Other(format!("invalid rclone config dump: {error}"))
     })?;
@@ -33,23 +101,20 @@ fn extract_remote_blob_from_dump(
         ))
     })?;
 
-    let mut lines = vec![format!("[{remote_name}]")];
-    let mut entries: Vec<(&str, &serde_json::Value)> =
-        settings.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    entries.sort_unstable_by_key(|(k, _)| *k);
-    for (key, value) in entries {
+    let mut login = BTreeMap::new();
+    for (key, value) in settings {
         if value.is_null() {
             return Err(CloudTransportError::Other(format!(
                 "invalid rclone value for key '{key}' in remote '{remote_name}'"
             )));
         }
-        let rendered = value
-            .as_str()
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| value.to_string());
-        lines.push(format!("{key} = {rendered}"));
+        let value = value.as_str().map(ToOwned::to_owned);
+        login.insert(
+            key.clone(),
+            value.unwrap_or_else(|| settings[key].to_string()),
+        );
     }
-    Ok(format!("{}\n", lines.join("\n")))
+    Login::try_from(login).map_err(|error| CloudTransportError::Other(error.to_string()))
 }
 
 /// The user's own Google client ID and secret, which tell Google which app asks for access.
@@ -216,8 +281,8 @@ pub struct DriveChoice {
 /// Outcome of advancing the post-OAuth config state machine.
 #[derive(Debug)]
 pub enum OAuthConfigOutcome {
-    /// The remote is fully configured; carries the credential INI blob.
-    Completed(String),
+    /// The remote is fully configured; carries the login.
+    Completed(Login),
     /// rclone offered more than one drive; the user must pick one. `resume_state`
     /// is the opaque rclone state to continue from once a drive is chosen.
     NeedsDriveSelection {
@@ -577,16 +642,12 @@ async fn start_oauth_child(
     })
 }
 
-/// Runs `rclone config dump` against the given temp config and extracts the
-/// credential INI stanza for `remote_name`.
-///
-/// The caller receives the raw blob and is responsible for passing it to
-/// `add_destination`; nothing is persisted here.
+/// Reads the login of `remote_name` from the temporary config with `rclone config dump`, and removes the config.
 pub async fn complete_oauth_setup(
     binary_path: &std::path::Path,
     temp_config_path: &std::path::Path,
     remote_name: &str,
-) -> Result<String, CloudTransportError> {
+) -> Result<Login, CloudTransportError> {
     let mut dump_output = run_rclone(
         binary_path,
         vec![
@@ -599,8 +660,8 @@ pub async fn complete_oauth_setup(
     )
     .await?;
 
-    let blob = match extract_remote_blob_from_dump(&dump_output, remote_name) {
-        Ok(blob) => blob,
+    let login = match login_from_dump(&dump_output, remote_name) {
+        Ok(login) => login,
         Err(error) => {
             dump_output.zeroize();
             return Err(error);
@@ -617,7 +678,7 @@ pub async fn complete_oauth_setup(
         tracing::warn!(error = %error, "failed to remove oauth temp config dir");
     }
 
-    Ok(blob)
+    Ok(login)
 }
 
 /// Drives non-interactive config states from `question` until the remote is
@@ -659,8 +720,8 @@ async fn drive_config_loop(
             .await?;
     }
 
-    let blob = complete_oauth_setup(binary_path, temp_config_path, remote_name).await?;
-    Ok(OAuthConfigOutcome::Completed(blob))
+    let login = complete_oauth_setup(binary_path, temp_config_path, remote_name).await?;
+    Ok(OAuthConfigOutcome::Completed(login))
 }
 
 /// Advances the config state machine from the first post-OAuth state.
@@ -682,7 +743,7 @@ pub async fn drive_config_after_browser(
 /// Resumes config after the user picked a drive in the chooser dialog.
 ///
 /// Answers the paused `resume_state` with the chosen `drive_id`, then drives the
-/// remaining states to completion and returns the credential blob. A second
+/// remaining states to completion and returns the login. A second
 /// drive-selection pause is treated as an error (rclone asks at most once).
 pub async fn resume_oauth_with_selected_drive(
     binary_path: &std::path::Path,
@@ -690,7 +751,7 @@ pub async fn resume_oauth_with_selected_drive(
     remote_name: &str,
     resume_state: &str,
     drive_id: &str,
-) -> Result<String, CloudTransportError> {
+) -> Result<Login, CloudTransportError> {
     let question = run_config_continue(
         binary_path,
         temp_config_path,
@@ -700,7 +761,7 @@ pub async fn resume_oauth_with_selected_drive(
     )
     .await?;
     match drive_config_loop(binary_path, temp_config_path, remote_name, question).await? {
-        OAuthConfigOutcome::Completed(blob) => Ok(blob),
+        OAuthConfigOutcome::Completed(login) => Ok(login),
         OAuthConfigOutcome::NeedsDriveSelection { .. } => Err(CloudTransportError::Other(
             "rclone requested a second drive selection".to_owned(),
         )),
@@ -736,9 +797,10 @@ mod tests {
 
     use super::{
         GoogleClient, GoogleClientError, OAuthProvider, begin_oauth_setup_in, decide_answer,
-        drives_needing_selection, extract_remote_blob_from_dump, parse_config_question,
+        drives_needing_selection, login_from_dump, parse_config_question,
     };
     use crate::storage::CloudTransportError;
+    use crate::storage::cloud::login::Login;
     use crate::tests::bundled_rclone::bundled_rclone;
 
     #[test]
@@ -949,37 +1011,24 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_remote_blob_from_dump_returns_single_remote_stanza() {
+    fn test_login_from_dump_is_the_one_of_this_sign_in() {
         let dump = r#"{
-            "remote-a": {"type": "drive", "token": "abc"},
+            "remote-a": {"type": "drive", "token": {"access_token": "abc"}},
             "remote-b": {"type": "s3"}
         }"#;
-        let blob = extract_remote_blob_from_dump(dump, "remote-a").expect("extract should succeed");
-        assert!(blob.contains("[remote-a]"));
-        assert!(blob.contains("type = drive"));
-        assert!(!blob.contains("[remote-b]"));
-    }
-
-    #[test]
-    fn test_extract_remote_blob_from_dump_rejects_missing_remote() {
-        let dump = r#"{"remote-a":{"type":"drive"}}"#;
-        let result = extract_remote_blob_from_dump(dump, "remote-missing");
-        assert!(matches!(result, Err(CloudTransportError::Other(_))));
-    }
-
-    #[test]
-    fn test_extract_remote_blob_from_dump_allows_object_values() {
-        let dump = r#"{"remote-a":{"type":"drive","token":{"access_token":"abc"}}}"#;
-        let blob = extract_remote_blob_from_dump(dump, "remote-a").expect("extract should succeed");
-        assert!(blob.contains(r#"token = {"access_token":"abc"}"#));
+        let login = login_from_dump(dump, "remote-a").unwrap();
+        assert_eq!(
+            login,
+            Login::new("drive", [("token", r#"{"access_token":"abc"}"#)])
+        );
+        assert!(login_from_dump(dump, "remote-missing").is_err());
     }
 
     #[tokio::test]
     async fn test_cancel_oauth_setup_removes_temp_config_and_dir() {
-        use crate::storage::cloud::destination_session::create_session_rclone_dir;
         use tokio::process::Command;
 
-        use super::cancel_oauth_setup;
+        use super::{cancel_oauth_setup, create_session_rclone_dir};
 
         let dir = create_session_rclone_dir()
             .await
@@ -1002,9 +1051,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_complete_oauth_setup_removes_temp_dir() {
-        use crate::storage::cloud::destination_session::{
-            create_session_rclone_dir, destroy_session_rclone_conf,
-        };
+        use super::{create_session_rclone_dir, destroy_session_rclone_conf};
 
         let dir = create_session_rclone_dir()
             .await

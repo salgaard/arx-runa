@@ -7,6 +7,7 @@
 //! decrypted — it is copied and uploaded opaquely.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -17,16 +18,17 @@ use crate::crypto::{
 };
 use crate::sharing::error::SharingError;
 use crate::sharing::packages::create_share_package;
-use crate::sharing::received_remote::{DriveScope, ReceivedRemote, b2_remote, drive_remote};
+use crate::sharing::received_remote::{DriveScope, ReceivedRemote, received_remote};
 use crate::sharing::store::{FileShareSnapshot, ReceivedShare, ShareRecord, SharingStore};
 use crate::sharing::types::ContactId;
 use crate::storage::CloudTransport;
-use crate::storage::cloud::destination_session::TemporaryRcloneConfig;
+use crate::storage::cloud::connection::Connector;
 use crate::storage::cloud::folder_check::is_storage_emptied;
 use crate::storage::cloud::{CloudTransportError, RcloneTransport};
 use crate::storage::metadata_store::MetadataStore;
+use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 use crate::storage::pipeline::{decrypt_epoch_file_to_memory, decrypt_file_to_memory};
-use crate::storage::staging::{ensure_staging_directory, write_owner_only};
+use crate::storage::staging::ensure_staging_directory;
 use crate::storage::types::{ChunkRecord, NodeType};
 
 /// Output of a successful [`create_share`] call.
@@ -380,43 +382,29 @@ async fn ensure_vault_blobs_local(
         }
 
         let remote = format!("vault/{}.blob", chunk.blob_name);
-        cloud.download_blob(&remote, &flat).await.map_err(|error| {
-            SharingError::CloudOperation(format!(
-                "vault blob fetch failed ({}): {error}",
-                chunk.blob_name
-            ))
-        })?;
+        cloud
+            .download_blob(&remote, &flat, LARGEST_BLOB_BYTES)
+            .await
+            .map_err(|error| {
+                SharingError::CloudOperation(format!(
+                    "vault blob fetch failed ({}): {error}",
+                    chunk.blob_name
+                ))
+            })?;
     }
     Ok(())
 }
 
-/// A connection to the cloud of a sender, with the login from the share package.
-struct SenderCloud {
-    transport: RcloneTransport,
-    /// The file with the login, which is deleted when the connection is dropped.
-    _config: TemporaryRcloneConfig,
-}
-
-impl SenderCloud {
-    async fn connect(
-        rclone_binary_path: PathBuf,
-        remote: ReceivedRemote,
-    ) -> Result<Self, SharingError> {
-        let config = TemporaryRcloneConfig::create()
-            .await
-            .map_err(|error| SharingError::FileSystem(error.to_string()))?;
-        write_owner_only(&config.path(), remote.config.as_bytes())
-            .await
-            .map_err(|error| SharingError::FileSystem(error.to_string()))?;
-        Ok(Self {
-            transport: RcloneTransport::new_for_share_download(
-                rclone_binary_path,
-                config.path(),
-                remote.root,
-            ),
-            _config: config,
-        })
-    }
+/// Connects to the cloud of a sender with the login from the share package. A lock closes the connection.
+///
+/// It gets its own rclone, so that a stranger's cloud never meets the user's own login.
+pub(crate) fn connect_to_sender(
+    connector: &Connector,
+    remote: ReceivedRemote,
+) -> Result<Arc<RcloneTransport>, CloudTransportError> {
+    let binary_path = connector.rclone_binary_path.clone();
+    let connection = RcloneTransport::new_for_share(binary_path, remote.login, remote.folder);
+    connector.connections.add(connection)
 }
 
 /// Fetches the encrypted chunk blobs of a received share into the local
@@ -435,7 +423,7 @@ pub(crate) async fn fetch_received_share_to_local(
     blob_length: u64,
     cloud: &dyn CloudTransport,
     staging_directory: &Path,
-    rclone_binary_path: Option<PathBuf>,
+    connector: Option<&Connector>,
 ) -> Result<Vec<PathBuf>, SharingError> {
     ensure_staging_directory(staging_directory)
         .await
@@ -443,31 +431,26 @@ pub(crate) async fn fetch_received_share_to_local(
 
     let endpoint = &share.cloud_endpoint;
     let text_field = |name: &str| endpoint.get(name).and_then(|value| value.as_str());
-    let remote = match text_field("provider") {
-        Some("b2") => Some(b2_remote("arxshare-dl", endpoint)?),
-        Some("drive") => Some(drive_remote(
-            "arxshare-gdl",
-            DriveScope::ReadOnly,
-            endpoint,
-        )?),
-        Some(_) => None,
+    if text_field("provider").is_none() {
         // The sender did not embed credentials. Using the recipient's own transport would
         // target the wrong bucket and silently produce nothing.
-        None => {
-            return Err(SharingError::CloudOperation(
-                "share download requires sender cloud credentials; \
-                 only Backblaze B2 and Google Drive shares support cross-user download"
-                    .into(),
-            ));
+        return Err(SharingError::CloudOperation(
+            "share download requires sender cloud credentials; \
+             only Backblaze B2 and Google Drive shares support cross-user download"
+                .into(),
+        ));
+    }
+    let remote = received_remote(DriveScope::ReadOnly, endpoint)?;
+    let sender_cloud = match (connector, remote) {
+        (Some(connector), Some(remote)) => {
+            let connected = connect_to_sender(connector, remote);
+            Some(connected.map_err(|error| SharingError::CloudOperation(error.to_string()))?)
         }
-    };
-    let sender_cloud = match (rclone_binary_path, remote) {
-        (Some(binary_path), Some(remote)) => Some(SenderCloud::connect(binary_path, remote).await?),
         _ => None,
     };
     let (cloud, folder): (&dyn CloudTransport, &str) = match &sender_cloud {
         // Its root is the folder of the share, so the blobs lie directly in it.
-        Some(sender_cloud) => (&sender_cloud.transport, ""),
+        Some(sender_cloud) => (&**sender_cloud, ""),
         None => {
             let folder = text_field("path_prefix").filter(|folder| !folder.is_empty());
             (cloud, folder.ok_or(SharingError::InvalidSharePackage)?)
@@ -480,7 +463,7 @@ pub(crate) async fn fetch_received_share_to_local(
         local_paths.push(local_path.clone());
         let remote_path = format!("{folder}{blob_name}.blob");
         let fetched = cloud
-            .download_blob_up_to(&remote_path, &local_path, blob_length)
+            .download_blob(&remote_path, &local_path, blob_length)
             .await;
         if let Err(error) = fetched {
             remove_fetched_blobs(&local_paths).await;

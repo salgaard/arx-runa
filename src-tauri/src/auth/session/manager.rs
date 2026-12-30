@@ -14,6 +14,7 @@ use crate::auth::KeySource;
 use crate::auth::config;
 use crate::auth::error::{AuthenticationError, KeySourceError};
 use crate::auth::kdf::Argon2Params;
+use crate::storage::cloud::connection::OpenConnections;
 use crate::storage::{SqlCipherMetadataStore, StorageError};
 use crate::ui::vault_paths::vault_db_path;
 
@@ -66,7 +67,7 @@ struct TimerContext {
     stoppable_work: watch::Sender<()>,
     open_vault: Arc<RwLock<Option<OpenVault>>>,
     vault_db_path: Arc<RwLock<Option<PathBuf>>>,
-    rclone_conf_path: Arc<RwLock<Option<PathBuf>>>,
+    connections: Arc<RwLock<Option<OpenConnections>>>,
 }
 
 /// Owns session lifecycle transitions, timeout management, and operation gating.
@@ -91,9 +92,8 @@ pub struct SessionManager {
     open_vault: Arc<RwLock<Option<OpenVault>>>,
     /// Path to the vault database file, populated on session install and cleared on lock.
     vault_db_path: Arc<RwLock<Option<PathBuf>>>,
-    /// Path to the session-lived `rclone.conf` file inside the process-owned temp directory.
-    /// Populated on session open and atomically taken (cleared) on lock or timeout.
-    rclone_conf_path: Arc<RwLock<Option<PathBuf>>>,
+    /// The connections of the open vault, each with its own rclone that has a login. A lock closes them.
+    connections: Arc<RwLock<Option<OpenConnections>>>,
 }
 
 /// RAII guard that decrements the operation counter on drop.
@@ -170,7 +170,7 @@ impl SessionManager {
             event_sender,
             open_vault: Arc::new(RwLock::new(None)),
             vault_db_path: Arc::new(RwLock::new(None)),
-            rclone_conf_path: Arc::new(RwLock::new(None)),
+            connections: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -196,7 +196,7 @@ impl SessionManager {
             event_sender,
             open_vault: Arc::new(RwLock::new(None)),
             vault_db_path: Arc::new(RwLock::new(None)),
-            rclone_conf_path: Arc::new(RwLock::new(None)),
+            connections: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -334,6 +334,7 @@ impl SessionManager {
             let mut open_vault_guard = self.open_vault.write().await;
             *open_vault_guard = Some(vault);
         }
+        *self.connections.write().await = Some(OpenConnections::new());
         {
             let mut vault_db_path_guard = self.vault_db_path.write().await;
             *vault_db_path_guard = Some(db_path);
@@ -374,10 +375,7 @@ impl SessionManager {
             }
         }
 
-        // Securely delete the temporary rclone.conf file before zeroizing session keys.
-        // The file is session-lived and contains cloud provider credentials that must not
-        // be left on disk. Uses overwrite-then-delete pattern to prevent recovery.
-        self.destroy_rclone_conf().await;
+        close_connections(&self.connections).await;
 
         {
             let mut session_guard = self.session.write().await;
@@ -603,6 +601,7 @@ impl SessionManager {
             let mut open_vault_guard = self.open_vault.write().await;
             *open_vault_guard = Some(vault);
         }
+        *self.connections.write().await = Some(OpenConnections::new());
         {
             let mut vault_db_path_guard = self.vault_db_path.write().await;
             *vault_db_path_guard = Some(db_path);
@@ -848,52 +847,13 @@ impl SessionManager {
         .all(|buffer| buffer.iter().any(|byte| *byte != 0))
     }
 
-    /// Securely deletes the session-lived rclone.conf file by overwriting with random data
-    /// before unlinking. This prevents credential recovery from disk.
+    /// Returns the connections of the open vault, to add one that the lock must close.
     ///
-    /// If the file does not exist, this is not considered an error. If overwrite or deletion
-    /// fails, a warning is logged but the session closes normally — loss of secure deletion
-    /// is not fatal (the session is already being torn down).
-    async fn destroy_rclone_conf(&self) {
-        let Some(conf_path) = self.take_rclone_conf_path().await else {
-            return;
-        };
-        if let Err(error) =
-            crate::storage::cloud::destination_session::destroy_session_rclone_conf(&conf_path)
-                .await
-        {
-            tracing::warn!(
-                ?error,
-                path = %conf_path.display(),
-                "Failed to securely delete rclone.conf during session lock; file may remain on disk"
-            );
-        }
-        if let Some(dir) = conf_path.parent()
-            && let Err(error) = tokio::fs::remove_dir(dir).await
-        {
-            tracing::warn!(
-                ?error,
-                path = %dir.display(),
-                "Failed to remove rclone temp dir after session lock"
-            );
-        }
-    }
-
-    /// Stores the path to the session-lived `rclone.conf` file.
-    /// Called after the process-owned temp directory and conf file have been created.
-    pub(crate) async fn set_rclone_conf_path(&self, path: PathBuf) {
-        let mut guard = self.rclone_conf_path.write().await;
-        *guard = Some(path);
-    }
-
-    /// Returns a clone of the current session `rclone.conf` path, if set.
-    pub(crate) async fn rclone_conf_path(&self) -> Option<PathBuf> {
-        self.rclone_conf_path.read().await.clone()
-    }
-
-    /// Takes and clears the stored `rclone.conf` path (destructive read).
-    async fn take_rclone_conf_path(&self) -> Option<PathBuf> {
-        self.rclone_conf_path.write().await.take()
+    /// # Errors
+    /// Returns `AuthenticationError::SessionNotActive` if no vault is open.
+    pub(crate) async fn connections(&self) -> Result<OpenConnections, AuthenticationError> {
+        let connections = self.connections.read().await.clone();
+        connections.ok_or(AuthenticationError::SessionNotActive)
     }
 
     /// Cancels the currently active timeout task, if present.
@@ -925,7 +885,7 @@ impl SessionManager {
             stoppable_work: self.stoppable_work.clone(),
             open_vault: Arc::clone(&self.open_vault),
             vault_db_path: Arc::clone(&self.vault_db_path),
-            rclone_conf_path: Arc::clone(&self.rclone_conf_path),
+            connections: Arc::clone(&self.connections),
         };
 
         let join = tokio::spawn(Self::run_timer(
@@ -990,28 +950,7 @@ impl SessionManager {
         // From here on nothing cancels it: a vault that is half locked is of no use.
         stop_work(&context.stoppable_work).await;
 
-        // Securely delete rclone.conf on timeout. Take the path atomically so a concurrent
-        // lock() call (if somehow triggered) won't double-delete.
-        {
-            let maybe_path = context.rclone_conf_path.write().await.take();
-            if let Some(conf_path) = maybe_path {
-                if let Err(error) =
-                    crate::storage::cloud::destination_session::destroy_session_rclone_conf(
-                        &conf_path,
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        ?error,
-                        path = %conf_path.display(),
-                        "Failed to securely delete rclone.conf on session timeout; file may remain on disk"
-                    );
-                }
-                if let Some(dir) = conf_path.parent() {
-                    let _ = tokio::fs::remove_dir(dir).await;
-                }
-            }
-        }
+        close_connections(&context.connections).await;
 
         {
             let mut session_guard = context.session.write().await;
@@ -1039,6 +978,14 @@ async fn stop_timer(timer: &mut Option<TimerHandle>) {
     }
 }
 
+/// Stops everything that runs in a cloud, and returns when no login is in the memory of an rclone any more.
+async fn close_connections(connections: &RwLock<Option<OpenConnections>>) {
+    let connections = connections.write().await.take();
+    if let Some(connections) = connections {
+        connections.close().await;
+    }
+}
+
 /// Stops the work in `run_until_locked` and waits until it has been dropped.
 async fn stop_work(stoppable_work: &watch::Sender<()>) {
     stoppable_work.send_replace(());
@@ -1060,6 +1007,8 @@ mod tests {
     };
     use crate::auth::{AuthenticationError, KeySource, KeySourceError, MockKeySource};
     use crate::memory::platform::{clear_last_release_snapshot, take_last_release_snapshot};
+    use crate::storage::RcloneTransport;
+    use crate::storage::cloud::login::Login;
 
     const TEST_PARAMS: crate::auth::kdf::Argon2Params = crate::auth::kdf::Argon2Params {
         memory_cost_kib: 1024,
@@ -1451,19 +1400,11 @@ mod tests {
             Duration::from_millis(30),
         ));
         authenticate_tier1(&manager).await;
-        let config_directory =
-            crate::storage::cloud::destination_session::create_session_rclone_dir()
-                .await
-                .unwrap();
-        let config_path = config_directory.join("rclone.conf");
-        std::fs::write(&config_path, "token = a login").unwrap();
-        manager.set_rclone_conf_path(config_path.clone()).await;
 
         // The timeout can't drop the keys while they are being read, so it stops there.
         let keys_in_use = manager.session.read().await;
-        // The file is written to the disk before it is removed, which can be slow on a busy computer.
         timeout(Duration::from_secs(10), async {
-            while config_path.exists() {
+            while manager.connections().await.is_ok() {
                 sleep(Duration::from_millis(10)).await;
             }
         })
@@ -2282,52 +2223,27 @@ mod tests {
         manager.lock().await;
     }
 
+    /// A command that still runs could otherwise give the login to a new rclone.
     #[tokio::test]
-    async fn test_lock_securely_deletes_rclone_conf_when_file_exists() {
-        // Create a process-owned temp dir for this test.
-        let temp_dir = crate::storage::cloud::destination_session::create_session_rclone_dir()
-            .await
-            .expect("create_session_rclone_dir must succeed");
-        let test_conf_path = temp_dir.join("rclone.conf");
-
-        // Write a test file with recognizable content.
-        let test_content = b"[test-remote]\ntype = s3\naccess_key_id = SECRET_KEY_12345\nsecret_access_key = SECRET_SECRET_67890\n";
-        tokio::fs::write(&test_conf_path, test_content)
-            .await
-            .expect("Failed to write test rclone.conf");
-
-        assert!(
-            test_conf_path.exists(),
-            "test rclone.conf should exist before lock"
-        );
-
-        // Authenticate, register the conf path, then lock.
+    async fn test_no_connection_can_be_added_after_a_lock() {
         let manager = SessionManager::with_timeout(Duration::from_secs(5));
+        assert!(manager.connections().await.is_err());
         authenticate_tier1(&manager).await;
-        manager.set_rclone_conf_path(test_conf_path.clone()).await;
+        let of_first_session = manager.connections().await.unwrap();
+        let new_connection =
+            || RcloneTransport::new_for_share("rclone".into(), Login::for_folder(), String::new());
+        assert!(of_first_session.add(new_connection()).is_ok());
+
         manager.lock().await;
+        assert!(manager.connections().await.is_err());
+        assert!(of_first_session.add(new_connection()).is_err());
 
-        // Both the conf file and the temp dir must be gone.
-        assert!(
-            !test_conf_path.exists(),
-            "rclone.conf should be deleted after lock"
-        );
-        assert!(
-            !temp_dir.exists(),
-            "rclone temp dir should be removed after lock"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_lock_handles_missing_rclone_conf_gracefully() {
-        // Lock without ever setting a conf path — should complete without errors.
-        let manager = SessionManager::with_timeout(Duration::from_secs(5));
+        // Also not when a vault is open again.
         authenticate_tier1(&manager).await;
-
-        // This should complete without errors
+        assert!(of_first_session.add(new_connection()).is_err());
+        let of_second_session = manager.connections().await.unwrap();
+        assert!(of_second_session.add(new_connection()).is_ok());
         manager.lock().await;
-
-        assert_eq!(manager.state().await, LifecycleState::Expired);
     }
 
     #[tokio::test]

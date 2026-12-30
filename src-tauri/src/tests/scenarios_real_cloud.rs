@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -16,14 +17,20 @@ use crate::auth::ceremonies::test_support::*;
 use crate::crypto::{
     FileId, KeyEncryptionKey, ManifestKey, SqlcipherKey, WrappedFileKey, unwrap_file_key,
 };
+use crate::sharing::received_remote::{DriveScope, received_remote};
+use crate::storage::cloud::destination_session::DestinationSession;
+use crate::storage::cloud::login::Login;
 use crate::storage::cloud::{
-    CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
+    CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, SyncError,
+    VAULT_HEADER_BLOB_NAME,
 };
+use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 use crate::storage::{
-    DestinationSessionPublic, DestinationType, MetadataStore, RcloneTransport,
-    SqlCipherMetadataStore, SyncConfig, decrypt_file, push_vault, upload_file,
+    DestinationType, MetadataStore, RcloneTransport, SqlCipherMetadataStore, SyncConfig,
+    decrypt_file, push_vault, upload_file,
 };
 use crate::tests::bundled_rclone::bundled_rclone;
+use crate::tests::scenarios_destinations::stage_one_file;
 use crate::tests::scenarios_key_change::change_test_password;
 
 // ---------------------------------------------------------------------------
@@ -70,26 +77,22 @@ fn build_b2_transport(
     key_id: &str,
     app_key: &str,
 ) -> RcloneTransport {
-    std::fs::write(config_path, b2_rclone_config_content(key_id, app_key))
-        .expect("rclone config must be writable");
+    let config = b2_rclone_config_content(key_id, app_key);
+    std::fs::write(config_path, &config).expect("rclone config must be writable");
 
-    let destination = DestinationSessionPublic {
+    let destination = DestinationSession {
         destination_id: Uuid::new_v4().hyphenated().to_string(),
         label: "b2-scenario-test".to_owned(),
         destination_type: DestinationType::Cloud,
-        rclone_remote_name: "arxb2test".to_owned(),
+        login: Login::from_section(&config).expect("the login must be complete"),
         bucket: bucket.to_owned(),
         path_prefix: path_prefix.to_owned(),
         is_primary: true,
+        device_id: None,
     };
 
-    RcloneTransport::new(
-        bundled_rclone(),
-        config_path.to_path_buf(),
-        &destination,
-        SyncConfig::default(),
-    )
-    .expect("B2 RcloneTransport must be created from valid config")
+    RcloneTransport::new(bundled_rclone(), &destination)
+        .expect("B2 RcloneTransport must be created from valid config")
 }
 
 async fn cleanup_transport(transport: &RcloneTransport) {
@@ -103,8 +106,8 @@ async fn cleanup_transport(transport: &RcloneTransport) {
 const DELETED_BLOB: &str = "vault/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.blob";
 const DELETED_LIST: &str = "manifest/manifest-backup-0123456789abcdef.blob";
 
-/// Asks rclone itself, because the app's own listing doesn't show what the provider keeps. Returns the
-/// lines of its answer, sorted.
+/// Asks another rclone, because the app's own listing doesn't show what the provider keeps. The login is in the file
+/// `config_path` for that. Returns the lines of its answer, sorted.
 fn ask_rclone(config_path: &Path, arguments: &[&str]) -> Vec<String> {
     let output = std::process::Command::new(bundled_rclone())
         .arg("--config")
@@ -157,15 +160,13 @@ async fn download_with_a_limit(transport: &RcloneTransport) {
     transport.upload_blob(&chunk, remote_path).await.unwrap();
 
     let too_large = transport
-        .download_blob_up_to(remote_path, &fetched, size - 1)
+        .download_blob(remote_path, &fetched, size - 1)
         .await;
     let is_something_left = fetched.exists();
-    let allowed = transport
-        .download_blob_up_to(remote_path, &fetched, size)
-        .await;
+    let allowed = transport.download_blob(remote_path, &fetched, size).await;
     let missing = directory.path().join("missing");
     let not_found = transport
-        .download_blob_up_to("shared/missing.blob", &missing, size)
+        .download_blob("shared/missing.blob", &missing, size)
         .await;
     cleanup_transport(transport).await;
 
@@ -223,27 +224,23 @@ fn build_gdrive_transport(
     path_prefix: &str,
     credentials: &GdriveTestConfig,
 ) -> RcloneTransport {
-    std::fs::write(config_path, gdrive_rclone_config_content(credentials))
-        .expect("rclone Drive config must be writable");
+    let config = gdrive_rclone_config_content(credentials);
+    std::fs::write(config_path, &config).expect("rclone Drive config must be writable");
 
     // Google Drive has no bucket concept: empty bucket, path_prefix is the Drive folder.
-    let destination = DestinationSessionPublic {
+    let destination = DestinationSession {
         destination_id: Uuid::new_v4().hyphenated().to_string(),
         label: "drive-scenario-test".to_owned(),
         destination_type: DestinationType::Cloud,
-        rclone_remote_name: "arxdrivetest".to_owned(),
+        login: Login::from_section(&config).expect("the login must be complete"),
         bucket: String::new(),
         path_prefix: path_prefix.to_owned(),
         is_primary: true,
+        device_id: None,
     };
 
-    RcloneTransport::new(
-        bundled_rclone(),
-        config_path.to_path_buf(),
-        &destination,
-        SyncConfig::default(),
-    )
-    .expect("Drive RcloneTransport must be created from valid config")
+    RcloneTransport::new(bundled_rclone(), &destination)
+        .expect("Drive RcloneTransport must be created from valid config")
 }
 
 // ---------------------------------------------------------------------------
@@ -277,29 +274,22 @@ fn build_onedrive_transport(
     refresh_token: &str,
     drive_id: &str,
 ) -> RcloneTransport {
-    std::fs::write(
-        config_path,
-        onedrive_rclone_config_content(refresh_token, drive_id),
-    )
-    .expect("rclone OneDrive config must be writable");
+    let config = onedrive_rclone_config_content(refresh_token, drive_id);
+    std::fs::write(config_path, &config).expect("rclone OneDrive config must be writable");
 
-    let destination = DestinationSessionPublic {
+    let destination = DestinationSession {
         destination_id: Uuid::new_v4().hyphenated().to_string(),
         label: "onedrive-scenario-test".to_owned(),
         destination_type: DestinationType::Cloud,
-        rclone_remote_name: "arxonedrivetest".to_owned(),
+        login: Login::from_section(&config).expect("the login must be complete"),
         bucket: String::new(),
         path_prefix: path_prefix.to_owned(),
         is_primary: true,
+        device_id: None,
     };
 
-    RcloneTransport::new(
-        bundled_rclone(),
-        config_path.to_path_buf(),
-        &destination,
-        SyncConfig::default(),
-    )
-    .expect("OneDrive RcloneTransport must be created from valid config")
+    RcloneTransport::new(bundled_rclone(), &destination)
+        .expect("OneDrive RcloneTransport must be created from valid config")
 }
 
 // ---------------------------------------------------------------------------
@@ -448,7 +438,11 @@ async fn test_b2_backup_round_trip_bytes_survive_upload_and_download() {
     for chunk in &chunks {
         let local = dl_pending.join(format!("{}.blob", chunk.blob_name));
         transport
-            .download_blob(&format!("vault/{}.blob", chunk.blob_name), &local)
+            .download_blob(
+                &format!("vault/{}.blob", chunk.blob_name),
+                &local,
+                LARGEST_BLOB_BYTES,
+            )
             .await
             .expect("download_blob from B2 must succeed");
     }
@@ -511,6 +505,63 @@ async fn test_b2_download_stops_at_the_limit() {
     );
 
     download_with_a_limit(&transport).await;
+}
+
+/// The receiver of a share gets a key for only that folder. It must be enough to fetch the file and to send a receipt,
+/// and it must not work any more when the share is revoked. The app used to leave it.
+///
+/// Only runs with a key for the whole account.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
+async fn test_b2_login_of_a_share_works_until_it_is_removed() {
+    let creds = b2_test_config();
+    let config_temp = temp_dir();
+    let config_path = config_temp.path().join("rclone.conf");
+    // The vault is at the top of the bucket.
+    let sender = build_b2_transport(
+        &config_path,
+        &creds.bucket,
+        "",
+        &creds.key_id,
+        &creds.app_key,
+    );
+    let share = format!("shared/{}/", Uuid::new_v4());
+    let endpoint = match sender.generate_share_credentials(&share, 600).await {
+        Err(CloudTransportError::Other(message)) if message.contains("401") => {
+            eprintln!("skipped: the key for the tests may not make other keys");
+            return;
+        }
+        endpoint => endpoint.unwrap().unwrap(),
+    };
+    let login_id = endpoint["key_id"].as_str().unwrap();
+    let receiver = || {
+        let remote = received_remote(DriveScope::ReadWrite, &endpoint);
+        let remote = remote.unwrap().unwrap();
+        RcloneTransport::new_for_share(bundled_rclone(), remote.login, remote.folder)
+    };
+    let fetched = config_temp.path().join("fetched");
+    upload_text(&sender, &format!("{share}a.blob"), "a shared file").await;
+
+    let before = receiver().download_blob("a.blob", &fetched, 100).await;
+    let receipt = config_temp.path().join("receipt");
+    std::fs::write(&receipt, "a receipt").unwrap();
+    let sent = receiver().upload_blob(&receipt, "receipts/b.blob").await;
+    let received = sender.list_blobs(&share).await;
+    let removed = sender.remove_share_login(login_id, None).await;
+    let after = receiver().download_blob("a.blob", &fetched, 100).await;
+    for blob in received.iter().flatten() {
+        let _ = sender.delete_for_good(blob).await;
+    }
+
+    before.expect("the receiver must get the file");
+    sent.expect("the receiver must be able to send a receipt");
+    let expected = [format!("{share}a.blob"), format!("{share}receipts/b.blob")];
+    assert_eq!(received.unwrap(), expected);
+    removed.expect("the login must be removed");
+    assert!(
+        matches!(after, Err(CloudTransportError::AuthenticationFailed)),
+        "{after:?}"
+    );
 }
 
 /// B2 brings the version before the newest one back if only that one is deleted.
@@ -749,7 +800,11 @@ async fn test_gdrive_backup_round_trip_bytes_survive_upload_and_download() {
     for chunk in &chunks {
         let local = dl_pending.join(format!("{}.blob", chunk.blob_name));
         transport
-            .download_blob(&format!("vault/{}.blob", chunk.blob_name), &local)
+            .download_blob(
+                &format!("vault/{}.blob", chunk.blob_name),
+                &local,
+                LARGEST_BLOB_BYTES,
+            )
             .await
             .expect("download_blob from Drive must succeed");
     }
@@ -827,6 +882,97 @@ async fn test_gdrive_download_stops_at_the_limit() {
     let transport = build_gdrive_transport(&config_path, &path_prefix, &gdrive_test_config());
 
     download_with_a_limit(&transport).await;
+}
+
+/// Another device, or the user, puts the vault's folder in the trash. rclone remembers the ID of each folder and would
+/// go on writing there without an error, also from an rclone that has used the folder before. Then the files would only
+/// be in the trash, and the sync would remove the copies on this computer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
+async fn test_gdrive_folder_in_the_trash_is_noticed_and_nothing_is_lost() {
+    let vault = create_vault_on_disk(Tier::One).await;
+    let store = vault.open_store().await;
+    let key_encryption_key = vault
+        .session
+        .with_key_encryption_key(|key| KeyEncryptionKey::from_bytes(*key))
+        .await
+        .unwrap();
+    let pending = vault.directory.join("staging").join("pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    let own_folder = format!("arx-runa-test/ci-{}", Uuid::new_v4().simple());
+    let config_temp = temp_dir();
+    let config_path = config_temp.path().join("rclone.conf");
+    let vault_folder = format!("{own_folder}/vault-folder");
+    let transport = build_gdrive_transport(&config_path, &vault_folder, &gdrive_test_config());
+    let on_google_drive = |folder: &str| format!("arxdrivetest:{folder}");
+    stage_one_file(&store, &key_encryption_key, &pending).await;
+    vault.sync_with(&transport).await.expect("the first sync");
+
+    ask_rclone(&config_path, &["purge", &on_google_drive(&vault_folder)]);
+    let with_the_same_files = vault.sync_with(&transport).await;
+    stage_one_file(&store, &key_encryption_key, &pending).await;
+    let with_a_new_file = vault.sync_with(&transport).await;
+    let kept = std::fs::read_dir(&pending).unwrap().count();
+    let was_visible = transport.list_blobs("").await;
+
+    let own_folder = on_google_drive(&own_folder);
+    ask_rclone(&config_path, &["backend", "untrash", &own_folder]);
+    // Google can need a moment until it shows the folder again.
+    let restored_at = std::time::Instant::now();
+    let after_the_restore = loop {
+        let result = vault.sync_with(&transport).await;
+        let is_too_early = matches!(result, Err(SyncError::StorageEmptied));
+        if !is_too_early || restored_at.elapsed() > Duration::from_secs(60) {
+            break result;
+        }
+    };
+    let left = std::fs::read_dir(&pending).unwrap().count();
+    let files = transport.list_blobs("vault").await;
+    ask_rclone(
+        &config_path,
+        &["purge", "--drive-use-trash=false", &own_folder],
+    );
+
+    for result in [with_the_same_files, with_a_new_file] {
+        assert!(
+            matches!(result, Err(SyncError::StorageEmptied)),
+            "{result:?}"
+        );
+    }
+    assert_eq!(kept, 1, "the only copy of the new file");
+    assert!(
+        was_visible.as_ref().map_or(true, Vec::is_empty),
+        "{was_visible:?}"
+    );
+    after_the_restore.expect("the sync after the restore");
+    assert_eq!((files.unwrap().len(), left), (2, 0));
+}
+
+/// Google Drive can have two folders with the same name. rclone makes one for each upload that doesn't see it yet, and
+/// shows only the files in one of them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a login, see docs/guides/development.md"]
+async fn test_gdrive_uploads_at_the_same_moment_make_one_folder() {
+    let own_folder = format!("arx-runa-test/ci-{}", Uuid::new_v4().simple());
+    let config_temp = temp_dir();
+    let config_path = config_temp.path().join("rclone.conf");
+    let transport = build_gdrive_transport(&config_path, &own_folder, &gdrive_test_config());
+    let blobs: Vec<String> = (0..4)
+        .map(|_| format!("vault/{}.blob", Uuid::new_v4()))
+        .collect();
+
+    let uploads = blobs.iter().map(|blob| upload_text(&transport, blob, "a"));
+    futures_util::future::join_all(uploads).await;
+
+    let on_google_drive = format!("arxdrivetest:{own_folder}");
+    let folders = ask_rclone(&config_path, &["lsf", "--dirs-only", &on_google_drive]);
+    let found = transport.look_up(&blobs).await.unwrap().len();
+    ask_rclone(
+        &config_path,
+        &["purge", "--drive-use-trash=false", &on_google_drive],
+    );
+    assert_eq!(folders, ["vault/"]);
+    assert_eq!(found, 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -972,7 +1118,11 @@ async fn test_onedrive_backup_round_trip_bytes_survive_upload_and_download() {
     for chunk in &chunks {
         let local = dl_pending.join(format!("{}.blob", chunk.blob_name));
         transport
-            .download_blob(&format!("vault/{}.blob", chunk.blob_name), &local)
+            .download_blob(
+                &format!("vault/{}.blob", chunk.blob_name),
+                &local,
+                LARGEST_BLOB_BYTES,
+            )
             .await
             .expect("download_blob from OneDrive must succeed");
     }

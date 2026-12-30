@@ -14,10 +14,14 @@ use crate::crypto::{
 };
 use crate::storage::error::StorageError;
 use crate::storage::pipeline::destination_file::DestinationFile;
-use crate::storage::validation::{validate_blob_name_uuid_v4, validate_chunk_size_bytes};
+use crate::storage::validation::{
+    MAX_CHUNK_SIZE_BYTES, validate_blob_name_uuid_v4, validate_chunk_size_bytes,
+};
 
 /// What encryption adds to a chunk: the nonce (24 bytes) and the tag (16 bytes).
 const ENCRYPTION_OVERHEAD_BYTES: u64 = 40;
+/// No encrypted chunk of any vault is larger.
+pub(crate) const LARGEST_BLOB_BYTES: u64 = MAX_CHUNK_SIZE_BYTES + ENCRYPTION_OVERHEAD_BYTES;
 
 /// Is called with the number of bytes that are done, and the size of the file.
 pub(crate) type Progress<'a> = Option<&'a (dyn Fn(u64, u64) + Send + Sync)>;

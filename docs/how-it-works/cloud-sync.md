@@ -43,9 +43,11 @@ Before any chunk reaches the cloud, it passes through a local staging directory 
 
 Arx Runa does not implement its own cloud protocol. Instead it uses [rclone](https://rclone.org) — a mature, open-source tool that speaks to over 70 storage backends — as a sidecar process that handles the actual bytes-over-the-wire work. Arx Runa manages what gets uploaded and in what order; rclone handles authentication and transfer.
 
+Each storage gets its own rclone: the storage of the vault, each backup, and the cloud of somebody who has shared a file with you. It starts when it is needed first, and runs in the background until you lock the vault or close the app. Arx Runa talks to it over a port that only this computer can reach, with a new random password each time. An upload may take as long as it needs, and Arx Runa only gives up when nothing has moved for five minutes. If the internet is gone for a moment, for example after your computer has slept, Arx Runa tries again for about half a minute.
+
 You choose the storage when you create a vault: a folder, Backblaze B2, OneDrive or Google Drive. The folder can be on your computer, on an external drive or on a network share. Google Drive also needs a [client ID of your own](../guides/google-drive.md), so your access never depends on anyone else's Google account. For every other provider, such as AWS S3, Wasabi or Cloudflare R2, choose "Custom (Rclone)" and paste a section of an rclone configuration. That gives access to all backends rclone supports.
 
-Cloud credentials are never written to disk in plaintext. They are stored as encrypted rows inside your vault's SQLCipher database — the same Argon2id-hardened key chain that protects everything else — and are passed to rclone via a temporary file when a session opens. That file is overwritten and deleted when the session closes.
+Your cloud logins are stored in your vault's encrypted database, with the same protection as the list of your files. While the vault is open, rclone and Arx Runa have them only in memory. There is one exception: while you sign in to OneDrive or Google Drive, rclone keeps the new login in a temporary file. Arx Runa removes it as soon as you are signed in or cancel, or at its next start if it was closed in between.
 
 ## Multiple destinations
 
@@ -94,7 +96,8 @@ Most providers don't delete a file right away. Arx Runa uses that where it helps
 | Google Drive | 30 days in the trash | kept by Google for 30 days or 100 versions |
 | OneDrive | 30 days in the trash (93 for work or school) | the last 25 versions are kept by Microsoft (private accounts) |
 | S3-compatible storage, folders and drives | gone at once | gone at once |
-| Other providers, with "Custom (Rclone)" | up to the provider | up to the provider, and lists can go to its trash |
+| Drime, Jottacloud, MEGA, PikPak, Quatrix, SugarSync and Yandex Disk | in the trash, for as long as the provider keeps them there | deleted for good, but the provider can keep older versions |
+| Other providers | up to the provider | up to the provider. Some have a trash that rclone can't avoid, such as Box, Dropbox and pCloud |
 
 B2 never removes anything by itself, so Arx Runa does it at the end of a sync. If that is interrupted, the next sync goes on. After an update from a version that didn't do this yet, there can be thousands of old lists. A sync spends at most 30 seconds on them, so a long history can take a few syncs. If you change your password because somebody knows it, sync a few times afterwards. It needs an application key that may delete files, which a key with "Read and Write" access may. It only touches files that it has made itself, in the vault's own folder.
 
@@ -143,14 +146,14 @@ sequenceDiagram
     User->>Sync: push()
     Sync->>Meta: get_meta("snapshot_counter") #45;#62; local_counter
     Sync->>RT: download_blob("vault-header.json", temp)
-    RT->>Cloud: rclone copyto vault-header.json
+    RT->>Cloud: read vault-header.json
     Cloud-->>RT: vault-header.json
     RT-->>Sync: temp file
     break another vault, or keys that this vault never had
         Sync-->>User: STOPPED - nothing is changed in the cloud
     end
     Sync->>RT: download_blob("manifest/manifest-backup.blob", temp)
-    RT->>Cloud: rclone copyto manifest/manifest-backup.blob
+    RT->>Cloud: read manifest/manifest-backup.blob
     Cloud-->>RT: manifest-backup.blob
     RT-->>Sync: temp file
     Sync->>Sync: decrypt manifest backup #45;#62; cloud_counter
@@ -166,22 +169,22 @@ sequenceDiagram
     
     Sync->>RT: look_up(all blobs), so that those of a stopped sync aren't sent again
     RT-->>Sync: names and sizes
-    note over Sync,Cloud: Concurrent upload with 4 Rclone processes at a time
+    note over Sync,Cloud: 4 uploads at a time
 
     par Upload blob 1
         Sync->>RT: upload_blob(staging/uuid1.blob)
-        RT->>Cloud: rclone copyto vault/uuid1.blob
+        RT->>Cloud: upload vault/uuid1.blob
         Cloud-->>RT: ok
         RT-->>Sync: ok
     and Upload blob 2 to 4
         Sync->>RT: upload_blob(staging/uuid2.blob)
-        RT->>Cloud: rclone copyto vault/uuid2.blob
+        RT->>Cloud: upload vault/uuid2.blob
         Cloud-->>RT: ok
         RT-->>Sync: ok
     end
     note over Sync: Repeat until all blobs are uploaded
     Sync->>RT: look_up(all blobs)
-    RT->>Cloud: rclone lsjson
+    RT->>Cloud: look for each blob, or list the folder
     Cloud-->>RT: names and sizes
     RT-->>Sync: names and sizes
     break a blob is missing or has another size
@@ -195,11 +198,11 @@ sequenceDiagram
     Sync->>Meta: set_meta("last_synced_at", now)
     Sync->>Sync: VACUUM INTO temp#59; encrypt with manifest_key
     Sync->>RT: upload_blob(temp, manifest/manifest-backup.blob)
-    RT->>Cloud: rclone copyto
+    RT->>Cloud: upload manifest/manifest-backup.blob
     Cloud-->>RT: ok
     Sync->>RT: read the manifest backup back and compare it
     Sync->>RT: upload_blob(vault-header.json, vault-header.json)
-    RT->>Cloud: rclone copyto
+    RT->>Cloud: upload vault-header.json
     Cloud-->>RT: ok
     Sync->>RT: read the header back and compare it
     Sync->>Stage: delete the blobs that were sent
@@ -208,7 +211,7 @@ sequenceDiagram
     note over User,Cloud: Pull Flow (new-device recovery)
     User->>Sync: pull()
     Sync->>RT: download_blob("vault-header.json", temp)
-    RT->>Cloud: rclone copyto vault-header.json
+    RT->>Cloud: read vault-header.json
     Cloud-->>RT: vault-header.json
     RT-->>Sync: temp file
     Sync->>Sync: parse VaultHeader #45;#62; salt, params, key_file_blake3
@@ -218,7 +221,7 @@ sequenceDiagram
     Sync->>Sync: HKDF #45;#62; key_encryption_key, sqlcipher_key, manifest_key
     Sync->>Sync: zeroize(master_key)
     Sync->>RT: download_blob("manifest/manifest-backup.blob", temp)
-    RT->>Cloud: rclone copyto manifest/manifest-backup.blob
+    RT->>Cloud: read manifest/manifest-backup.blob
     Cloud-->>RT: manifest-backup.blob
     RT-->>Sync: temp file
     Sync->>Sync: decrypt manifest backup with manifest_key
@@ -229,7 +232,7 @@ sequenceDiagram
     User->>Sync: open a file
     Sync->>Meta: get the chunk rows of the file #45;#62; (blob_name, blake3_checksum)
     Sync->>RT: download_blob(vault/uuid1.blob)
-    RT->>Cloud: rclone copyto vault/uuid1.blob
+    RT->>Cloud: read vault/uuid1.blob
     Cloud-->>RT: uuid1.blob
     RT-->>Sync: staging/uuid1.blob
     Sync->>Sync: Verify BLAKE3 (delete and stop on mismatch)

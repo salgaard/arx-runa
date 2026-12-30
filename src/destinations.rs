@@ -9,7 +9,7 @@ use crate::components::{
 use crate::dialog::open_file_dialog;
 use crate::invoke::invoke_command;
 use crate::ipc_types::{
-    AddDestinationRequest, ChosenStorage, DeleteDestinationRequest, DestinationEntry,
+    AddDestinationRequest, ChosenLogin, ChosenStorage, DeleteDestinationRequest, DestinationEntry,
     DestinationHealth, OpenUrlRequest, ReplaceGoogleDriveLoginRequest,
     SetGdriveServiceAccountRequest, SetPrimaryDestinationRequest, SetPrimaryResult,
 };
@@ -317,13 +317,17 @@ fn GoogleLoginModal(
 
     let save_login = move |choice: StorageChoice| {
         // Until the user has signed in, there is nothing to save.
-        let Ok(ChosenStorage::Cloud { login, .. }) = choice else {
+        let Ok(ChosenStorage::Cloud {
+            login: ChosenLogin::Settings(login),
+            ..
+        }) = choice
+        else {
             return;
         };
         is_saving.set(true);
         let request = ReplaceGoogleDriveLoginRequest {
             destination_id: destination_id.clone(),
-            rclone_config_blob: login,
+            login,
         };
         let on_close = on_close.clone();
         leptos::task::spawn_local(async move {

@@ -22,6 +22,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - "Local Filesystem" and "External Drive" are now one choice, "Folder or drive", because they did the same. Vaults that use one of them keep working. Only if the folder was saved in a way that the app can't use reliably, such as without its full path, a sync asks you to add it again. If it was saved as a whole drive, such as `E:`, first move the vault's files to a folder on that drive.
 - "Custom (Rclone)" has fields for a bucket and a folder. Without them, storages such as Amazon S3 couldn't be used.
 - You can still change the folder name after you have signed in to OneDrive or Google Drive.
+- Everything in the cloud starts faster, because the program that talks to it (rclone) now stays ready while the vault is open.
 
 **Fixed: problems that could lose files or lock you out**
 
@@ -60,6 +61,8 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - A backup that only worked partly is now shown as failed, and one that can't be reached no longer stops the others.
 - Files can be saved to network drives that can't confirm that a file was written. Before, saving a file from the vault there failed.
 - When you save a file whose name has characters that Windows doesn't allow, such as `10:30.txt`, the window now suggests a name that works.
+- An upload, a download or a look into a very large backup was stopped after five minutes, also when it was still going on. On a slow connection, large lists of files never arrived. Now Arx Runa only gives up when nothing has moved for five minutes.
+- After your computer has slept, a sync no longer fails because the internet needs a few seconds to come back.
 - Errors from the cloud are short and readable. If the Google Drive API is turned off, the message links to the page where you turn it on.
 
 - The backup mode "Accumulating — retain deleted files" is gone, because it didn't do what it promised: the contents of deleted files were kept, but nobody could open them. All backups now work like "Mirror" did, and the form says that files you delete are also deleted there.
@@ -73,7 +76,11 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - After a change of the password or key file, the extra list of files that is uploaded for it is deleted for good from Google Drive, OneDrive and Backblaze B2. Before, it stayed in the trash.
 - While a vault is open, its keys are protected against being written to the system's swap file on the disk. After a change of the password or key file, that protection was gone. It now lasts until the vault is locked. Hibernation, crash dumps and copies that the app makes while it works aren't covered yet, see [issues 66, 111 and 113](https://salgaard.github.io/arx-runa/known-issues.html).
 - More copies of the vault's keys are wiped from memory after use.
-- If you cancelled signing in to OneDrive or Google Drive, the login could stay in a temporary file until the next start of the app. It is now removed right away.
+- The logins for your clouds are no longer in a file on the computer while the vault is open. They could also stay there after a crash, and are removed when you open the vault. Now they are only in memory, and gone when the vault is locked. Only while you sign in to OneDrive or Google Drive, there is still a temporary file, and it is now also removed right away if you cancel.
+- When you revoke a file that you shared from Backblaze B2, the other person's access key is now removed. Before, it worked until it expired, at most a week later.
+- With "Custom (Rclone)", old lists of files are now also deleted for good from Drime, Jottacloud, MEGA, PikPak, Quatrix, SugarSync and Yandex Disk. Before, they went to the trash there, and an old password could still open them.
+- If an upload to a folder or a drive was interrupted, a part of the list of files could stay there, also after you changed the password. It is now removed.
+- If the app was stopped during a sync, a copy of the list of files could stay on the computer until the next sync, and an old password could still open it. It is now removed when you open the vault.
 - The app's window no longer has permission to start rclone, the program that talks to the cloud. It never needed it.
 
 ## 0.1.10 (25 December 2026)

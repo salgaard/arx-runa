@@ -22,9 +22,8 @@ pub enum CloudTransportErrorKind {
         kind: std::io::ErrorKind,
         message: String,
     },
-    RcloneProcessFailed {
-        exit_code: i32,
-        stderr_sanitised: String,
+    RcloneFailed {
+        message: String,
     },
     Other(String),
 }
@@ -173,13 +172,9 @@ impl MockCloudTransport {
                 CloudTransportErrorKind::IoError { kind, message } => {
                     CloudTransportError::IoError(std::io::Error::new(kind, message))
                 }
-                CloudTransportErrorKind::RcloneProcessFailed {
-                    exit_code,
-                    stderr_sanitised,
-                } => CloudTransportError::RcloneProcessFailed {
-                    exit_code,
-                    stderr_sanitised,
-                },
+                CloudTransportErrorKind::RcloneFailed { message } => {
+                    CloudTransportError::RcloneFailed { message }
+                }
                 CloudTransportErrorKind::Other(message) => CloudTransportError::Other(message),
             });
         }
@@ -229,6 +224,7 @@ impl CloudTransport for MockCloudTransport {
         &self,
         remote_path: &str,
         local_path: &Path,
+        largest_size: u64,
     ) -> Result<(), CloudTransportError> {
         #[cfg(any(test, feature = "test-utils"))]
         {
@@ -243,24 +239,13 @@ impl CloudTransport for MockCloudTransport {
             .get(remote_path)
             .cloned()
             .ok_or(CloudTransportError::NotFound)?;
+        if bytes.len() as u64 > largest_size {
+            return Err(CloudTransportError::TooLarge);
+        }
         self.largest_download
             .fetch_max(bytes.len(), Ordering::SeqCst);
         tokio::fs::write(local_path, bytes).await?;
         Ok(())
-    }
-
-    async fn download_blob_up_to(
-        &self,
-        remote_path: &str,
-        local_path: &Path,
-        largest_size: u64,
-    ) -> Result<(), CloudTransportError> {
-        let size = self.blobs.lock().await.get(remote_path).map(Vec::len);
-        match size {
-            Some(0) => Err(CloudTransportError::NotFound),
-            Some(size) if size as u64 > largest_size => Err(CloudTransportError::TooLarge),
-            _ => self.download_blob(remote_path, local_path).await,
-        }
     }
 
     async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
@@ -364,6 +349,7 @@ impl CloudTransport for MockCloudTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::pipeline::LARGEST_BLOB_BYTES;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -380,7 +366,11 @@ mod tests {
             .await
             .unwrap();
         transport
-            .download_blob("vault/vault-header.json", &download_path)
+            .download_blob(
+                "vault/vault-header.json",
+                &download_path,
+                LARGEST_BLOB_BYTES,
+            )
             .await
             .unwrap();
 
@@ -395,7 +385,7 @@ mod tests {
         let download_path = directory.path().join("missing.bin");
 
         let result = transport
-            .download_blob("missing.json", &download_path)
+            .download_blob("missing.json", &download_path, LARGEST_BLOB_BYTES)
             .await;
 
         assert!(matches!(result, Err(CloudTransportError::NotFound)));
@@ -420,7 +410,7 @@ mod tests {
             .await
             .unwrap();
         transport
-            .download_blob("vault.json", &download_path)
+            .download_blob("vault.json", &download_path, LARGEST_BLOB_BYTES)
             .await
             .unwrap();
 
@@ -443,7 +433,7 @@ mod tests {
         transport.delete_for_good("vault/a.blob").await.unwrap();
 
         let result = transport
-            .download_blob("vault/a.blob", &download_path)
+            .download_blob("vault/a.blob", &download_path, LARGEST_BLOB_BYTES)
             .await;
         assert!(matches!(result, Err(CloudTransportError::NotFound)));
     }
@@ -574,12 +564,12 @@ mod tests {
             .await;
 
         let first = transport
-            .download_blob("vault/not-found", &download_path)
+            .download_blob("vault/not-found", &download_path, LARGEST_BLOB_BYTES)
             .await;
         assert!(matches!(first, Err(CloudTransportError::NotFound)));
 
         transport
-            .download_blob("vault/not-found", &download_path)
+            .download_blob("vault/not-found", &download_path, LARGEST_BLOB_BYTES)
             .await
             .unwrap();
         let recovered = tokio::fs::read(download_path).await.unwrap();
@@ -610,14 +600,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mock_inject_rclone_process_failed_variant_carries_exit_code_and_stderr() {
+    async fn test_mock_inject_rclone_failed_variant_carries_the_message() {
         let transport = MockCloudTransport::new();
         transport
             .inject_failure(
                 "vault/rclone",
-                CloudTransportErrorKind::RcloneProcessFailed {
-                    exit_code: 12,
-                    stderr_sanitised: "sanitised".to_string(),
+                CloudTransportErrorKind::RcloneFailed {
+                    message: "sanitised".to_string(),
                 },
             )
             .await;
@@ -625,15 +614,11 @@ mod tests {
         let download_path = directory.path().join("download.bin");
 
         let result = transport
-            .download_blob("vault/rclone", &download_path)
+            .download_blob("vault/rclone", &download_path, LARGEST_BLOB_BYTES)
             .await;
         match result {
-            Err(CloudTransportError::RcloneProcessFailed {
-                exit_code,
-                stderr_sanitised,
-            }) => {
-                assert_eq!(exit_code, 12);
-                assert_eq!(stderr_sanitised, "sanitised");
+            Err(CloudTransportError::RcloneFailed { message }) => {
+                assert_eq!(message, "sanitised");
             }
             other => panic!("unexpected result: {other:?}"),
         }

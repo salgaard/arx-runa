@@ -39,6 +39,8 @@ Each step in a cloud started its own rclone, with its own file that held the log
 
 **Why C12:** the trial showed that uploads that start at the same moment each make the folder for themselves, if rclone doesn't have the storage in its memory. That is so after its start, and after each `fscache/clear`. Google Drive then has several folders with the same name, and only the files in one of them are seen. See [the result](#folders-that-are-made-twice).
 
+**How the app sees that a storage has stopped** (added when issue 139 was built): rclone doesn't always give up when no data arrives. It begins again up to ten times, and it waits forever for a network drive that is gone. Limits in total were tried first, and each one was too short for somebody: for a slow line, a large list, or a computer that slept in between. So there is one rule for everything: the app asks rclone every ten seconds how much a command has moved, and stops it when nothing has moved in 30 looks. The looks are counted, because the clock can go on during sleep. A key change has no limit of its own either, although a lock waits for it.
+
 **A login has one form:** the type of the storage and its settings, saved as JSON. The app no longer reads or writes rclone's config format, except for a section that the user pastes.
 
 ## Which part owns which data

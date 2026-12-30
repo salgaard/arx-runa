@@ -10,16 +10,22 @@ mod b2_versions;
 pub(crate) mod backup;
 pub(crate) mod chosen_storage;
 pub(crate) mod confirmed_upload;
+pub(crate) mod connection;
 pub(crate) mod destination_session;
 pub(crate) mod folder_check;
 pub(crate) mod key_upload;
+pub(crate) mod login;
 pub mod manifest_backup;
 pub(crate) mod missing_files;
+mod movement;
 pub(crate) mod old_versions;
 pub(crate) mod pull;
 mod rclone;
-pub(crate) mod rclone_subprocess;
+mod rclone_error;
+mod rclone_subprocess;
 pub(crate) mod remote_path;
+mod running_rclone;
+mod share_login;
 pub(crate) mod stderr_sanitiser;
 pub(crate) mod storage_folder;
 pub mod sync;
@@ -30,7 +36,7 @@ mod wizard;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod mock;
-pub use destination_session::{DestinationSessionPublic, DestinationType};
+pub use destination_session::DestinationType;
 pub use manifest_backup::{
     MANIFEST_BACKUP_BLOB_NAME, ManifestBackupSyncError, download_manifest_backup,
     upload_manifest_backup,
@@ -74,16 +80,29 @@ pub enum CloudTransportError {
         /// Google's page for turning it on in the right project.
         activation_url: String,
     },
-    /// The file in the cloud is larger than [`CloudTransport::download_blob_up_to`] was allowed to fetch.
+    /// The file in the cloud is larger than [`CloudTransport::download_blob`] was allowed to fetch.
     #[error("the file in the cloud is larger than allowed")]
     TooLarge,
     #[error("cloud transport local I/O error")]
     IoError(#[from] std::io::Error),
-    #[error("rclone process failed with exit code {exit_code}")]
-    RcloneProcessFailed {
-        exit_code: i32,
-        stderr_sanitised: String,
+    /// There is no connection to the storage, for example because the internet is gone.
+    #[error("the storage can't be reached")]
+    Unreachable {
+        /// What rclone says, as in [`Self::RcloneFailed`].
+        message: String,
     },
+    /// rclone gives an error that has no variant of its own.
+    #[error("rclone failed")]
+    RcloneFailed {
+        /// What rclone says, without the lines that can have a login in them.
+        message: String,
+    },
+    /// rclone has ended by itself. The next work with the same connection starts it again.
+    #[error("rclone has ended")]
+    RcloneGone,
+    /// The vault was locked.
+    #[error("the connection to the storage is closed, because the vault was locked")]
+    ConnectionClosed,
     /// This cloud provider does not support the sharing protocol.
     ///
     /// # Safety invariant
@@ -109,32 +128,20 @@ pub trait CloudTransport: Send + Sync {
         remote_path: &str,
     ) -> Result<(), CloudTransportError>;
 
-    /// Downloads a cloud-relative remote path into a local file path.
+    /// Downloads a file, and replaces what is at `local_path`. Whatever is in the cloud, it becomes one file with at
+    /// most `largest_size` bytes, so it can't fill the disk.
+    ///
+    /// Always gets the file that other devices see now, and never answers from memory.
+    ///
+    /// # Errors
+    /// [`CloudTransportError::TooLarge`] if the file is larger. After an error, or when this is dropped halfway,
+    /// nothing of the file stays on this computer.
     async fn download_blob(
         &self,
         remote_path: &str,
         local_path: &Path,
-    ) -> Result<(), CloudTransportError>;
-
-    /// Downloads a file that somebody else can have written, such as a shared file. Whatever is in the cloud,
-    /// `local_path` becomes one file with at most `largest_size` bytes, so it can't fill the disk.
-    ///
-    /// The default refuses every file, so that a connection without this can't be used by mistake.
-    ///
-    /// # Errors
-    /// [`CloudTransportError::TooLarge`] if the file is larger. An empty one counts as missing, because rclone
-    /// can't always tell the difference. After an error, nothing of the file stays on this computer.
-    async fn download_blob_up_to(
-        &self,
-        remote_path: &str,
-        local_path: &Path,
         largest_size: u64,
-    ) -> Result<(), CloudTransportError> {
-        let _ = (remote_path, local_path, largest_size);
-        Err(CloudTransportError::Other(
-            "this connection can't limit the size of a download".to_owned(),
-        ))
-    }
+    ) -> Result<(), CloudTransportError>;
 
     /// Deletes a file so that nobody can read it again, also not from the provider's trash or from an
     /// older version.
@@ -147,16 +154,17 @@ pub trait CloudTransport: Send + Sync {
     /// For blobs, as a safety net against mistakes in the app.
     async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError>;
 
-    /// Removes the replaced and deleted headers and lists that the provider would keep forever. Call it
-    /// through [`old_versions`].
+    /// Removes the headers and lists that would stay forever: the replaced and deleted ones on Backblaze B2, and
+    /// parts of them from interrupted uploads to a folder. Call it through [`old_versions`].
     ///
-    /// The default does nothing. Only Backblaze B2 keeps them forever.
+    /// The default does nothing.
     async fn remove_old_lists(&self) -> Result<(), CloudTransportError> {
         Ok(())
     }
 
-    /// Removes the blobs that were deleted 30 days ago, if the provider would keep them forever. Call it
-    /// through [`old_versions`], because it reads the whole folder.
+    /// Removes the blobs that would stay forever: those that were deleted 30 days ago on Backblaze B2, and parts
+    /// of them from interrupted uploads to a folder. Call it through [`old_versions`], because it reads the whole
+    /// folder.
     ///
     /// `start` is what the last call has returned. Returns where the next one must go on, or `None` if the
     /// whole folder was read.
@@ -206,20 +214,6 @@ pub trait CloudTransport: Send + Sync {
     /// The default implementation is a no-op for transports that do not support
     /// container creation (e.g., local or external-drive transports).
     async fn ensure_container(&self) -> Result<(), CloudTransportError> {
-        Ok(())
-    }
-
-    /// Creates a sub-folder at `remote_prefix` inside the container before
-    /// concurrent uploads begin.
-    ///
-    /// Google Drive creates duplicate folders when two `rclone copyto` processes
-    /// race to mkdir the same parent concurrently.  Calling this once,
-    /// sequentially, before any parallel uploads eliminates the race.
-    ///
-    /// The default implementation is a no-op; backends that need it (rclone)
-    /// override it.
-    async fn ensure_folder(&self, remote_prefix: &str) -> Result<(), CloudTransportError> {
-        let _ = remote_prefix;
         Ok(())
     }
 

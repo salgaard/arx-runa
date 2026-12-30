@@ -5,7 +5,7 @@
 //! snapshots.
 
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chacha20poly1305::{
     AeadInPlace, KeyInit, XChaCha20Poly1305, aead::generic_array::GenericArray,
@@ -33,6 +33,9 @@ pub const MANIFEST_BACKUP_BLOB_NAME: &str = "manifest/manifest-backup.blob";
 pub(crate) const MANIFEST_BACKUP_UPLOAD_STAGING_FILE_NAME: &str = "manifest-backup-staging.blob";
 /// Download-side local staging filename for the encrypted backup wire payload.
 pub(crate) const MANIFEST_BACKUP_DOWNLOAD_STAGING_FILE_NAME: &str = "manifest-backup-download.blob";
+/// Far more than the list of a vault with a million files has. It is decrypted in memory, so a larger one couldn't
+/// be opened anyway.
+const LARGEST_MANIFEST_BACKUP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Local export filename used by `sqlcipher_export` before AEAD encryption.
 pub(crate) const MANIFEST_EXPORT_FILE_NAME: &str = "manifest-export.db";
 
@@ -151,30 +154,20 @@ pub(super) async fn upload_manifest_to(
         .await
         .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
 
-    let export_path = staging_dir.join(MANIFEST_EXPORT_FILE_NAME);
+    // With a name of its own, because an export that a lock has stopped can still be running and remove its file.
+    let export_path = staging_dir
+        .join(MANIFEST_EXPORT_FILE_NAME)
+        .with_extension(format!("{:08x}.db", rand::random::<u32>()));
+
+    let export = export_list(vault_db_path, sqlcipher_key, &export_path).await?;
+    let plaintext = tokio::fs::read(&export_path)
+        .await
+        .map(Zeroizing::new)
+        .map_err(|error| ManifestBackupSyncError::ExportRead(error.to_string()))?;
     remove_file_if_present(&export_path)
         .await
         .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
-
-    let vault_db_path = vault_db_path.to_path_buf();
-    let export_path_for_task = export_path.clone();
-    let sqlcipher_key = sqlcipher_key.with_exposed(SqlcipherKey::from_slice);
-    tokio::task::spawn_blocking(move || {
-        run_vacuum_into_export(&vault_db_path, &sqlcipher_key, &export_path_for_task)
-    })
-    .await
-    .map_err(|error| ManifestBackupSyncError::Vacuum(error.to_string()))??;
-
-    let plaintext = match tokio::fs::read(&export_path).await {
-        Ok(bytes) => Zeroizing::new(bytes),
-        Err(error) => {
-            let _ = remove_file_if_present(&export_path).await;
-            return Err(ManifestBackupSyncError::ExportRead(error.to_string()));
-        }
-    };
-    remove_file_if_present(&export_path)
-        .await
-        .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
+    drop(export);
 
     let wire = encrypt_manifest_backup(plaintext, manifest_key, vault_id)
         .map_err(|_| ManifestBackupSyncError::CryptoFailed)?;
@@ -232,26 +225,15 @@ pub(super) async fn download_encrypted_manifest(
         .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
 
     if let Err(error) = cloud_transport
-        .download_blob(remote_path, &download_staging_path)
+        .download_blob(
+            remote_path,
+            &download_staging_path,
+            LARGEST_MANIFEST_BACKUP_BYTES,
+        )
         .await
     {
         let _ = remove_file_if_present(&download_staging_path).await;
         return Err(ManifestBackupSyncError::Transport(error));
-    }
-
-    // Some rclone backends exit 0 without creating the local file when the
-    // remote blob does not yet exist. Detect this and surface it as NotFound
-    // so the caller handles an absent backup the same as a transport NotFound.
-    match tokio::fs::try_exists(&download_staging_path).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(ManifestBackupSyncError::Transport(
-                CloudTransportError::NotFound,
-            ));
-        }
-        Err(error) => {
-            return Err(ManifestBackupSyncError::StagingIo(error.to_string()));
-        }
     }
 
     match tokio::fs::read(&download_staging_path).await {
@@ -364,6 +346,35 @@ pub(super) async fn open_encrypted_manifest(
     Ok(())
 }
 
+/// The exported list on this computer. Dropping it removes the file.
+///
+/// The export runs on another thread, which goes on when a lock drops the work that waits for it. Then nobody else
+/// removes the file.
+struct ExportedList(PathBuf);
+
+impl Drop for ExportedList {
+    fn drop(&mut self) {
+        // It normally isn't there any more.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Exports the vault manifest on another thread, see [`run_vacuum_into_export`].
+async fn export_list(
+    vault_db_path: &Path,
+    sqlcipher_key: &SqlcipherKey,
+    export_path: &Path,
+) -> Result<ExportedList, ManifestBackupSyncError> {
+    let vault_db_path = vault_db_path.to_path_buf();
+    let export = ExportedList(export_path.to_path_buf());
+    let sqlcipher_key = sqlcipher_key.with_exposed(SqlcipherKey::from_slice);
+    tokio::task::spawn_blocking(move || {
+        run_vacuum_into_export(&vault_db_path, &sqlcipher_key, &export.0).map(|()| export)
+    })
+    .await
+    .map_err(|error| ManifestBackupSyncError::Vacuum(error.to_string()))?
+}
+
 /// Exports the vault manifest as a SQLCipher snapshot using `VACUUM INTO`.
 ///
 /// The output is a SQLCipher-encrypted database in passphrase mode using the
@@ -448,7 +459,7 @@ async fn remove_file_if_present(path: &Path) -> Result<(), std::io::Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 
     use tempfile::tempdir;
     use uuid::Uuid;
@@ -589,14 +600,20 @@ mod tests {
 
         let downloaded_path = temp.path().join("downloaded-wire.blob");
         cloud_transport
-            .download_blob(MANIFEST_BACKUP_BLOB_NAME, &downloaded_path)
+            .download_blob(
+                MANIFEST_BACKUP_BLOB_NAME,
+                &downloaded_path,
+                LARGEST_BLOB_BYTES,
+            )
             .await
             .expect("canonical remote blob must exist");
         let downloaded_wire = tokio::fs::read(&downloaded_path)
             .await
             .expect("downloaded wire must be readable");
         assert!(downloaded_wire.len() > NONCE_LEN + TAG_LEN);
-        assert!(!staging_dir.join(MANIFEST_EXPORT_FILE_NAME).exists());
+        let entries = std::fs::read_dir(&staging_dir).unwrap().flatten();
+        let left: Vec<_> = entries.filter(|entry| entry.path().is_file()).collect();
+        assert!(left.is_empty(), "{left:?}");
         assert!(
             !staging_dir
                 .join(MANIFEST_BACKUP_UPLOAD_STAGING_FILE_NAME)
@@ -854,7 +871,7 @@ mod tests {
             .expect("tamper directory must be created");
         let tamper_path = tamper_dir.join("wire.blob");
         cloud_transport
-            .download_blob(MANIFEST_BACKUP_BLOB_NAME, &tamper_path)
+            .download_blob(MANIFEST_BACKUP_BLOB_NAME, &tamper_path, LARGEST_BLOB_BYTES)
             .await
             .expect("uploaded wire must be downloadable");
         let mut wire = tokio::fs::read(&tamper_path)
@@ -981,6 +998,23 @@ mod tests {
         assert!(matches!(result, Err(ManifestBackupSyncError::Vacuum(_))));
     }
 
+    /// When a lock drops the work that waits for the export, tokio drops the result when the export is done.
+    #[tokio::test]
+    async fn test_exported_list_is_removed_with_its_result() {
+        let vault = crate::auth::ceremonies::test_support::create_tier_one_vault().await;
+        let keys = crate::auth::ceremonies::test_support::derive_vault_keys_tier_one(&vault);
+        let staging = tempdir().unwrap();
+        let export_path = staging.path().join(MANIFEST_EXPORT_FILE_NAME);
+        let sqlcipher_key = sqlcipher_key_from_bytes(keys.sqlcipher_key);
+
+        let export = export_list(&vault.vault_db_path, &sqlcipher_key, &export_path);
+        let export = export.await.unwrap();
+
+        assert!(export_path.exists());
+        drop(export);
+        assert!(!export_path.exists());
+    }
+
     #[tokio::test]
     async fn test_upload_manifest_backup_invalid_staging_directory_returns_staging_io() {
         let temp = tempdir().expect("tempdir must succeed");
@@ -1014,86 +1048,6 @@ mod tests {
     fn test_manifest_backup_sync_error_export_read_variant_formats_expected_message() {
         let error = ManifestBackupSyncError::ExportRead("io error".to_owned());
         assert_eq!(error.to_string(), "manifest export read failed: io error");
-    }
-
-    /// A [`CloudTransport`] that returns `Ok(())` for every call without
-    /// touching the filesystem. Simulates rclone backends that exit 0 without
-    /// creating the local destination file when the remote blob is absent.
-    struct SilentOkCloudTransport;
-
-    #[async_trait::async_trait]
-    impl CloudTransport for SilentOkCloudTransport {
-        async fn upload_blob(
-            &self,
-            _local_path: &std::path::Path,
-            _remote_path: &str,
-        ) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn download_blob(
-            &self,
-            _remote_path: &str,
-            _local_path: &std::path::Path,
-        ) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn delete_for_good(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
-            Ok(())
-        }
-
-        async fn look_up(
-            &self,
-            _: &[String],
-        ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
-            Ok(HashMap::new())
-        }
-
-        async fn list_blobs(
-            &self,
-            _remote_prefix: &str,
-        ) -> Result<Vec<String>, CloudTransportError> {
-            Ok(Vec::new())
-        }
-    }
-
-    #[tokio::test]
-    async fn test_download_manifest_backup_download_ok_but_no_file_returns_not_found() {
-        let temp = tempdir().expect("tempdir must succeed");
-        let destination_db_path = temp.path().join("recovered.db");
-        let download_staging_dir = temp.path().join("download-staging");
-        let manifest_key = [0x57u8; 32];
-        let transport = SilentOkCloudTransport;
-        let vault_id = VaultId::new([0x11u8; 16]);
-        let sqlcipher_key = sqlcipher_key_from_bytes([0u8; 32]);
-
-        let result = download_manifest_backup(
-            &transport,
-            &download_staging_dir,
-            &manifest_key,
-            &vault_id,
-            &destination_db_path,
-            &sqlcipher_key,
-        )
-        .await;
-
-        assert!(matches!(
-            result,
-            Err(ManifestBackupSyncError::Transport(
-                CloudTransportError::NotFound
-            ))
-        ));
-        assert!(!destination_db_path.exists());
-        assert!(
-            !download_staging_dir
-                .join(MANIFEST_BACKUP_DOWNLOAD_STAGING_FILE_NAME)
-                .exists()
-        );
     }
 
     /// The check before a sync downloads the manifest to a temporary file. If it wrote there, a full

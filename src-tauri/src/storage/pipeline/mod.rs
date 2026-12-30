@@ -18,4 +18,4 @@ pub use decrypt_file::{
     decrypt_file_to_memory,
 };
 pub use encrypt_file::{encrypt_bytes, encrypt_file};
-pub(crate) use encrypted_file::{EncryptedChunk, EncryptedFile};
+pub(crate) use encrypted_file::{EncryptedChunk, EncryptedFile, LARGEST_BLOB_BYTES};

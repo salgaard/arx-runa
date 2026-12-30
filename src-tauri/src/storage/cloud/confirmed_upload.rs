@@ -7,8 +7,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::manifest_backup::MANIFEST_BACKUP_UPLOAD_STAGING_FILE_NAME;
-use super::sync::{checksum_of_file, remove_file_if_present};
+use super::manifest_backup::{
+    MANIFEST_BACKUP_DOWNLOAD_STAGING_FILE_NAME, MANIFEST_BACKUP_UPLOAD_STAGING_FILE_NAME,
+    MANIFEST_EXPORT_FILE_NAME,
+};
+use super::sync::{CONFLICT_PROBE_DB_FILE_NAME, checksum_of_file, remove_file_if_present};
 use super::vault_header_io::VAULT_HEADER_UPLOAD_STAGING_FILE_NAME;
 use super::{CloudTransport, CloudTransportError};
 
@@ -52,8 +55,8 @@ pub(super) async fn upload_and_read_back(
     let read_back_path = read_back_path(local_path);
     let mut waits = WAITS_BETWEEN_LOOKS.into_iter();
     let result = loop {
-        // Also looks again after an error: it says nothing about the file, which has usually arrived. But not
-        // after a timeout, which takes minutes: a key change waits for this, and a lock for the key change.
+        // Also looks again after an error: it says nothing about the file, which has usually arrived. But not after a
+        // timeout, which takes minutes, and somebody waits for this: a lock, a password change or a new vault.
         let problem = match has_same_contents(
             cloud_transport,
             local_path,
@@ -64,7 +67,9 @@ pub(super) async fn upload_and_read_back(
         {
             Ok(true) => break Ok(()),
             Ok(false) => CloudTransportError::UploadMissing,
-            Err(CloudTransportError::Timeout) => break Err(CloudTransportError::Timeout),
+            Err(error @ (CloudTransportError::Timeout | CloudTransportError::ConnectionClosed)) => {
+                break Err(error);
+            }
             Err(error) => error,
         };
         tracing::warn!(remote_path, error = %problem, "could not read back what was just uploaded");
@@ -81,45 +86,48 @@ fn read_back_path(local_path: &Path) -> PathBuf {
     local_path.with_extension("read-back")
 }
 
-/// Removes the copy that was read back, and what rclone leaves next to it when it is stopped: it downloads to
-/// `<name>.<some letters>.partial`.
+/// Removes the copy that was read back.
 async fn remove_read_back(read_back_path: &Path) {
+    if let Err(error) = remove_file_if_present(read_back_path).await {
+        tracing::warn!(%error, "could not remove what was read back");
+    }
+}
+
+/// Removes the lists of files and the headers that a sync, a backup or a key change has left in its folder,
+/// because a lock or the end of the app has stopped it. Nothing of that may still be running.
+///
+/// A password change doesn't reach them, so the old password would still open them.
+pub(crate) async fn discard_lists_of_stopped_work(staging_dir: &Path) {
+    let names = [
+        MANIFEST_BACKUP_UPLOAD_STAGING_FILE_NAME,
+        VAULT_HEADER_UPLOAD_STAGING_FILE_NAME,
+        MANIFEST_BACKUP_DOWNLOAD_STAGING_FILE_NAME,
+        MANIFEST_EXPORT_FILE_NAME,
+        CONFLICT_PROBE_DB_FILE_NAME,
+    ];
     let removal = async {
-        let (Some(directory), Some(name)) = (read_back_path.parent(), read_back_path.file_name())
-        else {
-            return Ok(());
-        };
-        let name = name.to_string_lossy();
-        let mut entries = tokio::fs::read_dir(directory).await?;
+        let mut entries = tokio::fs::read_dir(staging_dir).await?;
         while let Some(entry) = entries.next_entry().await? {
-            if entry.file_name().to_string_lossy().starts_with(&*name) {
-                remove_file_if_present(&entry.path()).await?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Also the copy that was read back, a part of a download, and what SQLite leaves next to a database.
+            let is_left = names.iter().any(|left| {
+                let stem = left.split('.').next().unwrap_or(left);
+                name.strip_prefix(stem)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            });
+            if is_left && let Err(error) = remove_file_if_present(&entry.path()).await {
+                // The others must still go.
+                tracing::warn!(%error, "could not remove a list that stopped work has left");
             }
         }
         Ok::<(), std::io::Error>(())
     };
     match removal.await {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            tracing::warn!(%error, "could not remove what was read back");
+            tracing::warn!(%error, "could not remove what stopped work has left");
         }
         _ => {}
-    }
-}
-
-/// Removes the copies of the list of files and of the header that an upload has left because the app was
-/// stopped.
-///
-/// A password change doesn't reach them, so the old password would still open them.
-pub(crate) async fn discard_stopped_uploads(staging_dir: &Path) {
-    for name in [
-        MANIFEST_BACKUP_UPLOAD_STAGING_FILE_NAME,
-        VAULT_HEADER_UPLOAD_STAGING_FILE_NAME,
-    ] {
-        let upload_path = staging_dir.join(name);
-        remove_read_back(&read_back_path(&upload_path)).await;
-        if let Err(error) = remove_file_if_present(&upload_path).await {
-            tracing::warn!(%error, "could not remove a file that was being sent");
-        }
     }
 }
 
@@ -130,20 +138,15 @@ async fn has_same_contents(
     remote_path: &str,
     read_back_path: &Path,
 ) -> Result<bool, CloudTransportError> {
-    // For bucket storage, rclone reports no error when the file isn't there. An older one could be taken for it.
-    remove_file_if_present(read_back_path).await?;
+    let sent_bytes = tokio::fs::metadata(local_path).await?.len();
     let downloaded = cloud_transport
-        .download_blob(remote_path, read_back_path)
+        .download_blob(remote_path, read_back_path, sent_bytes)
         .await;
     match downloaded {
-        Err(CloudTransportError::NotFound) => return Ok(false),
+        Err(CloudTransportError::NotFound | CloudTransportError::TooLarge) => return Ok(false),
         result => result?,
     }
-    match checksum_of_file(read_back_path).await {
-        Ok(checksum) => Ok(checksum == checksum_of_file(local_path).await?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    Ok(checksum_of_file(read_back_path).await? == checksum_of_file(local_path).await?)
 }
 
 /// Looks for files until `is_enough`, or until some seconds have passed. Then it returns the last result.
@@ -301,8 +304,6 @@ mod tests {
         }
     }
 
-    /// Verifies that it doesn't look again after a timeout. A key change waits for this, and a lock for the key
-    /// change.
     #[tokio::test]
     async fn test_upload_and_read_back_stops_after_a_timeout() {
         let cloud = MockCloudTransport::new();

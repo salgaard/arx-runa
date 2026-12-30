@@ -12,8 +12,13 @@ use zeroize::Zeroizing;
 use crate::auth::LifecycleState;
 use crate::auth::staging::staging_directory;
 use crate::crypto::KeyEncryptionKey;
-use crate::storage::cloud::confirmed_upload::discard_stopped_uploads;
-use crate::storage::cloud::destination_session::{DestinationType, get_primary_destination};
+use crate::storage::cloud::RcloneTransport;
+use crate::storage::cloud::confirmed_upload::discard_lists_of_stopped_work;
+use crate::storage::cloud::connection::Connector;
+use crate::storage::cloud::destination_session::{
+    DestinationSession, DestinationType, get_primary_destination,
+};
+use crate::storage::cloud::login::remove_old_login_files;
 use crate::storage::cloud::pull::discard_pulled_database;
 use crate::storage::cloud::storage_folder::{StorageFolder, StorageFolderError};
 use crate::storage::{CloudTransport, SqlCipherMetadataStore, prepare_vault_storage};
@@ -75,6 +80,31 @@ pub(crate) fn lock_out_sync(state: &AppState) -> Result<tokio::sync::MutexGuard<
         .map_err(|_| IpcError::InvalidInput("A sync is running. Try again when it is done.".into()))
 }
 
+/// Returns what makes connections for the open vault. A lock closes them.
+pub(crate) async fn connector(state: &AppState) -> Result<Connector, IpcError> {
+    Ok(Connector {
+        rclone_binary_path: rclone_binary_path(state.app_handle.get()),
+        connections: state.session_manager.connections().await?,
+    })
+}
+
+/// Makes `primary` the storage that the open vault syncs with. rclone only starts when it is needed.
+pub(crate) async fn connect_primary_destination(
+    state: &AppState,
+    store: &SqlCipherMetadataStore,
+    primary: &DestinationSession,
+) -> Result<(), IpcError> {
+    let connector = connector(state).await?;
+    // Needed to share files from Google Drive.
+    let service_account = store.get_gdrive_sharing_config().await.ok().flatten();
+    let service_account = service_account.and_then(|json| serde_json::from_str(&json).ok());
+    let connection = RcloneTransport::new(connector.rclone_binary_path, primary)?
+        .with_sharing_config(service_account);
+    let connection = connector.connections.add(connection)?;
+    state.swap_cloud_transport(connection).await;
+    Ok(())
+}
+
 /// Returns the connection to the vault's storage. Fails if there is none, and says how to get one.
 ///
 /// For a command that is useless without it. A key change works without it, for example.
@@ -127,10 +157,11 @@ pub(crate) async fn prepare_opened_vault(
     // again.
     if let Ok(_nothing_is_running) = lock_out_sync(state) {
         discard_pulled_database(&staging_dir).await;
-        discard_stopped_uploads(&staging_dir).await;
+        discard_lists_of_stopped_work(&staging_dir).await;
+        remove_old_login_files(&staging_dir).await;
         // A key change sends its list from there.
         if let Ok(staging_of_key_changes) = staging_directory().await {
-            discard_stopped_uploads(&staging_of_key_changes).await;
+            discard_lists_of_stopped_work(&staging_of_key_changes).await;
         }
     }
 }

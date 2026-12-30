@@ -16,10 +16,10 @@ use crate::storage::cloud::backup::{
     BackupCounts, blob_remote_path, count_files_missing_from_backup, sync_to_destination,
 };
 use crate::storage::cloud::destination_session::{
-    DestinationSession, TemporaryRcloneConfig, create_session_rclone_dir,
-    insert_destination_session, list_destination_sessions,
+    DestinationSession, insert_destination_session, list_destination_sessions,
 };
 use crate::storage::cloud::folder_check::forget_seen_manifest;
+use crate::storage::cloud::login::Login;
 use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport, OLD_LISTS};
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
@@ -314,8 +314,7 @@ pub(super) fn destination(destination_id: &str, is_primary: bool) -> Destination
         destination_id: destination_id.to_owned(),
         label: destination_id.to_owned(),
         destination_type: DestinationType::Cloud,
-        rclone_remote_name: destination_id.to_owned(),
-        rclone_config_blob: format!("[{destination_id}]\ntype = s3\n"),
+        login: Login::new("s3", [("access_key_id", destination_id)]),
         bucket: "bucket".to_owned(),
         path_prefix: "vault".to_owned(),
         is_primary,
@@ -409,6 +408,11 @@ impl VaultWithBackup {
     }
 
     async fn back_up(&self) -> BackupCounts {
+        let backup = self.back_up_to(&self.backup).await;
+        backup.expect("the backup must run")
+    }
+
+    async fn back_up_to(&self, backup: &dyn CloudTransport) -> Result<BackupCounts, SyncError> {
         let blobs = self.store.list_sync_chunks().await.unwrap();
         let all_blob_names: HashSet<String> =
             blobs.into_iter().map(|blob| blob.blob_name).collect();
@@ -416,7 +420,7 @@ impl VaultWithBackup {
         sync_to_destination(
             BACKUP_ID,
             &all_blob_names,
-            &self.backup,
+            backup,
             &self.primary,
             &self.store,
             &self.vault.vault_db_path,
@@ -429,7 +433,6 @@ impl VaultWithBackup {
             &|_, _, _| {},
         )
         .await
-        .expect("the backup must run")
     }
 
     async fn queued(&self) -> Vec<String> {
@@ -651,7 +654,13 @@ async fn test_backup_that_kept_deleted_files_loses_them_at_the_next_sync() {
                 .and_then(|()| {
                     conn.execute_batch(
                         "UPDATE destination_sessions SET backup_mode = 'accumulating'
-                         WHERE is_primary = 0",
+                         WHERE is_primary = 0;
+                         UPDATE destination_sessions SET rclone_config_blob =
+                             '[old name]' || char(10) || 'type = s3' || char(10) ||
+                             'access_key_id = ' || destination_id || char(10);
+                         INSERT INTO destination_sessions (destination_id, label, destination_type,
+                             rclone_config_blob, created_at)
+                         VALUES ('unreadable', 'a', 'cloud', 'type = s3', 0)",
                     )
                 })
                 .map_err(StorageError::from_rusqlite)
@@ -674,12 +683,14 @@ async fn test_backup_that_kept_deleted_files_loses_them_at_the_next_sync() {
         .map_err(StorageError::from_rusqlite)
     });
     assert_eq!(mode_columns.await.unwrap(), 0);
+    // The logins from then are still there, except one that nobody can read.
     let destinations = list_destination_sessions(&vault.store).await.unwrap();
-    assert!(
-        destinations
-            .iter()
-            .any(|found| found.destination_id == BACKUP_ID && !found.is_primary)
-    );
+    assert_eq!(destinations.len(), 2);
+    for found in destinations {
+        let expected = destination(&found.destination_id, found.is_primary);
+        assert_eq!(found.login, expected.login);
+        assert_eq!(found.is_primary, found.destination_id != BACKUP_ID);
+    }
     let counts = vault.back_up().await;
     assert_eq!((counts.deleted, counts.failed), (1, 0));
     assert_eq!(vault.blobs_in_backup().await, paths_of(&[&kept]));
@@ -865,7 +876,7 @@ impl CloudTransport for SilentCloud {
         unreachable!("the check changes nothing")
     }
 
-    async fn download_blob(&self, _: &str, _: &Path) -> Result<(), CloudTransportError> {
+    async fn download_blob(&self, _: &str, _: &Path, _: u64) -> Result<(), CloudTransportError> {
         self.asked.notify_one();
         std::future::pending().await
     }
@@ -891,32 +902,131 @@ impl CloudTransport for SilentCloud {
     }
 }
 
-/// Checking a slow backup can take minutes. The lock must not wait for it, and the login that
-/// the check needs must be gone from the disk afterwards.
+/// A cloud that says nothing any more after some calls. Each call then ends after five minutes, as with a real one.
+pub(super) struct StopsAnswering {
+    cloud: MockCloudTransport,
+    answers_left: std::sync::atomic::AtomicUsize,
+    has_stopped: tokio::sync::Notify,
+}
+
+impl StopsAnswering {
+    pub(super) fn after(answers: usize, cloud: &MockCloudTransport) -> Self {
+        Self {
+            cloud: cloud.clone(),
+            answers_left: answers.into(),
+            has_stopped: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn answer_or_stop(&self) -> Result<(), CloudTransportError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let one_less = |left: usize| left.checked_sub(1);
+        if self
+            .answers_left
+            .try_update(SeqCst, SeqCst, one_less)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        self.has_stopped.notify_one();
+        tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+        Err(CloudTransportError::Timeout)
+    }
+}
+
+#[async_trait::async_trait]
+impl CloudTransport for StopsAnswering {
+    async fn upload_blob(&self, from: &Path, to: &str) -> Result<(), CloudTransportError> {
+        self.answer_or_stop().await?;
+        self.cloud.upload_blob(from, to).await
+    }
+
+    async fn download_blob(
+        &self,
+        from: &str,
+        to: &Path,
+        largest_size: u64,
+    ) -> Result<(), CloudTransportError> {
+        self.answer_or_stop().await?;
+        self.cloud.download_blob(from, to, largest_size).await
+    }
+
+    async fn delete_for_good(&self, path: &str) -> Result<(), CloudTransportError> {
+        self.answer_or_stop().await?;
+        self.cloud.delete_for_good(path).await
+    }
+
+    async fn move_to_trash(&self, path: &str) -> Result<(), CloudTransportError> {
+        self.answer_or_stop().await?;
+        self.cloud.move_to_trash(path).await
+    }
+
+    async fn look_up(
+        &self,
+        paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        self.answer_or_stop().await?;
+        self.cloud.look_up(paths).await
+    }
+
+    async fn list_blobs(&self, folder: &str) -> Result<Vec<String>, CloudTransportError> {
+        self.answer_or_stop().await?;
+        self.cloud.list_blobs(folder).await
+    }
+}
+
+/// A lock drops the backup wherever it is. The next one must do the rest, and nothing may count as failed: the
+/// backup used to go on after the lock, and noted a failure for every file that was left.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_lock_stops_the_check_of_a_backup_and_removes_its_login() {
+async fn test_backup_that_a_lock_stops_anywhere_is_complete_after_the_next_one() {
+    let vault = VaultWithBackup::create().await;
+    let pending = vault.staging.path().join("pending");
+    let add_file = || stage_one_file(&vault.store, &vault.key_encryption_key, &pending);
+    let (mut old_file, _) = add_file().await;
+    vault.push().await.unwrap();
+    vault.back_up().await;
+
+    for answers in 0.. {
+        // The backup has a file to copy and one to delete.
+        let (new_file, _) = add_file().await;
+        vault.store.delete_node(old_file).await.unwrap();
+        vault.push().await.unwrap();
+        let blob = vault.store.get_chunks(new_file).await.unwrap().remove(0);
+
+        let cloud = StopsAnswering::after(answers, &vault.backup);
+        let is_done = tokio::select! {
+            result = vault.back_up_to(&cloud) => result.is_ok(),
+            () = cloud.has_stopped.notified() => false,
+        };
+        assert_eq!(vault.failures().await, 0, "stopped after {answers} answers");
+
+        let counts = vault.back_up().await;
+        assert_eq!((counts.failed, vault.failures().await), (0, 0));
+        assert_eq!(vault.queued().await, [""; 0]);
+        assert_eq!(vault.blobs_in_backup().await, paths_of(&[&blob.blob_name]));
+        old_file = new_file;
+        if is_done {
+            assert!(answers > 5, "only {answers} steps");
+            return;
+        }
+    }
+}
+
+/// Checking a slow backup can take minutes. The lock must not wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_lock_stops_the_check_of_a_backup() {
     let vault = VaultWithBackup::create().await;
     vault.add_file().await;
     vault.push().await.unwrap();
     let session = &vault.vault.session;
 
-    let config = TemporaryRcloneConfig::create().await.unwrap();
-    let config_path = config.path();
-    tokio::fs::write(&config_path, "token = a login")
-        .await
-        .unwrap();
-
     let backup = SilentCloud::default();
-    let check = session.run_until_locked(async {
-        let _config = config;
-        count_files_missing_from_backup(
-            &vault.store,
-            vault.staging.path(),
-            &backup,
-            &vault.vault.header,
-        )
-        .await
-    });
+    let check = session.run_until_locked(count_files_missing_from_backup(
+        &vault.store,
+        vault.staging.path(),
+        &backup,
+        &vault.vault.header,
+    ));
     let lock = async {
         backup.asked.notified().await;
         session.lock().await;
@@ -927,13 +1037,12 @@ async fn test_lock_stops_the_check_of_a_backup_and_removes_its_login() {
             .expect("the check must stop when the vault locks");
 
     assert!(matches!(result, Err(AuthenticationError::SessionNotActive)));
-    assert!(!config_path.exists(), "the login must be gone");
 }
 
-/// A new primary storage gets its login written to disk, and only the lock removes it. So that
-/// must finish before the lock does, and must not start after it.
+/// A new primary storage and its login are saved in the vault. So that must finish before the lock does, and must
+/// not start after it.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_login_is_not_written_for_a_vault_that_is_locked() {
+async fn test_nothing_is_changed_in_a_vault_that_is_locked() {
     let vault = create_tier_one_vault().await;
     let session = &vault.session;
     let vault_id = vault.vault_id.to_uuid().to_string();
@@ -954,17 +1063,8 @@ async fn test_login_is_not_written_for_a_vault_that_is_locked() {
         "nothing new may start once the vault is locking"
     );
 
-    let config_path = create_session_rclone_dir()
-        .await
-        .unwrap()
-        .join("rclone.conf");
-    tokio::fs::write(&config_path, "token = a login")
-        .await
-        .unwrap();
-    session.set_rclone_conf_path(config_path.clone()).await;
     drop(operation);
     lock.await;
 
-    assert!(!config_path.exists(), "the login must be gone");
     assert!(session.begin_vault_operation(&vault_id).await.is_err());
 }

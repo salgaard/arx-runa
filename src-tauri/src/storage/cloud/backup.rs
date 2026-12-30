@@ -15,6 +15,7 @@ use super::vault_header_io::{VAULT_HEADER_BLOB_NAME, upload_vault_header};
 use super::{CloudTransport, CloudTransportError};
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::error::StorageError;
+use crate::storage::pipeline::LARGEST_BLOB_BYTES;
 use crate::storage::sqlcipher::SqlCipherMetadataStore;
 use crate::storage::validation::validate_blob_name_uuid_v4;
 
@@ -132,7 +133,7 @@ async fn copy_blob(
         if !tokio::fs::try_exists(&local_path).await? {
             tokio::fs::create_dir_all(download_dir).await?;
             primary_transport
-                .download_blob(&remote_path, &local_path)
+                .download_blob(&remote_path, &local_path, LARGEST_BLOB_BYTES)
                 .await?;
         }
     }

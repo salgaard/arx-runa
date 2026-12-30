@@ -180,6 +180,7 @@ mod tests {
             &self,
             _remote_path: &str,
             _local_path: &std::path::Path,
+            _: u64,
         ) -> Result<(), CloudTransportError> {
             Err(CloudTransportError::NotFound)
         }

@@ -366,12 +366,16 @@ impl From<crate::storage::CloudTransportError> for IpcError {
             C::Timeout => IpcError::CloudError(
                 "Cloud connection timed out — check your network and retry".into(),
             ),
+            C::Unreachable { .. } => {
+                IpcError::CloudError("Can't reach the cloud — check your network and retry".into())
+            }
             C::UploadMissing => IpcError::CloudError(UPLOAD_MISSING.into()),
             C::TooLarge => IpcError::CloudError("A file in the cloud is too large".into()),
             C::IoError(_) => IpcError::CloudError("Cloud local I/O error".into()),
-            C::RcloneProcessFailed { .. } => IpcError::CloudError(
+            C::RcloneFailed { .. } | C::RcloneGone => IpcError::CloudError(
                 "Cloud sync process failed — check rclone configuration".into(),
             ),
+            C::ConnectionClosed => IpcError::VaultLocked("Vault is locked".into()),
             C::Other(_) => IpcError::CloudError("Cloud operation failed".into()),
             C::SharingNotSupported(msg) => IpcError::SharingNotSupported(msg),
         };
@@ -400,9 +404,9 @@ impl From<ChosenStorageError> for IpcError {
 /// Shortens rclone's output to something that fits in a message. The log has all of it.
 ///
 /// rclone can add pages of technical details after the actual error.
-fn short_rclone_error(stderr: &str) -> String {
+fn short_rclone_error(message: &str) -> String {
     const MAX_CHARACTERS: usize = 200;
-    let line = stderr
+    let line = message
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -427,12 +431,9 @@ fn describe_unreachable_storage(storage_name: &str, error: &CloudTransportError)
         C::Timeout => format!(
             "Cloud storage connection timed out for '{storage_name}'. Please check your network and try again."
         ),
-        C::RcloneProcessFailed {
-            exit_code,
-            stderr_sanitised,
-        } => format!(
-            "Failed to connect to {storage_name} (rclone exit code {exit_code}): {}",
-            short_rclone_error(stderr_sanitised)
+        C::RcloneFailed { message } | C::Unreachable { message } => format!(
+            "Failed to connect to {storage_name}: {}",
+            short_rclone_error(message)
         ),
         C::GoogleDriveApiDisabled { .. } => error.to_string(),
         _ => format!("Failed to validate cloud storage '{storage_name}'"),

@@ -24,7 +24,7 @@ pub use cloud::{
     CloudDeletionReport, PushReport, SyncConflict, SyncError, delete_vault_from_cloud, push_vault,
 };
 pub use cloud::{CloudTransport, CloudTransportError};
-pub use cloud::{DestinationSessionPublic, DestinationType, RcloneTransport, SyncConfig};
+pub use cloud::{DestinationType, RcloneTransport, SyncConfig};
 pub use error::StorageError;
 pub use metadata_store::MetadataStore;
 pub use pipeline::{decrypt_file, encrypt_file};

@@ -387,6 +387,7 @@ async fn take_over_newer_files(
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::storage::pipeline::LARGEST_BLOB_BYTES;
     use base64::Engine;
     use bip39::{Language, Mnemonic};
     use uuid::Uuid;
@@ -444,7 +445,11 @@ mod tests {
             .expect("create_vault with default Argon2 params must succeed");
         let header_download_path = temp.path().join("recover-with-phrase-header.json");
         cloud
-            .download_blob(VAULT_HEADER_BLOB_NAME, &header_download_path)
+            .download_blob(
+                VAULT_HEADER_BLOB_NAME,
+                &header_download_path,
+                LARGEST_BLOB_BYTES,
+            )
             .await
             .expect("header must be present after create_vault");
         let header_bytes = tokio::fs::read(&header_download_path)
@@ -568,6 +573,7 @@ mod tests {
                     ._temp
                     .path()
                     .join("recover-with-phrase-floor-header.json"),
+                LARGEST_BLOB_BYTES,
             )
             .await
             .expect("header must be present");
@@ -653,7 +659,11 @@ mod tests {
             .await
             .expect("create_vault b must succeed");
         cloud_b
-            .download_blob(VAULT_HEADER_BLOB_NAME, &temp_b.path().join("header-b.json"))
+            .download_blob(
+                VAULT_HEADER_BLOB_NAME,
+                &temp_b.path().join("header-b.json"),
+                LARGEST_BLOB_BYTES,
+            )
             .await
             .unwrap();
         let header_bytes_b = std::fs::read(temp_b.path().join("header-b.json")).unwrap();
@@ -771,6 +781,7 @@ mod tests {
                     ._temp
                     .path()
                     .join("recover-with-phrase-unknown-method-header.json"),
+                LARGEST_BLOB_BYTES,
             )
             .await
             .expect("header must be present");

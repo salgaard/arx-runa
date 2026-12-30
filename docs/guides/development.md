@@ -210,7 +210,9 @@ They take about a minute, and use the rclone in `src-tauri/bin`, which is the ve
 1. Log in to [secure.backblaze.com](https://secure.backblaze.com/b2_buckets.htm).
 2. Create a bucket named `arx-runa-test` (Private, no server-side encryption).
 3. Go to **App Keys** → **Add a New Application Key**. Scope it to that bucket with
-   read/write/delete permissions.
+   read/write/delete permissions. With such a key, the test of a share says that it was skipped: only
+   a key for the whole account may make the key that a receiver gets (issue 98 in
+   [Known Issues](../known-issues.md)).
 4. Copy the **keyID** → `ARX_TEST_B2_KEY_ID` and the **applicationKey** → `ARX_TEST_B2_APP_KEY`.
 
 ### Google Drive

@@ -1,18 +1,14 @@
-//! rclone remotes built from credentials inside a received share package.
+//! Logins built from credentials inside a received share package.
 //!
 //! The values come from whoever made the package, and the package format does not
-//! prove who that is. Every value is therefore validated before it is written to an
-//! rclone configuration file. All code that turns received credentials into rclone
-//! configuration must go through this module.
+//! prove who that is. Every value is therefore validated before rclone gets it. All code
+//! that turns received credentials into a login must go through this module.
 
 use serde_json::Value;
 
 use crate::sharing::error::SharingError;
+use crate::storage::cloud::login::Login;
 use crate::storage::cloud::remote_path::validate_remote_root_component;
-
-/// rclone replaces `%(name)s` in its configuration with the value of `name`. A value that refers to itself can
-/// fill the memory.
-const REFERENCE_START: &str = "%(";
 
 /// Google Drive access requested for a received share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,46 +28,46 @@ impl DriveScope {
     }
 }
 
-/// A validated rclone remote for a received share.
+/// A validated way to the folder of a received share.
+#[derive(Debug)]
 pub(crate) struct ReceivedRemote {
-    /// Content of the temporary rclone configuration file.
-    pub(crate) config: String,
-    /// Remote root, such as `name:bucket/prefix`, without a trailing slash.
-    pub(crate) root: String,
+    pub(crate) login: Login,
+    /// The folder of the share, with the bucket in front if there is one. It can be empty: a login for Google
+    /// Drive starts there already.
+    pub(crate) folder: String,
 }
 
-/// Builds the Backblaze B2 remote for a received share.
+/// Builds the way to a received share.
+///
+/// Returns `None` for a provider without embedded credentials.
 ///
 /// # Errors
 /// Returns [`SharingError::InvalidSharePackage`] if a field is missing or contains
 /// characters that are not allowed.
-pub(crate) fn b2_remote(
-    remote_name: &'static str,
+pub(crate) fn received_remote(
+    scope: DriveScope,
     endpoint: &Value,
-) -> Result<ReceivedRemote, SharingError> {
+) -> Result<Option<ReceivedRemote>, SharingError> {
+    match endpoint.get("provider").and_then(Value::as_str) {
+        Some("b2") => b2_remote(endpoint).map(Some),
+        Some("drive") => drive_remote(scope, endpoint).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn b2_remote(endpoint: &Value) -> Result<ReceivedRemote, SharingError> {
     let key_id = credential_field(endpoint, "key_id")?;
     let application_key = credential_field(endpoint, "application_key")?;
     let bucket = path_field(endpoint, "bucket")?;
     let path_prefix = path_field(endpoint, "path_prefix")?;
 
     Ok(ReceivedRemote {
-        config: format!(
-            "[{remote_name}]\ntype = b2\naccount = {key_id}\nkey = {application_key}\n"
-        ),
-        root: format!("{remote_name}:{bucket}/{path_prefix}"),
+        login: Login::new("b2", [("account", key_id), ("key", application_key)]),
+        folder: format!("{bucket}/{path_prefix}"),
     })
 }
 
-/// Builds the Google Drive remote for a received share.
-///
-/// # Errors
-/// Returns [`SharingError::InvalidSharePackage`] if a field is missing or contains
-/// characters that are not allowed, or if the service account is not a JSON object.
-pub(crate) fn drive_remote(
-    remote_name: &'static str,
-    scope: DriveScope,
-    endpoint: &Value,
-) -> Result<ReceivedRemote, SharingError> {
+fn drive_remote(scope: DriveScope, endpoint: &Value) -> Result<ReceivedRemote, SharingError> {
     let folder_id = credential_field(endpoint, "folder_id")?;
     // Serialising the parsed object again gives one line, because JSON escapes
     // every line break inside a string.
@@ -80,33 +76,29 @@ pub(crate) fn drive_remote(
             .ok()
             .filter(Value::is_object)
             .and_then(|parsed| serde_json::to_string(&parsed).ok())
-            .filter(|service_account| !service_account.contains(REFERENCE_START))
             .ok_or(SharingError::InvalidSharePackage)?;
 
     Ok(ReceivedRemote {
-        config: format!(
-            "[{remote_name}]\ntype = drive\nscope = {}\n\
-             service_account_credentials = {service_account}\n\
-             root_folder_id = {folder_id}\n",
-            scope.as_rclone_value()
+        login: Login::new(
+            "drive",
+            [
+                ("scope", scope.as_rclone_value()),
+                ("service_account_credentials", &service_account),
+                ("root_folder_id", folder_id),
+            ],
         ),
-        root: format!("{remote_name}:"),
+        folder: String::new(),
     })
 }
 
 /// Validates the credentials of a share package before it is stored.
 ///
-/// Providers without embedded credentials are accepted here. They never reach an
-/// rclone configuration file.
+/// Providers without embedded credentials are accepted here, because rclone never gets them.
 ///
 /// # Errors
 /// Returns [`SharingError::InvalidSharePackage`] if the credentials are not valid.
 pub(crate) fn validate_received_endpoint(endpoint: &Value) -> Result<(), SharingError> {
-    match endpoint.get("provider").and_then(Value::as_str) {
-        Some("b2") => b2_remote("validate", endpoint).map(drop),
-        Some("drive") => drive_remote("validate", DriveScope::ReadOnly, endpoint).map(drop),
-        _ => Ok(()),
-    }
+    received_remote(DriveScope::ReadOnly, endpoint).map(drop)
 }
 
 fn text_field<'a>(endpoint: &'a Value, field: &str) -> Result<&'a str, SharingError> {
@@ -116,15 +108,10 @@ fn text_field<'a>(endpoint: &'a Value, field: &str) -> Result<&'a str, SharingEr
         .ok_or(SharingError::InvalidSharePackage)
 }
 
-/// Returns an identifier or key that is safe as a single rclone configuration value.
-///
-/// Only visible ASCII is allowed, so whitespace and line breaks are rejected. Quote
-/// characters and references are rejected because rclone's configuration parser gives them meaning.
+/// Returns an identifier or a key. They only have visible ASCII characters, so anything else isn't one.
 fn credential_field<'a>(endpoint: &'a Value, field: &str) -> Result<&'a str, SharingError> {
     let value = text_field(endpoint, field)?;
-    let is_allowed =
-        |character: char| character.is_ascii_graphic() && !matches!(character, '"' | '\'' | '`');
-    if value.is_empty() || !value.chars().all(is_allowed) || value.contains(REFERENCE_START) {
+    if value.is_empty() || !value.chars().all(|character| character.is_ascii_graphic()) {
         return Err(SharingError::InvalidSharePackage);
     }
     Ok(value)
@@ -143,6 +130,7 @@ mod tests {
 
     use super::{DriveScope, b2_remote, drive_remote, validate_received_endpoint};
     use crate::sharing::error::SharingError;
+    use crate::storage::cloud::login::Login;
 
     fn b2_endpoint() -> Value {
         json!({
@@ -174,33 +162,32 @@ mod tests {
     }
 
     #[test]
-    fn test_b2_remote_builds_expected_config_and_root() {
-        let remote = b2_remote("arxshare-dl", &b2_endpoint()).expect("valid endpoint");
+    fn test_b2_remote_has_the_login_and_the_folder() {
+        let remote = b2_remote(&b2_endpoint()).expect("valid endpoint");
+        let settings = [
+            ("account", "0021a2b3c4d5e6f0000000001"),
+            ("key", "K002abcDEF123+/xyz="),
+        ];
+        assert_eq!(remote.login, Login::new("b2", settings));
         assert_eq!(
-            remote.config,
-            "[arxshare-dl]\ntype = b2\naccount = 0021a2b3c4d5e6f0000000001\nkey = K002abcDEF123+/xyz=\n"
-        );
-        assert_eq!(
-            remote.root,
-            "arxshare-dl:my-bucket/shared/7d0f9a52-3f0c-4a53-9d5e-0c7f8f2f3a11"
+            remote.folder,
+            "my-bucket/shared/7d0f9a52-3f0c-4a53-9d5e-0c7f8f2f3a11"
         );
     }
 
     #[test]
-    fn test_drive_remote_writes_service_account_on_one_line() {
-        let remote = drive_remote("arxshare-gdl", DriveScope::ReadOnly, &drive_endpoint())
-            .expect("valid endpoint");
-        assert_eq!(remote.config.lines().count(), 5);
-        assert!(remote.config.contains("scope = drive.readonly\n"));
-        assert!(remote.config.ends_with("root_folder_id = 1AbC_dEf-GhI\n"));
-        assert_eq!(remote.root, "arxshare-gdl:");
-    }
-
-    #[test]
-    fn test_drive_remote_read_write_scope_is_writable() {
-        let remote = drive_remote("arxshare-rcpt", DriveScope::ReadWrite, &drive_endpoint())
-            .expect("valid endpoint");
-        assert!(remote.config.contains("scope = drive\n"));
+    fn test_drive_remote_only_may_write_if_it_must() {
+        for (scope, expected) in [
+            (DriveScope::ReadOnly, "drive.readonly"),
+            (DriveScope::ReadWrite, "drive"),
+        ] {
+            let remote = drive_remote(scope, &drive_endpoint()).expect("valid endpoint");
+            assert_eq!(remote.login.get("scope"), Some(expected));
+            assert_eq!(remote.login.get("root_folder_id"), Some("1AbC_dEf-GhI"));
+            let service_account = remote.login.get("service_account_credentials").unwrap();
+            assert_eq!(service_account.lines().count(), 1);
+            assert_eq!(remote.folder, "");
+        }
     }
 
     #[test]
@@ -217,10 +204,7 @@ mod tests {
                 "a\u{2028}b",
             ] {
                 let endpoint = with_field(b2_endpoint(), field, value);
-                assert!(
-                    is_rejected(b2_remote("test", &endpoint)),
-                    "{field}: {value:?}"
-                );
+                assert!(is_rejected(b2_remote(&endpoint)), "{field}: {value:?}");
                 assert!(
                     is_rejected(validate_received_endpoint(&endpoint)),
                     "{field}: {value:?}"
@@ -243,10 +227,7 @@ mod tests {
         ] {
             let endpoint = with_field(drive_endpoint(), "folder_id", value);
             for scope in [DriveScope::ReadOnly, DriveScope::ReadWrite] {
-                assert!(
-                    is_rejected(drive_remote("test", scope, &endpoint)),
-                    "{value:?}"
-                );
+                assert!(is_rejected(drive_remote(scope, &endpoint)), "{value:?}");
             }
             assert!(
                 is_rejected(validate_received_endpoint(&endpoint)),
@@ -256,49 +237,18 @@ mod tests {
     }
 
     #[test]
-    fn test_credentials_reject_quotes_spaces_and_empty_values() {
-        for value in ["", " ", "a b", "\"a\"", "'a'", "`a`"] {
+    fn test_credentials_reject_spaces_and_empty_values() {
+        for value in ["", " ", "a b"] {
             for field in ["key_id", "application_key"] {
                 let endpoint = with_field(b2_endpoint(), field, value);
-                assert!(
-                    is_rejected(b2_remote("test", &endpoint)),
-                    "{field}: {value:?}"
-                );
+                assert!(is_rejected(b2_remote(&endpoint)), "{field}: {value:?}");
             }
             let endpoint = with_field(drive_endpoint(), "folder_id", value);
             assert!(
-                is_rejected(drive_remote("test", DriveScope::ReadOnly, &endpoint)),
+                is_rejected(drive_remote(DriveScope::ReadOnly, &endpoint)),
                 "{value:?}"
             );
         }
-    }
-
-    /// rclone replaces `%(name)s` with another value of its configuration. A value that names itself twice grows
-    /// until the memory is full.
-    #[test]
-    fn test_credentials_reject_references_to_other_values() {
-        for field in ["key_id", "application_key"] {
-            let endpoint = with_field(b2_endpoint(), field, "%(key)s%(key)s");
-            assert!(is_rejected(b2_remote("test", &endpoint)), "{field}");
-            assert!(is_rejected(validate_received_endpoint(&endpoint)));
-        }
-        for (field, value) in [
-            ("folder_id", "%(root_folder_id)s"),
-            ("sa_credentials_json", r#"{ "client_email": "%(scope)s" }"#),
-            (
-                "sa_credentials_json",
-                r#"{ "client_email": "\u0025(scope)s" }"#,
-            ),
-        ] {
-            let endpoint = with_field(drive_endpoint(), field, value);
-            let remote = drive_remote("test", DriveScope::ReadOnly, &endpoint);
-            assert!(is_rejected(remote), "{field}: {value}");
-        }
-
-        // Real service accounts have such an address.
-        let address = r#"{ "client_x509_cert_url": "https://example.com/sa%40example.com" }"#;
-        let endpoint = with_field(drive_endpoint(), "sa_credentials_json", address);
-        assert!(drive_remote("test", DriveScope::ReadOnly, &endpoint).is_ok());
     }
 
     #[test]
@@ -315,10 +265,7 @@ mod tests {
                 "a\\b",
             ] {
                 let endpoint = with_field(b2_endpoint(), field, value);
-                assert!(
-                    is_rejected(b2_remote("test", &endpoint)),
-                    "{field}: {value:?}"
-                );
+                assert!(is_rejected(b2_remote(&endpoint)), "{field}: {value:?}");
             }
         }
     }
@@ -328,7 +275,7 @@ mod tests {
         for value in ["", "not json", "\"text\"", "[]", "null", "{} extra"] {
             let endpoint = with_field(drive_endpoint(), "sa_credentials_json", value);
             assert!(
-                is_rejected(drive_remote("test", DriveScope::ReadOnly, &endpoint)),
+                is_rejected(drive_remote(DriveScope::ReadOnly, &endpoint)),
                 "{value:?}"
             );
         }
@@ -339,13 +286,13 @@ mod tests {
         for field in ["key_id", "application_key", "bucket", "path_prefix"] {
             let mut endpoint = b2_endpoint();
             endpoint.as_object_mut().expect("object").remove(field);
-            assert!(is_rejected(b2_remote("test", &endpoint)), "{field}");
+            assert!(is_rejected(b2_remote(&endpoint)), "{field}");
         }
         for field in ["folder_id", "sa_credentials_json"] {
             let mut endpoint = drive_endpoint();
             endpoint.as_object_mut().expect("object").remove(field);
             assert!(
-                is_rejected(drive_remote("test", DriveScope::ReadOnly, &endpoint)),
+                is_rejected(drive_remote(DriveScope::ReadOnly, &endpoint)),
                 "{field}"
             );
         }

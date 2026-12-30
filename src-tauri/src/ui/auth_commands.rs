@@ -9,7 +9,6 @@
 //! - `reset_timer()` is the first statement of every command.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use crate::auth::LifecycleState;
 use crate::auth::UnlockMethods;
@@ -28,15 +27,12 @@ use crate::auth::key_source::FileKeySource;
 use crate::auth::local_header::read_current_header;
 use crate::crypto::VaultId;
 use crate::storage::SqlCipherMetadataStore;
-use crate::storage::cloud::chosen_storage::{
-    ChosenStorage, StorageUse, TemporaryConnection, prepare_for_new_vault,
-};
+use crate::storage::cloud::chosen_storage::{ChosenStorage, StorageUse, prepare_for_new_vault};
 use crate::storage::cloud::{
-    CloudTransport, CloudTransportError, DestinationSessionPublic,
-    PENDING_POST_RECOVERY_PUSH_META_KEY, RcloneTransport, SyncConfig, VaultHeaderSyncError,
+    CloudTransport, CloudTransportError, PENDING_POST_RECOVERY_PUSH_META_KEY, RcloneTransport,
+    VaultHeaderSyncError,
     destination_session::{
-        DestinationSession, build_session_rclone_conf, create_session_rclone_dir,
-        destroy_session_rclone_conf, get_primary_destination, insert_destination_session,
+        DestinationSession, get_primary_destination, insert_destination_session,
     },
     download_vault_header,
     vault_header::{VaultHeader, VaultHeaderTrustPolicy},
@@ -47,8 +43,8 @@ use uuid::Uuid;
 
 use crate::storage::MetadataStore as _;
 use crate::ui::commands_common::{
-    ProgressChannel, connected_storage, lock_out_sync, prepare_opened_vault, rclone_binary_path,
-    require_active_session, sanitise_password,
+    ProgressChannel, connect_primary_destination, connected_storage, lock_out_sync,
+    prepare_opened_vault, rclone_binary_path, require_active_session, sanitise_password,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
@@ -64,7 +60,7 @@ use crate::ui::vault_paths::{
 
 // ─── Private helpers ────────────────────────────────────────────────────────
 
-/// Best-effort: writes rclone.conf from the DB and installs an `RcloneTransport`.
+/// Best-effort: connects the vault that was just opened to its storage.
 ///
 /// Failures are logged as warnings. The caller must not treat this as fatal.
 pub(crate) async fn try_build_and_swap_rclone_transport(
@@ -74,40 +70,6 @@ pub(crate) async fn try_build_and_swap_rclone_transport(
     // The automatic lock leaves the connection of the last vault. This one must never use it.
     state.reset_cloud_transport().await;
 
-    // Crash recovery: destroy any leftover conf from a previous session that failed to clean up.
-    if let Some(stale_conf_path) = state.session_manager.rclone_conf_path().await {
-        if let Err(error) = destroy_session_rclone_conf(&stale_conf_path).await {
-            tracing::warn!(
-                ?error,
-                path = %stale_conf_path.display(),
-                "Failed to remove pre-existing rclone.conf before session start"
-            );
-        }
-        if let Some(dir) = stale_conf_path.parent() {
-            let _ = tokio::fs::remove_dir(dir).await;
-        }
-        // Stale path is overwritten by set_rclone_conf_path below.
-    }
-
-    let rclone_dir = match create_session_rclone_dir().await {
-        Ok(dir) => dir,
-        Err(error) => {
-            tracing::warn!(
-                ?error,
-                "Failed to create process-owned temp dir for rclone.conf"
-            );
-            return;
-        }
-    };
-    let conf_path = rclone_dir.join("rclone.conf");
-    state
-        .session_manager
-        .set_rclone_conf_path(conf_path.clone())
-        .await;
-    if let Err(error) = build_session_rclone_conf(db, &conf_path).await {
-        tracing::warn!(?error, "Failed to write rclone.conf");
-        return;
-    }
     let primary = match get_primary_destination(db).await {
         Ok(Some(destination)) => destination,
         Ok(None) => {
@@ -119,24 +81,8 @@ pub(crate) async fn try_build_and_swap_rclone_transport(
             return;
         }
     };
-    let public = DestinationSessionPublic::from(&primary);
-    let binary_path = rclone_binary_path(state.app_handle.get());
-    match RcloneTransport::new(binary_path, conf_path, &public, SyncConfig::default()) {
-        Ok(transport) => {
-            // Load the Google Drive SA JSON (if configured) so generate_share_credentials
-            // can grant SA reader permissions without a separate DB lookup at share time.
-            let sa_config = db
-                .get_gdrive_sharing_config()
-                .await
-                .ok()
-                .flatten()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-            let transport = transport.with_sharing_config(sa_config);
-            state.swap_cloud_transport(Arc::new(transport)).await;
-        }
-        Err(error) => {
-            tracing::warn!(?error, "Failed to construct RcloneTransport");
-        }
+    if let Err(error) = connect_primary_destination(state, db, &primary).await {
+        tracing::warn!(?error, "Failed to connect the primary destination");
     }
 }
 
@@ -236,10 +182,10 @@ pub async fn create_vault(
     }
 
     let destination = storage.into_destination(StorageUse::NewVault).await?;
-    // Dropped when this function ends, also when it ends with an error.
+    // Its rclone ends when this function does, also when it ends with an error.
     let rclone = rclone_binary_path(state.app_handle.get());
-    let connection = TemporaryConnection::open(&destination, rclone).await?;
-    prepare_for_new_vault(&destination, connection.transport()).await?;
+    let connection = RcloneTransport::new(rclone, &destination)?;
+    prepare_for_new_vault(&destination, &connection).await?;
 
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 30,
@@ -272,9 +218,7 @@ pub async fn create_vault(
         primary_destination: Some(destination),
     };
 
-    if let Err(err) =
-        ceremony_create_vault(request, &state.session_manager, connection.transport()).await
-    {
+    if let Err(err) = ceremony_create_vault(request, &state.session_manager, &connection).await {
         // The folder is only there if the ceremony got far enough to create it.
         if let Err(cleanup_err) = tokio::fs::remove_dir_all(&vault_dir).await
             && cleanup_err.kind() != std::io::ErrorKind::NotFound
@@ -287,7 +231,7 @@ pub async fn create_vault(
         return Err(IpcError::from(err));
     }
 
-    // Before the session gets its own connection, with its own file.
+    // Before the session gets its own connection, with its own rclone.
     drop(connection);
 
     if let Some(db) = state.session_manager.get_metadata_store().await {
@@ -854,11 +798,11 @@ pub async fn recover_vault_from_cloud(
     )?;
 
     let destination = storage.into_destination(StorageUse::ExistingVault).await?;
-    // Dropped when this function ends, also when it ends with an error.
+    // Its rclone ends when this function does, also when it ends with an error.
     let rclone = rclone_binary_path(state.app_handle.get());
-    let connection = TemporaryConnection::open(&destination, rclone).await?;
+    let connection = RcloneTransport::new(rclone, &destination)?;
 
-    let mut vault_header = probe_and_read_vault_header(connection.transport()).await?;
+    let mut vault_header = probe_and_read_vault_header(&connection).await?;
 
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 30,
@@ -881,12 +825,12 @@ pub async fn recover_vault_from_cloud(
                 vault_header: Some(vault_header),
             },
             &state.session_manager,
-            connection.transport(),
+            &connection,
         )
         .await?
     };
 
-    // Before the session gets its own connection, with its own file.
+    // Before the session gets its own connection, with its own rclone.
     drop(connection);
     Ok(open_recovered_vault(&state, recovered, &destination, &progress_ch).await)
 }
@@ -923,11 +867,11 @@ pub async fn recover_vault_from_cloud_with_phrase(
     )?;
 
     let destination = storage.into_destination(StorageUse::ExistingVault).await?;
-    // Dropped when this function ends, also when it ends with an error.
+    // Its rclone ends when this function does, also when it ends with an error.
     let rclone = rclone_binary_path(state.app_handle.get());
-    let connection = TemporaryConnection::open(&destination, rclone).await?;
+    let connection = RcloneTransport::new(rclone, &destination)?;
 
-    let mut vault_header = probe_and_read_vault_header(connection.transport()).await?;
+    let mut vault_header = probe_and_read_vault_header(&connection).await?;
 
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 30,
@@ -958,12 +902,12 @@ pub async fn recover_vault_from_cloud_with_phrase(
                 vault_location: VaultLocation::Storage(Some(vault_header)),
             },
             &state.session_manager,
-            connection.transport(),
+            &connection,
         )
         .await?
     };
 
-    // Before the session gets its own connection, with its own file.
+    // Before the session gets its own connection, with its own rclone.
     drop(connection);
     Ok(open_recovered_vault(&state, recovered, &destination, &progress_ch).await)
 }
@@ -1096,8 +1040,11 @@ mod tests {
                 &self,
                 blob_name: &str,
                 local_path: &std::path::Path,
+                largest_size: u64,
             ) -> Result<(), CloudTransportError> {
-                self.0.download_blob(blob_name, local_path).await?;
+                self.0
+                    .download_blob(blob_name, local_path, largest_size)
+                    .await?;
                 self.1.wait().await;
                 Ok(())
             }
@@ -1228,20 +1175,5 @@ mod tests {
             .await
             .expect("command should not error");
         assert!(!result);
-    }
-
-    #[tokio::test]
-    async fn test_destroy_session_rclone_conf_removes_stale_file() {
-        use tempfile::tempdir;
-        let directory = tempdir().expect("tempdir must succeed");
-        let conf_path = directory.path().join("rclone.conf");
-        tokio::fs::write(&conf_path, b"[stale_remote]\ntype = s3\n")
-            .await
-            .expect("stale conf write must succeed");
-        assert!(conf_path.exists(), "stale conf must exist before cleanup");
-        destroy_session_rclone_conf(&conf_path)
-            .await
-            .expect("destroy must succeed on stale conf");
-        assert!(!conf_path.exists(), "stale conf must be removed by destroy");
     }
 }

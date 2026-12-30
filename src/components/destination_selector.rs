@@ -11,8 +11,9 @@ use leptos::prelude::*;
 use crate::dialog::open_directory_dialog;
 use crate::invoke::invoke_command;
 use crate::ipc_types::{
-    BeginGoogleDriveSetupRequest, BeginOauthSetupResponse, CancelOauthSetupRequest, ChosenStorage,
-    DriveChoice, OauthPollResponse, OpenUrlRequest, PollOauthSetupRequest, SelectOauthDriveRequest,
+    BeginGoogleDriveSetupRequest, BeginOauthSetupResponse, CancelOauthSetupRequest, ChosenLogin,
+    ChosenStorage, DriveChoice, Login, OauthPollResponse, OpenUrlRequest, PollOauthSetupRequest,
+    SelectOauthDriveRequest,
 };
 
 /// Explains how to make the client ID that Google Drive needs.
@@ -78,7 +79,7 @@ struct StorageFields {
     /// For Backblaze B2 and rclone.
     cloud_folder: String,
     /// The login from the browser. `None` until the user has signed in to the selected provider.
-    oauth_login: Option<String>,
+    oauth_login: Option<Login>,
     oauth_folder: String,
 }
 
@@ -111,10 +112,14 @@ fn storage_from_fields(kind: Option<DestinationKind>, fields: StorageFields) -> 
             )?;
             require(&fields.bucket, "Enter the bucket of Backblaze B2")?;
             Ok(ChosenStorage::Cloud {
-                login: format!(
-                    "[backblaze_b2]\ntype = b2\naccount = {}\nkey = {}\n",
-                    fields.b2_key_id, fields.b2_application_key,
-                ),
+                // Copied text often has a space at the end, which B2 would refuse.
+                login: ChosenLogin::Settings(Login::new(
+                    "b2",
+                    [
+                        ("account", fields.b2_key_id.trim()),
+                        ("key", fields.b2_application_key.trim()),
+                    ],
+                )),
                 bucket: fields.bucket,
                 folder: fields.cloud_folder,
             })
@@ -124,7 +129,7 @@ fn storage_from_fields(kind: Option<DestinationKind>, fields: StorageFields) -> 
                 .oauth_login
                 .ok_or_else(|| format!("Connect {} first", kind.name()))?;
             Ok(ChosenStorage::Cloud {
-                login,
+                login: ChosenLogin::Settings(login),
                 bucket: String::new(),
                 folder: fields.oauth_folder,
             })
@@ -132,7 +137,7 @@ fn storage_from_fields(kind: Option<DestinationKind>, fields: StorageFields) -> 
         DestinationKind::CustomRclone => {
             require(&fields.rclone_config, "Paste a section of an rclone config")?;
             Ok(ChosenStorage::Cloud {
-                login: fields.rclone_config,
+                login: ChosenLogin::PastedSection(fields.rclone_config),
                 bucket: fields.bucket,
                 folder: fields.cloud_folder,
             })
@@ -159,7 +164,7 @@ enum OAuthFlowState {
     /// `select_oauth_drive` is in flight after the user picked a drive.
     FinishingDrive,
     /// The user has signed in, and this is the login.
-    Completed { login: String },
+    Completed { login: Login },
     /// OAuth failed.
     Failed { message: String },
 }
@@ -270,7 +275,7 @@ pub fn DestinationSelector(
     };
 
     // Used after the browser, and after the user has picked a drive.
-    let complete_with_login = move |login: String| {
+    let complete_with_login = move |login: Login| {
         set_google_client_secret.set(String::new());
         set_oauth_state.set(OAuthFlowState::Completed { login });
     };
@@ -382,8 +387,8 @@ pub fn DestinationSelector(
                         set_oauth_state.set(OAuthFlowState::Failed { message });
                         break;
                     }
-                    Ok(OauthPollResponse::Completed { rclone_config_blob }) => {
-                        complete_with_login(rclone_config_blob);
+                    Ok(OauthPollResponse::Completed { login }) => {
+                        complete_with_login(login);
                         break;
                     }
                 }
@@ -407,8 +412,8 @@ pub fn DestinationSelector(
                 Err(error) => set_oauth_state.set(OAuthFlowState::Failed {
                     message: error.to_string(),
                 }),
-                Ok(OauthPollResponse::Completed { rclone_config_blob }) => {
-                    complete_with_login(rclone_config_blob);
+                Ok(OauthPollResponse::Completed { login }) => {
+                    complete_with_login(login);
                 }
                 Ok(OauthPollResponse::Failed { message }) => {
                     set_oauth_state.set(OAuthFlowState::Failed { message });
@@ -825,12 +830,12 @@ mod tests {
     fn everything_filled_in() -> StorageFields {
         StorageFields {
             folder_path: "/vault".into(),
-            b2_key_id: "id".into(),
-            b2_application_key: "key".into(),
+            b2_key_id: " id".into(),
+            b2_application_key: "key\n".into(),
             bucket: "bucket".into(),
             cloud_folder: "folder".into(),
             rclone_config: "[custom]\ntype = s3\n".into(),
-            oauth_login: Some("[drive]\ntype = drive\n".into()),
+            oauth_login: Some(Login::new("drive", [("token", "t")])),
             oauth_folder: "arx-runa".into(),
         }
     }
@@ -896,7 +901,7 @@ mod tests {
         assert_eq!(
             storage_from_fields(Some(DestinationKind::CustomRclone), everything_filled_in()),
             Ok(ChosenStorage::Cloud {
-                login: "[custom]\ntype = s3\n".into(),
+                login: ChosenLogin::PastedSection("[custom]\ntype = s3\n".into()),
                 bucket: "bucket".into(),
                 folder: "folder".into(),
             })
@@ -915,7 +920,7 @@ mod tests {
         assert_eq!(
             choice(DestinationKind::BackblazeB2),
             ChosenStorage::Cloud {
-                login: "[backblaze_b2]\ntype = b2\naccount = id\nkey = key\n".into(),
+                login: ChosenLogin::Settings(Login::new("b2", [("account", "id"), ("key", "key")])),
                 bucket: "bucket".into(),
                 folder: "folder".into(),
             }
@@ -923,7 +928,7 @@ mod tests {
         assert_eq!(
             choice(DestinationKind::GoogleDrive),
             ChosenStorage::Cloud {
-                login: "[drive]\ntype = drive\n".into(),
+                login: ChosenLogin::Settings(Login::new("drive", [("token", "t")])),
                 bucket: String::new(),
                 folder: "arx-runa".into(),
             }

@@ -208,7 +208,7 @@ Arx Runa's cloud-agnostic storage model. Users configure any Rclone-supported ba
 
 An open-source command-line tool that manages file synchronization and transfer to cloud storage backends. Arx Runa uses Rclone as its cloud transport layer to achieve Bring Your Own Cloud (BYOC) compatibility. Rclone supports 70+ storage providers including Google Drive, S3, Backblaze B2, Dropbox, Azure Blob, and self-hosted solutions like MinIO.
 
-Arx Runa invokes Rclone programmatically to upload and download encrypted blobs, treating it as a storage-agnostic abstraction. Users configure their chosen backend via Rclone's standard configuration file (`rclone.conf`), and Arx Runa never handles cloud provider credentials directly.
+Arx Runa runs one Rclone in the background for each storage, and tells it what to upload and download. You sign in to the storage in Arx Runa, or paste a section of an Rclone configuration. The login is saved in the encrypted database of the vault, and Rclone gets it only in memory. Arx Runa doesn't use the `rclone.conf` of an Rclone that you have installed yourself.
 
 See [Rclone official documentation](https://rclone.org) for configuration guides and supported backends.
 

@@ -20,9 +20,9 @@ pub use identity::{compute_fingerprint, export_public_key_bytes, public_key_qr_s
 #[cfg(test)]
 pub(crate) use packages::create_share_package;
 pub(crate) use packages::import_share_package;
-pub(crate) use receipts::read_receipt;
+pub(crate) use receipts::{ReceiptKind, read_receipt, send_receipt};
 pub(crate) use received_file::ReceivedFiles;
-pub(crate) use revocation::revoke_share;
+pub(crate) use revocation::{remove_share_login, revoke_share};
 pub use store::{Contact, FileShareSnapshot, ReceivedShare, ShareRecord, SharingStore};
 pub use types::{ContactId, DisplayName, Fingerprint, X25519PublicKey};
 
