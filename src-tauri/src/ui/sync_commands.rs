@@ -13,26 +13,21 @@ use crate::auth::OperationGuard;
 use crate::auth::local_header::read_current_header;
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::SqlCipherMetadataStore;
-use crate::storage::cloud::backup::{blob_remote_path, sync_to_destination};
+use crate::storage::cloud::backup::sync_to_destination;
 use crate::storage::cloud::destination_session::{
-    DestinationSession, DestinationType, build_session_rclone_conf, connection_config,
-    destroy_session_rclone_conf, get_primary_destination, list_destination_sessions,
-    set_primary_destination,
+    DestinationSession, DestinationType, connection_config, destroy_session_rclone_conf,
+    list_destination_sessions,
 };
-use crate::storage::cloud::folder_check::{
-    check_backup_before_writing, check_folder_before_writing, note_fetched_copy,
-};
-use crate::storage::cloud::key_upload::{
-    FetchedManifest, VaultToSend, download_manifest_for_header, download_manifest_to_pull,
-};
+use crate::storage::cloud::folder_check::check_folder_before_writing;
+use crate::storage::cloud::key_upload::{FetchedManifest, download_manifest_to_pull};
 use crate::storage::cloud::pull::{
     complete_pulled_database, discard_pulled_database, pulled_database_path,
     remove_pulled_database, reopen_after_failed_replacement, replace_database,
 };
 use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{
-    CloudEndpoint, CloudTransport, DestinationSessionPublic, PushReport, RcloneTransport,
-    SyncConfig, SyncError, VAULT_HEADER_BLOB_NAME, pull_vault, push_vault,
+    DestinationSessionPublic, PushReport, RcloneTransport, SyncConfig, VAULT_HEADER_BLOB_NAME,
+    push_vault,
 };
 use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::metadata_store::MetadataStore;
@@ -43,10 +38,9 @@ use crate::ui::commands_common::{
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
 use crate::ui::types::{
-    DestinationHealth, MigrationProgress, ReconcileResult, SyncProgressUpdate, SyncResult,
-    SyncStatus,
+    DestinationHealth, ReconcileResult, SyncProgressUpdate, SyncResult, SyncStatus,
 };
-use crate::ui::vault_paths::{resolve_vault_by_id, vault_db_path, vault_staging_dir};
+use crate::ui::vault_paths::{resolve_vault_by_id, vault_staging_dir};
 
 // ---------------------------------------------------------------------------
 // Private helpers
@@ -177,20 +171,10 @@ pub(crate) async fn build_destination_transport(
         .map_err(IpcError::from)?;
 
     let dest_public = DestinationSessionPublic::from(dest);
-    // CloudEndpoint is unused by RcloneTransport::new (parameter is `_endpoint`),
-    // so we provide a best-effort value derived from the session fields.
-    let endpoint = CloudEndpoint {
-        provider: String::new(),
-        bucket: dest.bucket.clone(),
-        region: String::new(),
-        endpoint: String::new(),
-        path_prefix: dest.path_prefix.clone(),
-    };
 
     RcloneTransport::new(
         binary_path,
         config_path.to_path_buf(),
-        &endpoint,
         &dest_public,
         SyncConfig::default(),
     )
@@ -262,115 +246,6 @@ pub async fn sync_to_cloud(
         conflicts: vec![],
         backup_failures: 0,
     })
-}
-
-/// Download the cloud manifest backup into a fresh local database, then pull
-/// all vault blobs referenced by that manifest.  Replaces the in-memory store
-/// with the newly-recovered one.
-///
-/// `vault_header_path` must point to the vault header JSON obtained from the
-/// cloud (e.g. downloaded via `list_remote` / direct rclone).  The vault ID
-/// embedded in the header is used to derive the local DB and staging paths.
-///
-/// Progress is streamed via `progress` channel.
-#[tauri::command]
-pub async fn recover_from_cloud(
-    vault_header_path: PathBuf,
-    progress: Channel<SyncProgressUpdate>,
-    state: State<'_, AppState>,
-) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
-    let header_bytes = tokio::fs::read(&vault_header_path)
-        .await
-        .map_err(|_| IpcError::NotFound("Vault header not found".into()))?;
-    let vault_header: VaultHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|_| IpcError::InternalError("An error occurred".into()))?;
-    vault_header
-        .validate_structure()
-        .map_err(|_| IpcError::InternalError("An error occurred".into()))?;
-    let VaultHeader {
-        vault_id,
-        argon2_salt,
-        ..
-    } = vault_header;
-
-    let db_path = vault_db_path(&vault_id);
-    let staging_dir = vault_staging_dir(&vault_id);
-
-    if let Some(parent) = db_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|_| IpcError::InternalError("An error occurred".into()))?;
-    }
-
-    let cloud_transport = state.cloud_transport.read().await.clone();
-    let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
-    let manifest_key = extract_manifest_key(&state.session_manager).await?;
-
-    let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
-    let crypto_vault_id = uuid::Uuid::parse_str(&vault_id)
-        .map_err(|_| IpcError::InternalError("An error occurred".into()))
-        .map(VaultId::from_uuid)?;
-
-    let fetched = download_manifest_for_header(
-        &*cloud_transport,
-        &staging_dir,
-        &manifest_key_bytes,
-        &crypto_vault_id,
-        &argon2_salt,
-        &db_path,
-        &sqlcipher_key,
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!("manifest backup download failed: {:?}", e);
-        IpcError::CloudError("Failed to restore vault from cloud".into())
-    })?;
-
-    let key_bytes = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
-    let new_store = SqlCipherMetadataStore::open(&db_path, &key_bytes)
-        .await
-        .map_err(IpcError::from)?;
-    note_fetched_copy(&new_store, &fetched).await;
-
-    let progress_fn = {
-        let progress = progress.clone();
-        move |files_done: u32, files_total: u32, label: Option<&str>| {
-            let percent = (files_done * 100 / files_total.max(1)) as u8;
-            let _ = progress.send(SyncProgressUpdate {
-                percent,
-                current_file: label.map(str::to_owned),
-                files_processed: files_done,
-                files_total,
-            });
-        }
-    };
-
-    pull_vault(
-        &db_path,
-        &sqlcipher_key,
-        &manifest_key,
-        &new_store,
-        &*cloud_transport,
-        &staging_dir,
-        &SyncConfig::default(),
-        Some(&progress_fn),
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!("pull_vault failed during recover_from_cloud: {:?}", e);
-        IpcError::CloudError("Cloud operation failed".into())
-    })?;
-
-    state
-        .session_manager
-        .replace_metadata_store(Some(Arc::new(new_store)))
-        .await
-        .map_err(IpcError::from)?;
-
-    Ok(())
 }
 
 /// Adds the files that only this device has to the list that was downloaded.
@@ -565,241 +440,6 @@ pub async fn pull_and_reconcile(
 pub async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, IpcError> {
     state.session_manager.reset_timer().await;
     Ok(crate::ui::events::current_sync_status(&state).await)
-}
-
-/// Copies the whole vault from the current primary to the folder that it moves to. That
-/// folder can then recover the vault on its own.
-///
-/// Returns the blobs that were downloaded to local staging for this.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn copy_vault_to_new_primary(
-    primary_transport: &dyn CloudTransport,
-    new_transport: &dyn CloudTransport,
-    metadata_store: &SqlCipherMetadataStore,
-    all_blob_names: &[String],
-    db_path: &std::path::Path,
-    sqlcipher_key: &SqlcipherKey,
-    manifest_key: &ManifestKey,
-    vault_id: &VaultId,
-    vault_header: &VaultHeader,
-    staging_dir: &std::path::Path,
-    progress: &Channel<MigrationProgress>,
-) -> Result<Vec<String>, IpcError> {
-    // First, so that a refused move has not downloaded or changed anything.
-    let folder_contents =
-        check_backup_before_writing(new_transport, staging_dir, vault_header, metadata_store)
-            .await?;
-
-    let blobs_total = all_blob_names.len() as u32;
-
-    // Phase 1 — download blobs that are not yet in local staging.
-    let _ = progress.send(MigrationProgress {
-        percent: 0,
-        blobs_transferred: 0,
-        blobs_total,
-        current_phase: "Downloading blobs from primary".to_owned(),
-    });
-
-    let mut downloaded: Vec<String> = Vec::new();
-    for (index, blob_name) in all_blob_names.iter().enumerate() {
-        let local_path = staging_dir.join(format!("{blob_name}.blob"));
-        if !tokio::fs::try_exists(&local_path).await.unwrap_or(false) {
-            let remote_path = blob_remote_path(blob_name);
-            if let Err(e) = primary_transport
-                .download_blob(&remote_path, &local_path)
-                .await
-            {
-                for name in &downloaded {
-                    let _ = tokio::fs::remove_file(staging_dir.join(format!("{name}.blob"))).await;
-                }
-                return Err(IpcError::CloudError(format!("download {blob_name}: {e}")));
-            }
-            downloaded.push(blob_name.clone());
-        }
-        let _ = progress.send(MigrationProgress {
-            percent: (index as u32 * 50 / blobs_total.max(1)) as u8,
-            blobs_transferred: index as u32,
-            blobs_total,
-            current_phase: format!("Preparing {blob_name}"),
-        });
-    }
-
-    // Phase 2 — upload all blobs to the new destination.
-    for (blobs_transferred, blob_name) in (0u32..).zip(all_blob_names) {
-        let local_path = staging_dir.join(format!("{blob_name}.blob"));
-        let remote_path = blob_remote_path(blob_name);
-
-        let _ = progress.send(MigrationProgress {
-            percent: 50 + (blobs_transferred * 50 / blobs_total.max(1)) as u8,
-            blobs_transferred,
-            blobs_total,
-            current_phase: format!("Uploading {blob_name}"),
-        });
-
-        new_transport
-            .upload_blob(&local_path, &remote_path)
-            .await
-            .map_err(|e| IpcError::CloudError(format!("upload {blob_name}: {e}")))?;
-    }
-
-    // Upload manifest backup and vault header so the new destination is independently recoverable.
-    VaultToSend {
-        vault_db_path: db_path,
-        sqlcipher_key,
-        manifest_key,
-        vault_id,
-        vault_header,
-        staging_dir,
-    }
-    .send_to_new_folder(new_transport, folder_contents, metadata_store)
-    .await
-    .map_err(|error| match error {
-        SyncError::PushManifestBackupFailed { source } => {
-            IpcError::CloudError(format!("manifest backup: {source}"))
-        }
-        SyncError::VaultHeaderUploadFailed { source } => {
-            IpcError::CloudError(format!("vault header: {source}"))
-        }
-        error => error.into(),
-    })?;
-
-    Ok(downloaded)
-}
-
-/// Re-download every vault blob from the current primary destination into
-/// local staging (if not already present), upload all of them to the new
-/// destination, then atomically promote the new destination to primary and
-/// swap the live transport.
-///
-/// Progress is streamed via `progress` channel (first half = download phase,
-/// second half = upload phase).
-#[tauri::command]
-pub async fn migrate_vault(
-    new_destination_id: String,
-    progress: Channel<MigrationProgress>,
-    state: State<'_, AppState>,
-) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
-    if new_destination_id.is_empty() {
-        return Err(IpcError::InvalidInput(
-            "Destination ID must not be empty".into(),
-        ));
-    }
-
-    let vault_id = state
-        .session_manager
-        .active_vault_id()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let (vault_id, db_path, header_path) = resolve_vault_by_id(&vault_id)?;
-
-    let staging_dir = vault_staging_dir(&vault_id);
-    let config_path = staging_dir.join(".rclone-migrate.conf");
-
-    let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
-    let manifest_key = extract_manifest_key(&state.session_manager).await?;
-    let crypto_vault_id = uuid::Uuid::parse_str(&vault_id)
-        .map_err(|_| IpcError::InternalError("An error occurred".into()))
-        .map(VaultId::from_uuid)?;
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
-
-    let all_sessions = list_destination_sessions(db)
-        .await
-        .map_err(IpcError::from)?;
-    let dest = all_sessions
-        .into_iter()
-        .find(|d| d.destination_id == new_destination_id)
-        .ok_or_else(|| {
-            IpcError::NotFound(format!("destination '{new_destination_id}' not found"))
-        })?;
-
-    let chunks = db.list_sync_chunks().await.map_err(IpcError::from)?;
-    let all_blob_names: Vec<String> = chunks.iter().map(|c| c.blob_name.clone()).collect();
-    let blobs_total = all_blob_names.len() as u32;
-
-    let vault_header = read_current_header(&header_path).await?;
-
-    let primary_transport = state.cloud_transport.read().await.clone();
-    let app_handle = state
-        .app_handle
-        .get()
-        .ok_or_else(|| IpcError::InternalError("App handle not initialised".into()))?;
-    let binary_path = rclone_binary_path(Some(app_handle));
-    let new_transport = build_destination_transport(binary_path, &config_path, &dest).await?;
-
-    let copied = copy_vault_to_new_primary(
-        &*primary_transport,
-        &new_transport,
-        db,
-        &all_blob_names,
-        &db_path,
-        &sqlcipher_key,
-        &manifest_key,
-        &crypto_vault_id,
-        &vault_header,
-        &staging_dir,
-        &progress,
-    )
-    .await;
-    // The file holds the login for the new destination, so remove it before handling an error.
-    let _ = destroy_session_rclone_conf(&config_path).await;
-    let downloaded_for_migration = copied?;
-
-    // Atomically promote new destination in DB — commit point.
-    set_primary_destination(db, &new_destination_id)
-        .await
-        .map_err(IpcError::from)?;
-    // If the new connection fails, no sync may go to the old storage any more.
-    state.reset_cloud_transport().await;
-
-    // Rebuild the session-lived rclone.conf and swap the persistent transport.
-    let Some(conf_path) = state.session_manager.rclone_conf_path().await else {
-        tracing::warn!("migrate_vault: no session rclone conf path; skipping transport rebuild");
-        return Ok(());
-    };
-    if let Err(e) = build_session_rclone_conf(db, &conf_path).await {
-        tracing::warn!(
-            ?e,
-            "migrate_vault: failed to rebuild rclone.conf after swap"
-        );
-    } else if let Ok(Some(primary)) = get_primary_destination(db).await {
-        let public = DestinationSessionPublic::from(&primary);
-        let endpoint = CloudEndpoint {
-            provider: String::new(),
-            bucket: primary.bucket.clone(),
-            region: String::new(),
-            endpoint: String::new(),
-            path_prefix: primary.path_prefix.clone(),
-        };
-        let binary = rclone_binary_path(Some(app_handle));
-        match RcloneTransport::new(binary, conf_path, &endpoint, &public, SyncConfig::default()) {
-            Ok(t) => state.swap_cloud_transport(Arc::new(t)).await,
-            Err(e) => tracing::warn!(?e, "migrate_vault: failed to build new RcloneTransport"),
-        }
-    }
-
-    // Clean up blobs that were downloaded solely for migration.
-    for blob_name in &downloaded_for_migration {
-        let local_path = staging_dir.join(format!("{blob_name}.blob"));
-        let _ = tokio::fs::remove_file(&local_path).await;
-    }
-
-    let _ = progress.send(MigrationProgress {
-        percent: 100,
-        blobs_transferred: blobs_total,
-        blobs_total,
-        current_phase: "Migration complete".to_owned(),
-    });
-
-    Ok(())
 }
 
 /// Copies the vault to one or all backup destinations.

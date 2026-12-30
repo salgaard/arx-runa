@@ -48,6 +48,9 @@ pub enum SharingError {
     /// A cloud transport operation underpinning share creation, revocation, or fetch failed.
     #[error("sharing cloud operation failed: {0}")]
     CloudOperation(String),
+    /// The files of the vault are gone from its storage, so nothing may be written there.
+    #[error("the storage of the vault was emptied")]
+    StorageEmptied,
     /// The active cloud destination does not support sharing.
     ///
     /// # Safety invariant

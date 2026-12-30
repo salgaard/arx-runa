@@ -2,6 +2,7 @@
 //!
 //! Tests the storage layer with two independent MockCloudTransport instances driven in sequence.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -18,12 +19,14 @@ use crate::storage::cloud::destination_session::{
     DestinationSession, TemporaryRcloneConfig, create_session_rclone_dir,
     insert_destination_session, list_destination_sessions,
 };
+use crate::storage::cloud::folder_check::forget_seen_manifest;
 use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport, OLD_LISTS};
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
 use crate::storage::error::StorageError;
 use crate::storage::schema::BACK_TO_SCHEMA_V10;
+use crate::storage::sqlcipher::open_sqlcipher;
 use crate::storage::{
     DestinationType, MetadataStore, SqlCipherMetadataStore, SyncConfig, SyncError, push_vault,
     upload_file,
@@ -111,6 +114,10 @@ async fn test_destinations_receive_identical_blob_sets_after_sync() {
     )
     .await
     .expect("push to transport A must succeed");
+
+    // As when the vault gets another storage.
+    let connection = open_sqlcipher(&vault.vault_db_path, &sqlcipher_key).unwrap();
+    forget_seen_manifest(&connection).unwrap();
 
     push_vault(
         &vault.vault_db_path,
@@ -449,8 +456,8 @@ fn paths_of(blob_names: &[&String]) -> Vec<String> {
     paths
 }
 
-/// The files that got through before the connection dropped are no longer waiting on the
-/// computer, so they must be in the queue for the backup before the upload starts.
+/// The next sync finds the files that got through in the primary storage, and doesn't send them again. The
+/// backup needs them all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_push_interrupted_halfway_still_queues_every_file_for_the_backup() {
     let vault = VaultWithBackup::create().await;
@@ -475,6 +482,24 @@ async fn test_push_interrupted_halfway_still_queues_every_file_for_the_backup() 
     assert_eq!(vault.back_up().await.uploaded, 2);
     assert_eq!(vault.blobs_in_backup().await, paths_of(&[&first, &second]));
     assert!(vault.queued().await.is_empty());
+}
+
+/// The folder of the backup can be in the trash. The backup must not be shown as in sync then.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backup_that_does_not_show_its_files_is_a_failure_until_it_does() {
+    let vault = VaultWithBackup::create().await;
+    let blob_name = vault.add_file().await.remove(0);
+    vault.push().await.expect("the sync must work");
+
+    vault.backup.lose_uploads_to(Some("")).await;
+    let counts = vault.back_up().await;
+    assert!(counts.failed > 0);
+    assert!(vault.failures().await > 0);
+
+    vault.backup.lose_uploads_to(None).await;
+    assert_eq!(vault.back_up().await.failed, 0);
+    assert_eq!(vault.failures().await, 0);
+    assert_eq!(vault.blobs_in_backup().await, paths_of(&[&blob_name]));
 }
 
 /// A new backup gets every file in its queue, also those that wait for the first sync.
@@ -851,6 +876,13 @@ impl CloudTransport for SilentCloud {
 
     async fn move_to_trash(&self, _: &str) -> Result<(), CloudTransportError> {
         unreachable!("the check changes nothing")
+    }
+
+    async fn look_up(
+        &self,
+        _: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        unreachable!("the check uploads nothing")
     }
 
     async fn list_blobs(&self, _: &str) -> Result<Vec<String>, CloudTransportError> {

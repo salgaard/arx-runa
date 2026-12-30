@@ -10,7 +10,9 @@ use secrecy::SecretBox;
 use zeroize::Zeroizing;
 
 use crate::auth::LifecycleState;
+use crate::auth::staging::staging_directory;
 use crate::crypto::KeyEncryptionKey;
+use crate::storage::cloud::confirmed_upload::discard_stopped_uploads;
 use crate::storage::cloud::destination_session::{DestinationType, get_primary_destination};
 use crate::storage::cloud::pull::discard_pulled_database;
 use crate::storage::cloud::storage_folder::{StorageFolder, StorageFolderError};
@@ -120,10 +122,16 @@ pub(crate) async fn prepare_opened_vault(
     if let Err(error) = prepare_vault_storage(store, &staging_dir).await {
         tracing::warn!(?error, "Failed to prepare the storage of the vault");
     }
-    // A pull that was stopped has left a list with the names of all files, and a later key change doesn't
-    // reach it. But a lock doesn't stop a pull, so one can still be running when the vault is opened again.
-    if let Ok(_no_pull_is_running) = lock_out_sync(state) {
+    // A pull or an upload that was stopped has left a list with the names of all files, and a later key change
+    // doesn't reach it. But a lock doesn't stop a pull, so one can still be running when the vault is opened
+    // again.
+    if let Ok(_nothing_is_running) = lock_out_sync(state) {
         discard_pulled_database(&staging_dir).await;
+        discard_stopped_uploads(&staging_dir).await;
+        // A key change sends its list from there.
+        if let Ok(staging_of_key_changes) = staging_directory().await {
+            discard_stopped_uploads(&staging_of_key_changes).await;
+        }
     }
 }
 

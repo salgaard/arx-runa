@@ -32,7 +32,7 @@ use crate::storage::cloud::chosen_storage::{
     ChosenStorage, StorageUse, TemporaryConnection, prepare_for_new_vault,
 };
 use crate::storage::cloud::{
-    CloudEndpoint, CloudTransport, CloudTransportError, DestinationSessionPublic,
+    CloudTransport, CloudTransportError, DestinationSessionPublic,
     PENDING_POST_RECOVERY_PUSH_META_KEY, RcloneTransport, SyncConfig, VaultHeaderSyncError,
     destination_session::{
         DestinationSession, build_session_rclone_conf, create_session_rclone_dir,
@@ -120,21 +120,8 @@ pub(crate) async fn try_build_and_swap_rclone_transport(
         }
     };
     let public = DestinationSessionPublic::from(&primary);
-    let endpoint = CloudEndpoint {
-        provider: String::new(),
-        bucket: primary.bucket.clone(),
-        region: String::new(),
-        endpoint: String::new(),
-        path_prefix: primary.path_prefix.clone(),
-    };
     let binary_path = rclone_binary_path(state.app_handle.get());
-    match RcloneTransport::new(
-        binary_path,
-        conf_path,
-        &endpoint,
-        &public,
-        SyncConfig::default(),
-    ) {
+    match RcloneTransport::new(binary_path, conf_path, &public, SyncConfig::default()) {
         Ok(transport) => {
             // Load the Google Drive SA JSON (if configured) so generate_share_credentials
             // can grant SA reader permissions without a separate DB lookup at share time.
@@ -748,42 +735,6 @@ pub async fn get_unlock_methods(state: State<'_, AppState>) -> Result<UnlockMeth
     unlock_methods.ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))
 }
 
-/// Returns `true` if a primary cloud endpoint has been saved to `cloud-config.json`.
-///
-/// Does not require an active session. Used at app startup to decide whether to
-/// show the cloud setup wizard.
-#[tauri::command]
-pub async fn check_cloud_configured() -> Result<bool, IpcError> {
-    crate::storage::cloud::cloud_config::load_primary_cloud_endpoint()
-        .await
-        .map(|opt| opt.is_some())
-        .map_err(|e| IpcError::InternalError(e.to_string()))
-}
-
-/// Saves the primary cloud endpoint to `cloud-config.json`.
-///
-/// Does not require an active session. Validates the endpoint before writing;
-/// returns `IpcError::InvalidInput` if validation fails.
-#[tauri::command]
-pub async fn configure_cloud(
-    provider: String,
-    bucket: String,
-    region: String,
-    endpoint: String,
-    path_prefix: String,
-) -> Result<(), IpcError> {
-    let endpoint_config = CloudEndpoint {
-        provider,
-        bucket,
-        region,
-        endpoint,
-        path_prefix,
-    };
-    crate::storage::cloud::cloud_config::save_primary_cloud_endpoint(&endpoint_config)
-        .await
-        .map_err(|e| IpcError::InvalidInput(e.to_string()))
-}
-
 /// Downloads `vault-header.json` from `transport`, checks it, and returns it.
 async fn probe_and_read_vault_header(
     transport: &dyn CloudTransport,
@@ -1061,6 +1012,8 @@ pub async fn is_path_on_removable_drive(path: String) -> Result<bool, IpcError> 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use crate::storage::cloud::VAULT_HEADER_BLOB_NAME;
     use crate::storage::cloud::mock::MockCloudTransport;
@@ -1155,6 +1108,13 @@ mod tests {
 
             async fn move_to_trash(&self, blob_name: &str) -> Result<(), CloudTransportError> {
                 self.0.move_to_trash(blob_name).await
+            }
+
+            async fn look_up(
+                &self,
+                remote_paths: &[String],
+            ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+                self.0.look_up(remote_paths).await
             }
 
             async fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, CloudTransportError> {

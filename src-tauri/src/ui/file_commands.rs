@@ -23,9 +23,7 @@ use crate::ui::commands_common::{
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
-use crate::ui::types::{
-    FileContent, FileEntry, LocalEntry, ProgressUpdate, RemoteFileEntry, UploadFileResponse,
-};
+use crate::ui::types::{FileContent, FileEntry, LocalEntry, ProgressUpdate, UploadFileResponse};
 use crate::ui::validation::{normalise_vault_path, validate_file_id, validate_vault_path};
 use crate::ui::vault_paths::vault_staging_dir;
 
@@ -483,39 +481,6 @@ pub async fn prefetch_video(
     });
 
     Ok(crate::ui::video_stream::video_scheme_base_url().to_owned())
-}
-
-///
-/// Returns a manifest-linked view.  Blobs present on the remote are returned;
-/// manifest cross-referencing for orphan detection is a Phase 7 feature — all
-/// entries are returned with `is_orphaned: false` in Phase 6.5.
-#[tauri::command]
-pub async fn list_remote(
-    remote_prefix: String,
-    state: State<'_, AppState>,
-) -> Result<Vec<RemoteFileEntry>, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
-    let transport = state.cloud_transport.read().await.clone();
-    let blobs = transport
-        .list_blobs(&remote_prefix)
-        .await
-        .map_err(IpcError::from)?;
-
-    let entries = blobs
-        .into_iter()
-        .map(|blob_path| RemoteFileEntry {
-            blob_id: blob_path,
-            file_name: None,
-            vault_path: None,
-            size_bytes: 0,
-            // Manifest cross-referencing deferred to Phase 7.
-            is_orphaned: false,
-        })
-        .collect();
-
-    Ok(entries)
 }
 
 /// Check whether a local filesystem path is a directory.

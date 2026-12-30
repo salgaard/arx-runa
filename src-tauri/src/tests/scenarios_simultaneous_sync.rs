@@ -6,6 +6,7 @@
 //! and the pull that follows must bring its own files along.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -26,6 +27,7 @@ use crate::auth::ceremonies::{
     Argon2MigrationIntent, RecoverWithPhraseRequest, VaultLocation, recover_with_phrase,
     unlock_vault,
 };
+use crate::auth::staging::staging_directory;
 use crate::auth::{SessionManager, Tier};
 use crate::crypto::{KeyEncryptionKey, VaultId};
 use crate::storage::cloud::backup::blob_remote_path;
@@ -224,7 +226,7 @@ pub(super) async fn assert_synced_files(device: &VaultOnDisk, expected: BTreeMap
 }
 
 /// The upload of the files can take hours. The list that another device sends meanwhile must not be
-/// replaced, and the files that are uploaded already no longer wait on the computer.
+/// replaced, and the pull after that must keep the files that were just sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sync_of_another_device_during_an_upload_is_a_conflict_and_no_file_is_lost() {
     let (mut first, second) = create_vault_on_two_devices(Tier::One).await;
@@ -499,12 +501,15 @@ async fn test_sync_of_another_device_to_the_same_new_storage_is_a_conflict() {
     for _ in 0..2 {
         first.sync_with(&first.cloud).await.expect("sync");
     }
+    for device in [&first, &second] {
+        let sqlcipher_key = device.sqlcipher_key().await;
+        let connection = open_sqlcipher(&device.vault_db_path, &sqlcipher_key).unwrap();
+        forget_seen_manifest(&connection).unwrap();
+    }
     let new_storage = MockCloudTransport::new();
     add_file(&second, root_of(&second).await, "second.txt").await;
     second.sync_with(&new_storage).await.expect("sync");
     let after_the_sync = contents_of(&new_storage).await;
-    let connection = open_sqlcipher(&first.vault_db_path, &first.sqlcipher_key().await).unwrap();
-    forget_seen_manifest(&connection).unwrap();
     add_file(&first, root_of(&first).await, "first.txt").await;
 
     let cloud = CloudWithEvent {
@@ -541,24 +546,37 @@ async fn test_file_without_contents_stays_on_the_list_until_it_is_deleted_again(
 }
 
 /// A lock doesn't stop a pull, so it can go on when the same vault is opened again. Its list must stay then.
-/// Without a pull, the list is from one that was stopped, and must go.
+/// Without a pull, the list is from one that was stopped, and must go. So must the lists of a sync or a key
+/// change that was stopped while it sent them.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_opening_a_vault_only_removes_the_list_of_a_stopped_pull() {
+async fn test_opening_a_vault_only_removes_lists_that_nobody_uses_any_more() {
     let vault = create_vault_on_disk(Tier::One).await;
     let vault_id = vault.vault_id.to_uuid().to_string();
     let store = vault.open_store().await;
     let state = AppState::construct_default();
-    let list = pulled_database_path(&vault_staging_dir(&vault_id));
-    std::fs::create_dir_all(list.parent().unwrap()).unwrap();
-    std::fs::write(&list, b"file names").unwrap();
+    let staging_dir = vault_staging_dir(&vault_id);
+    let mut lists = vec![pulled_database_path(&staging_dir)];
+    for directory in [&staging_dir, &staging_directory().await.unwrap()] {
+        lists.push(directory.join("manifest-backup-staging.blob"));
+        lists.push(directory.join("manifest-backup-staging.read-back"));
+        // What rclone leaves when it is stopped during a download.
+        lists.push(directory.join("manifest-backup-staging.read-back.e9d9ca26.partial"));
+        lists.push(directory.join("vault-header-upload.read-back.e9d9ca26.partial"));
+    }
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    for list in &lists {
+        std::fs::write(list, b"file names").unwrap();
+    }
 
     let running_pull = state.sync_mutex.lock().await;
     prepare_opened_vault(&state, &store, &vault_id).await;
-    assert!(list.exists());
+    assert!(lists.iter().all(|list| list.exists()));
 
     drop(running_pull);
     prepare_opened_vault(&state, &store, &vault_id).await;
-    assert!(!list.exists());
+    for list in &lists {
+        assert!(!list.exists(), "{list:?}");
+    }
 }
 
 /// A cloud during whose second download of the list the user does something else.
@@ -608,6 +626,13 @@ impl<Action: Future<Output = ()> + Send + 'static> CloudTransport for CloudWithS
 
     async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
         self.cloud.move_to_trash(remote_path).await
+    }
+
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        self.cloud.look_up(remote_paths).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
@@ -734,8 +759,7 @@ async fn test_files_of_an_interrupted_upload_are_kept_by_a_pull() {
     first.cloud.inject_failure(&waiting_path, kind).await;
     let interrupted = first.sync_with(&first.cloud).await;
     assert!(
-        matches!(&interrupted, Err(SyncError::PushUploadFailed { successful_uploads, .. })
-            if successful_uploads.len() == 1),
+        matches!(&interrupted, Err(SyncError::PushUploadFailed { .. })),
         "{interrupted:?}"
     );
     add_file(&second, root_of(&second).await, "second.txt").await;
@@ -903,6 +927,13 @@ impl CloudTransport for CloudThatNeverAnswers {
 
     async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
         self.cloud.move_to_trash(remote_path).await
+    }
+
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        self.cloud.look_up(remote_paths).await
     }
 
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {

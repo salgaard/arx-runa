@@ -42,8 +42,7 @@ fn blob_name_at(remote_path: &str) -> Option<&str> {
 
 /// Notes for every backup destination that it needs these blobs.
 ///
-/// Call it before the blobs are uploaded. An upload that stops halfway has already removed
-/// some of them from the computer, and nothing else remembers that the backups need them.
+/// Call it before the blobs are uploaded, so that the backups get them wherever the sync stops.
 pub(super) async fn queue_for_backups(
     metadata_store: &SqlCipherMetadataStore,
     blob_names: &[String],

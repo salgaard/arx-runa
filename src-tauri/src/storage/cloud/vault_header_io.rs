@@ -10,6 +10,7 @@ use std::path::Path;
 
 use thiserror::Error;
 
+use super::confirmed_upload::upload_and_read_back;
 use super::vault_header::{
     Argon2ParametersJson, VaultHeader, VaultHeaderError, VaultHeaderTrustPolicy,
 };
@@ -49,7 +50,7 @@ pub enum VaultHeaderSyncError {
     Validation(#[from] VaultHeaderError),
 }
 
-/// Serialises and uploads the plaintext vault header JSON to cloud root.
+/// Serialises and uploads the plaintext vault header JSON to cloud root. Returns when the storage shows it.
 ///
 /// `key_file_blake3` and `name` are stripped before upload so the cloud never
 /// receives the key-file fingerprint (ZK correlation leak) or the human-readable
@@ -69,9 +70,7 @@ pub async fn upload_vault_header(
         return Err(VaultHeaderSyncError::StagingIo(error.to_string()));
     }
 
-    let result = cloud_transport
-        .upload_blob(&staging_path, VAULT_HEADER_BLOB_NAME)
-        .await;
+    let result = upload_and_read_back(cloud_transport, &staging_path, VAULT_HEADER_BLOB_NAME).await;
     if let Err(cleanup_error) = remove_staging_file_if_present(&staging_path).await {
         tracing::warn!(
             ?cleanup_error,
@@ -228,6 +227,8 @@ fn parameters_below_arx_defaults(parameters: &Argon2ParametersJson) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use async_trait::async_trait;
     use base64::Engine as _;
     use serde::Serialize;
@@ -324,6 +325,13 @@ mod tests {
 
         async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
             Ok(())
+        }
+
+        async fn look_up(
+            &self,
+            _: &[String],
+        ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+            Ok(HashMap::new())
         }
 
         async fn list_blobs(
@@ -710,6 +718,13 @@ mod tests {
 
         async fn move_to_trash(&self, _: &str) -> Result<(), CloudTransportError> {
             Ok(())
+        }
+
+        async fn look_up(
+            &self,
+            _: &[String],
+        ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+            Ok(HashMap::new())
         }
 
         async fn list_blobs(&self, _: &str) -> Result<Vec<String>, CloudTransportError> {

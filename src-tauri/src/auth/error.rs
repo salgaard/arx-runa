@@ -70,6 +70,10 @@ pub enum AuthenticationError {
     #[error("the cloud has newer files")]
     CloudHasNewerFiles,
 
+    /// The files of the vault are gone from its storage. Returned before anything has changed.
+    #[error("the storage of the vault was emptied")]
+    StorageEmptied,
+
     /// The storage couldn't be reached. Returned before anything has changed.
     #[error("the storage could not be reached")]
     StorageUnreachable,
@@ -143,6 +147,7 @@ impl AuthenticationError {
             Self::KeyChangeUnfinishedElsewhere => "KeyChangeUnfinishedElsewhere",
             Self::OldKeysSyncedElsewhere => "OldKeysSyncedElsewhere",
             Self::CloudHasNewerFiles => "CloudHasNewerFiles",
+            Self::StorageEmptied => "StorageEmptied",
             Self::StorageUnreachable => "StorageUnreachable",
             Self::KeyChangeUnfinished => "KeyChangeUnfinished",
             Self::SyncNeeded => "SyncNeeded",

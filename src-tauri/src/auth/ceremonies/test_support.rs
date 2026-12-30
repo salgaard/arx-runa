@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -615,6 +616,13 @@ impl CloudTransport for LocalOnlyCloudTransport {
 
     async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
         Ok(())
+    }
+
+    async fn look_up(
+        &self,
+        _: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        Ok(HashMap::new())
     }
 
     async fn list_blobs(&self, _remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {

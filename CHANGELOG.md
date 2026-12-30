@@ -34,6 +34,9 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Some JPEG photos were destroyed by the upload, although it said that it worked.
 - Recovering a vault with a new key file deleted the vault's database on the computer, if the chosen folder already had a key file.
 - Fetching a vault from the cloud could delete files on the computer that weren't synced yet.
+- A sync now makes sure that your files have arrived in the cloud before it removes its own copies from this computer. If the storage doesn't show them, the app says so and keeps them.
+- If the vault's folder was deleted, moved or renamed in the cloud, or its drive isn't connected, a sync made a new folder without your older files, and said that it worked. It now stops, and tells you how to get the folder back.
+- On storages that don't keep the time of a file, such as some WebDAV servers, a new list of files wasn't always uploaded, although the sync said that it worked.
 - Files from an interrupted sync never reached the backups. The next sync now copies what is missing.
 - If the new list of files couldn't be copied to a backup, the contents of deleted files were still removed from it. The old list there then had files that couldn't be opened.
 - "Pull latest" could run during a sync, and lose what the sync had just saved.

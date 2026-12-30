@@ -13,13 +13,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use super::key_upload::FetchedManifest;
-use super::manifest_backup::read_manifest_checksum;
+use super::manifest_backup::{MANIFEST_BACKUP_BLOB_NAME, read_manifest_checksum};
 use super::sync::{
     CloudSnapshotState, PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, read_cloud_snapshot_state,
     read_required_u64_meta,
 };
 use super::vault_header::{VaultHeader, VaultHeaderTrustPolicy};
-use super::vault_header_io::{VaultHeaderSyncError, download_vault_header};
+use super::vault_header_io::{VAULT_HEADER_BLOB_NAME, VaultHeaderSyncError, download_vault_header};
 use super::{CloudTransport, CloudTransportError};
 use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
 use crate::storage::error::StorageError;
@@ -41,6 +41,12 @@ const REPLACED_SALTS_META_KEY: &str = "replaced_argon2_salts";
 /// If the one there has old keys and is another one, a device with those keys has synced since then.
 /// It can have files that this device doesn't know. The value is missing after versions up to 0.1.10,
 /// and when the vault has just got another storage.
+///
+/// If there is a value, but neither a header nor a manifest backup in the storage, the storage was emptied. The
+/// vault's folder can be in the trash, moved or renamed, or its drive isn't connected. rclone makes a new, empty
+/// folder then, and a list there would name files that are gone. So nothing may be written until the folder is
+/// back, or until the user chooses another storage. If only one of the two is missing, the next sync sends it
+/// again.
 const LAST_SEEN_MANIFEST_META_KEY: &str = "last_seen_manifest";
 
 /// What a storage folder holds, judged by the vault header in it.
@@ -146,9 +152,8 @@ pub(crate) async fn note_fetched_copy(
     metadata_store: &SqlCipherMetadataStore,
     fetched: &FetchedManifest,
 ) {
-    if let Some(checksum) = fetched.usual_checksum() {
-        remember_seen_manifest(metadata_store, checksum).await;
-    }
+    // Empty if there is no usual one. What the database says is about the storage that it was sent to.
+    remember_seen_manifest(metadata_store, fetched.usual_checksum().unwrap_or_default()).await;
     let needs_new_keys = match fetched {
         FetchedManifest::Usual { .. } => "0",
         FetchedManifest::Next { .. } => "1",
@@ -180,7 +185,7 @@ pub(crate) async fn remember_seen_manifest(
 }
 
 /// Forgets which manifest backup this device saw last, because the vault gets another storage. That
-/// one can be an old backup, and the user has chosen it.
+/// one can be empty or an old backup, and the user has chosen it.
 ///
 /// Belongs in the transaction that changes the storage. If that fails, the protection must stay.
 pub(crate) fn forget_seen_manifest(conn: &Connection) -> Result<(), StorageError> {
@@ -313,6 +318,32 @@ async fn read_manifest_contents(
     Ok(ManifestContents::Known)
 }
 
+/// Returns the checksum of the manifest backup that this device saw last in the storage of the vault. `None`
+/// if it never saw one there.
+async fn last_seen_manifest(
+    metadata_store: &dyn MetadataStore,
+) -> Result<Option<String>, StorageError> {
+    let checksum = metadata_store.get_meta(LAST_SEEN_MANIFEST_META_KEY).await?;
+    Ok(checksum.filter(|checksum| !checksum.is_empty()))
+}
+
+/// Returns whether the vault was in its storage before, and nothing of it is there now, see
+/// [`check_folder_before_writing`]. Quicker than that, for whoever sends files but no list.
+pub(crate) async fn is_storage_emptied(
+    cloud_transport: &dyn CloudTransport,
+    metadata_store: &dyn MetadataStore,
+) -> Result<bool, SyncError> {
+    if last_seen_manifest(metadata_store).await?.is_none() {
+        return Ok(false);
+    }
+    let paths = [VAULT_HEADER_BLOB_NAME, MANIFEST_BACKUP_BLOB_NAME].map(str::to_owned);
+    let found = cloud_transport
+        .look_up(&paths)
+        .await
+        .map_err(|source| SyncError::Transport { source })?;
+    Ok(found.is_empty())
+}
+
 /// Returns whether the manifest backup in the folder is still the one that this device saw last, or
 /// if that isn't known.
 async fn is_last_seen_manifest(
@@ -320,7 +351,7 @@ async fn is_last_seen_manifest(
     staging_dir: &Path,
     metadata_store: &SqlCipherMetadataStore,
 ) -> Result<bool, SyncError> {
-    match metadata_store.get_meta(LAST_SEEN_MANIFEST_META_KEY).await? {
+    match last_seen_manifest(metadata_store).await? {
         Some(last_seen) => {
             Ok(read_manifest_checksum(cloud_transport, staging_dir).await? == last_seen)
         }
@@ -330,6 +361,9 @@ async fn is_last_seen_manifest(
 
 /// Fails if writing to the folder could overwrite another vault, or a copy of this one with keys or
 /// files that this device doesn't know, or if that can't be checked. Otherwise returns the copy there.
+///
+/// Also fails if the vault was in the storage before, and nothing of it is there now
+/// ([`SyncError::StorageEmptied`]).
 ///
 /// Call it before anything is written to the storage of the vault. Newer files with the current keys
 /// are not an error, see [`ManifestContents::Newer`]. A header that is damaged or missing is accepted,
@@ -370,6 +404,11 @@ pub(crate) async fn check_folder_before_writing(
             if !is_last_seen_manifest(cloud_transport, staging_dir, metadata_store).await? =>
         {
             Err(SyncError::OldKeysSyncedElsewhere)
+        }
+        (FolderContents::Empty, ManifestContents::Missing)
+            if last_seen_manifest(metadata_store).await?.is_some() =>
+        {
+            Err(SyncError::StorageEmptied)
         }
         _ => Ok(StoredCopy { header, manifest }),
     }

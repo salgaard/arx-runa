@@ -3,14 +3,14 @@
 use async_trait::async_trait;
 use thiserror::Error;
 
+use std::collections::HashMap;
 use std::path::Path;
 
 mod b2_versions;
 pub(crate) mod backup;
 pub(crate) mod chosen_storage;
-pub(crate) mod cloud_config;
+pub(crate) mod confirmed_upload;
 pub(crate) mod destination_session;
-mod endpoint;
 pub(crate) mod folder_check;
 pub(crate) mod key_upload;
 pub mod manifest_backup;
@@ -31,15 +31,14 @@ mod wizard;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod mock;
 pub use destination_session::{DestinationSessionPublic, DestinationType};
-pub use endpoint::CloudEndpoint;
 pub use manifest_backup::{
     MANIFEST_BACKUP_BLOB_NAME, ManifestBackupSyncError, download_manifest_backup,
     upload_manifest_backup,
 };
 pub use rclone::RcloneTransport;
 pub use sync::{
-    CloudDeletionReport, PENDING_POST_RECOVERY_PUSH_META_KEY, PullReport, PushReport, SyncConflict,
-    SyncError, delete_vault_from_cloud, pull_vault, push_vault,
+    CloudDeletionReport, PENDING_POST_RECOVERY_PUSH_META_KEY, PushReport, SyncConflict, SyncError,
+    delete_vault_from_cloud, push_vault,
 };
 pub use sync_config::SyncConfig;
 pub use vault_header_io::{
@@ -47,11 +46,9 @@ pub use vault_header_io::{
     download_vault_header, read_cloud_vault_id, upload_vault_header,
 };
 pub use wizard::{
-    DriveChoice, GoogleClient, GoogleClientError, GoogleDriveRuntimePaths, GoogleDriveSetupRequest,
-    GoogleDriveSetupResult, OAuthConfigOutcome, OAuthProvider, OAuthSetupBegun, OpenerLike,
-    S3SetupRequest, begin_oauth_setup, cancel_oauth_setup, complete_oauth_setup,
-    drive_config_after_browser, resume_oauth_with_selected_drive, setup_google_drive,
-    setup_s3_provider,
+    DriveChoice, GoogleClient, GoogleClientError, OAuthConfigOutcome, OAuthProvider,
+    OAuthSetupBegun, begin_oauth_setup, cancel_oauth_setup, complete_oauth_setup,
+    drive_config_after_browser, resume_oauth_with_selected_drive,
 };
 
 /// Errors produced by [`CloudTransport`] implementations.
@@ -65,6 +62,9 @@ pub enum CloudTransportError {
     AuthenticationFailed,
     #[error("cloud transport operation timed out")]
     Timeout,
+    /// The upload gave no error, but the storage doesn't show the file.
+    #[error("the storage doesn't show a file that was just uploaded")]
+    UploadMissing,
     /// The user's Google project may not use Google Drive yet. The text is shown to the user.
     #[error(
         "Google Drive is not turned on for your client ID yet. Open {activation_url} and click \
@@ -99,7 +99,10 @@ pub enum CloudTransportError {
 /// Cloud transport contract used by ceremonies and cloud sync components.
 #[async_trait]
 pub trait CloudTransport: Send + Sync {
-    /// Uploads a local file to a cloud-relative remote path.
+    /// Uploads a local file to a cloud-relative remote path, and replaces what is there. Always sends it, also
+    /// if the storage has a file that looks the same.
+    ///
+    /// No error doesn't mean that others can see the file: see [`confirmed_upload`].
     async fn upload_blob(
         &self,
         local_path: &Path,
@@ -167,6 +170,16 @@ pub trait CloudTransport: Send + Sync {
         Ok(None)
     }
 
+    /// Looks up files, and returns the size of each one that is there. The size is `None` if the provider
+    /// can't tell it. A file that isn't in the answer isn't in the storage.
+    ///
+    /// Always asks the provider, and never answers from memory: whoever calls this wants to know what
+    /// other devices see.
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError>;
+
     /// Lists cloud-relative remote paths under a prefix.
     async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError>;
 
@@ -186,14 +199,6 @@ pub trait CloudTransport: Send + Sync {
     /// primary one while this connection is still in use.
     fn destination_id(&self) -> Option<&str> {
         None
-    }
-
-    /// Cleans up session-scoped artifacts (e.g., rclone.conf temp files).
-    ///
-    /// Called on session lock or timeout to remove sensitive files from disk.
-    /// Implementations must be idempotent (file not found is not an error).
-    async fn cleanup_session_artifacts(&self) -> Result<(), CloudTransportError> {
-        Ok(())
     }
 
     /// Creates the storage container (bucket/folder) if it does not already exist.

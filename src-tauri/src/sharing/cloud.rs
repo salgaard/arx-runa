@@ -22,6 +22,7 @@ use crate::sharing::store::{FileShareSnapshot, ReceivedShare, ShareRecord, Shari
 use crate::sharing::types::ContactId;
 use crate::storage::CloudTransport;
 use crate::storage::cloud::destination_session::TemporaryRcloneConfig;
+use crate::storage::cloud::folder_check::is_storage_emptied;
 use crate::storage::cloud::{CloudTransportError, RcloneTransport};
 use crate::storage::metadata_store::MetadataStore;
 use crate::storage::pipeline::{decrypt_epoch_file_to_memory, decrypt_file_to_memory};
@@ -60,6 +61,9 @@ pub(crate) struct CreateShareRequest {
 /// Re-encrypting (rather than copying vault blobs) is what preserves zero-knowledge: the
 /// recipient only ever receives a key scoped to this single file, never a vault epoch-blob
 /// key that could decrypt unrelated files sharing the same physical blob.
+///
+/// # Errors
+/// [`SharingError::StorageEmptied`] if the vault was in its storage before, and nothing of it is there now.
 pub(crate) async fn create_share(
     request: CreateShareRequest,
     metadata_store: &dyn MetadataStore,
@@ -75,6 +79,14 @@ pub(crate) async fn create_share(
         now_unix_seconds,
     } = request;
     let file_id_str = file_id.hyphenated().to_string();
+
+    // The user is told then to delete the new folder that rclone makes. The share would go with it.
+    let is_emptied = is_storage_emptied(cloud, metadata_store)
+        .await
+        .map_err(|error| SharingError::CloudOperation(error.to_string()))?;
+    if is_emptied {
+        return Err(SharingError::StorageEmptied);
+    }
 
     let active_shares = sharing_store
         .list_active_shares_by_file(&file_id_str)

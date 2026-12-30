@@ -4,6 +4,7 @@
 //! change, the files on disk must still open with the old or the new password.
 
 use async_trait::async_trait;
+use std::collections::HashMap;
 
 use crate::auth::UnlockMethods;
 use crate::auth::ceremonies::test_support::*;
@@ -13,15 +14,22 @@ use crate::auth::{
     RecoverWithPhraseRequest, RotateKeyFileRequest, SessionManager, SetupRecoveryRequest, Tier,
     VaultLocation, change_password, recover_with_phrase, rotate_key_file, setup_recovery,
 };
-use crate::storage::cloud::mock::{CloudTransportErrorKind, OLD_LISTS};
+use crate::storage::cloud::mock::{CloudTransportErrorKind, MockCloudTransport, OLD_LISTS};
 use crate::storage::cloud::vault_header::VaultHeader;
 use crate::storage::cloud::{
     CloudTransport, CloudTransportError, MANIFEST_BACKUP_BLOB_NAME, VAULT_HEADER_BLOB_NAME,
 };
 
-/// Storage that can be reached and is empty, but where every upload fails.
+/// A storage that can be read, but where every upload fails because it is full.
 #[derive(Debug)]
-pub(super) struct FullCloud;
+pub(super) struct FullCloud(MockCloudTransport);
+
+impl FullCloud {
+    /// Has what `cloud` has.
+    pub(super) fn of(cloud: &MockCloudTransport) -> Self {
+        Self(cloud.clone())
+    }
+}
 
 #[async_trait]
 impl CloudTransport for FullCloud {
@@ -35,22 +43,29 @@ impl CloudTransport for FullCloud {
 
     async fn download_blob(
         &self,
-        _remote_path: &str,
-        _local_path: &std::path::Path,
+        remote_path: &str,
+        local_path: &std::path::Path,
     ) -> Result<(), CloudTransportError> {
-        Err(CloudTransportError::NotFound)
+        self.0.download_blob(remote_path, local_path).await
     }
 
-    async fn delete_for_good(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
-        Ok(())
+    async fn delete_for_good(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.0.delete_for_good(remote_path).await
     }
 
-    async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
-        Ok(())
+    async fn move_to_trash(&self, remote_path: &str) -> Result<(), CloudTransportError> {
+        self.0.move_to_trash(remote_path).await
     }
 
-    async fn list_blobs(&self, _remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
-        Ok(Vec::new())
+    async fn look_up(
+        &self,
+        remote_paths: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        self.0.look_up(remote_paths).await
+    }
+
+    async fn list_blobs(&self, remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
+        self.0.list_blobs(remote_prefix).await
     }
 }
 
@@ -180,7 +195,7 @@ async fn leave_files_like_older_versions(vault: &VaultOnDisk, old_header: &Vault
 async fn test_change_password_with_failed_upload_vault_opens_with_new_password() {
     let vault = create_vault_on_disk(Tier::One).await;
 
-    let result = change_test_password(&vault, &FullCloud, None).await;
+    let result = change_test_password(&vault, &FullCloud::of(&vault.cloud), None).await;
     vault.session.lock().await;
 
     vault
@@ -344,7 +359,8 @@ async fn test_change_password_is_refused_once_the_vault_is_locking() {
 async fn test_rotate_key_file_with_failed_upload_vault_opens_with_new_key_file() {
     let vault = create_vault_on_disk(Tier::Two).await;
 
-    let (new_key_file_path, result) = rotate_test_key_file(&vault, &FullCloud).await;
+    let (new_key_file_path, result) =
+        rotate_test_key_file(&vault, &FullCloud::of(&vault.cloud)).await;
     vault.session.lock().await;
 
     vault
@@ -558,7 +574,9 @@ async fn test_change_password_with_a_header_that_does_not_fit_keeps_the_waiting_
     undo_the_last_step(&vault, &old_header).await;
 
     // The header in the cloud would stop the change earlier, so use storage without one.
-    let result = change_test_password(&vault, &FullCloud, None).await;
+    let deletion = vault.cloud.delete_for_good(VAULT_HEADER_BLOB_NAME).await;
+    deletion.expect("the header must be deleted");
+    let result = change_test_password(&vault, &FullCloud::of(&vault.cloud), None).await;
     vault.session.lock().await;
 
     assert!(matches!(
@@ -684,7 +702,7 @@ async fn test_nothing_that_the_old_password_opens_is_left_after_a_recovery() {
 async fn test_setup_recovery_after_a_failed_upload_asks_for_a_sync_and_changes_nothing() {
     let vault = create_vault_on_disk(Tier::One).await;
     let header_in_cloud = vault_header_in(&vault.cloud).await;
-    change_test_password(&vault, &FullCloud, None)
+    change_test_password(&vault, &FullCloud::of(&vault.cloud), None)
         .await
         .expect("the change must count although the upload fails");
 

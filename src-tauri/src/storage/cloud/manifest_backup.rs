@@ -13,6 +13,7 @@ use chacha20poly1305::{
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use super::confirmed_upload::upload_and_read_back;
 use super::{CloudTransport, CloudTransportError};
 use crate::crypto::SqlcipherKey;
 use crate::crypto::VaultId;
@@ -115,7 +116,7 @@ pub(crate) fn decrypt_manifest_backup(
 }
 
 /// Exports, encrypts, and uploads a manifest backup to the canonical cloud path. Returns the checksum
-/// of what was uploaded.
+/// of what was uploaded, once the storage shows it.
 pub async fn upload_manifest_backup(
     vault_db_path: &Path,
     sqlcipher_key: &SqlcipherKey,
@@ -183,9 +184,8 @@ pub(super) async fn upload_manifest_to(
         .await
         .map_err(|error| ManifestBackupSyncError::StagingIo(error.to_string()))?;
 
-    if let Err(error) = cloud_transport
-        .upload_blob(&upload_staging_path, remote_path)
-        .await
+    if let Err(error) =
+        upload_and_read_back(cloud_transport, &upload_staging_path, remote_path).await
     {
         let _ = remove_file_if_present(&upload_staging_path).await;
         return Err(ManifestBackupSyncError::Transport(error));
@@ -448,6 +448,8 @@ async fn remove_file_if_present(path: &Path) -> Result<(), std::io::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use tempfile::tempdir;
     use uuid::Uuid;
 
@@ -1043,6 +1045,13 @@ mod tests {
 
         async fn move_to_trash(&self, _remote_path: &str) -> Result<(), CloudTransportError> {
             Ok(())
+        }
+
+        async fn look_up(
+            &self,
+            _: &[String],
+        ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+            Ok(HashMap::new())
         }
 
         async fn list_blobs(

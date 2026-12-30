@@ -164,6 +164,15 @@ impl CloudTransport for NoOpCloudTransport {
         ))
     }
 
+    async fn look_up(
+        &self,
+        _: &[String],
+    ) -> Result<HashMap<String, Option<u64>>, CloudTransportError> {
+        Err(CloudTransportError::Other(
+            "cloud transport not configured".into(),
+        ))
+    }
+
     /// Not wired in Phase 6.1.
     async fn list_blobs(&self, _remote_prefix: &str) -> Result<Vec<String>, CloudTransportError> {
         Err(CloudTransportError::Other(

@@ -17,14 +17,13 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 use super::folder_check::{
-    FolderContents, ManifestContents, StoredCopy, check_folder_before_writing, replaced_salts,
+    ManifestContents, StoredCopy, check_folder_before_writing, replaced_salts,
 };
 use super::manifest_backup::{
     MANIFEST_BACKUP_BLOB_NAME, ManifestBackupSyncError, checksum_of, download_encrypted_manifest,
     download_manifest_backup, open_encrypted_manifest, refuse_existing_database,
     upload_manifest_backup, upload_manifest_to,
 };
-use super::old_versions::remove_old_lists;
 use super::sync::{PENDING_POST_RECOVERY_PUSH_META_KEY, SyncError, conflict_with};
 use super::vault_header::VaultHeader;
 use super::vault_header_io::upload_vault_header;
@@ -304,35 +303,14 @@ impl VaultToSend<'_> {
         self.send_header(cloud_transport).await
     }
 
-    /// Like [`Self::replace_keys`], for a backup or a folder that the vault is moved to.
-    ///
-    /// Nobody adds files to such a folder on their own, so it isn't checked again.
+    /// Like [`Self::replace_keys`], for a backup. Nobody adds files to it on their own, so it isn't checked
+    /// again.
     pub(crate) async fn replace_keys_in_backup(
         &self,
         backup_transport: &dyn CloudTransport,
     ) -> Result<(), SyncError> {
         self.send_next_manifest(backup_transport).await?;
         self.send_header(backup_transport).await
-    }
-
-    /// Sends the manifest and the header to a folder that the vault is moved to, which has
-    /// `folder_contents`.
-    pub(crate) async fn send_to_new_folder(
-        &self,
-        cloud_transport: &dyn CloudTransport,
-        folder_contents: FolderContents,
-        metadata_store: &SqlCipherMetadataStore,
-    ) -> Result<(), SyncError> {
-        if folder_contents == FolderContents::ReplacedKeys {
-            self.replace_keys_in_backup(cloud_transport).await?;
-        }
-        self.send_manifest(cloud_transport)
-            .await
-            .map_err(|source| SyncError::PushManifestBackupFailed { source })?;
-        self.send_header(cloud_transport).await?;
-        remove_next_manifests(cloud_transport, self.vault_header, metadata_store).await;
-        remove_old_lists(cloud_transport).await;
-        Ok(())
     }
 }
 
