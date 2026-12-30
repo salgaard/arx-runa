@@ -636,17 +636,19 @@ async fn pull(vault: &VaultOnDisk) -> Result<Vec<String>, ManifestBackupSyncErro
         &stored_copy,
         &vault.cloud,
         &staging_dir,
-        &manifest_key.with_exposed(|bytes| *bytes),
+        &crate::crypto::ManifestKey::from_slice(&manifest_key.with_exposed(|bytes| *bytes)),
         &vault.vault_id,
         &header.argon2_salt,
         &pulled_path,
         &sqlcipher_key,
     )
     .await?;
-    let pulled =
-        SqlCipherMetadataStore::open(&pulled_path, &sqlcipher_key.with_exposed(|bytes| *bytes))
-            .await
-            .expect("the pulled database must open");
+    let pulled = SqlCipherMetadataStore::open_with_bytes(
+        &pulled_path,
+        &sqlcipher_key.with_exposed(|bytes| *bytes),
+    )
+    .await
+    .expect("the pulled database must open");
     let blobs = pulled.list_sync_chunks().await.expect("the list");
     Ok(blobs.into_iter().map(|blob| blob.blob_name).collect())
 }

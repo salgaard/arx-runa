@@ -46,8 +46,11 @@ async fn validate_reveal_path(
 
     let canonical = strip_unc_prefix(canonical);
 
-    let allowed = state.allowed_reveal_paths.lock().await;
-    let permitted = canonical.starts_with(&app_data) || allowed.contains(&canonical);
+    let was_saved_or_shared = match state.session_manager.vault() {
+        Ok(vault) => vault.run(async |vault| vault.may_show(&canonical)).await?,
+        Err(_) => false,
+    };
+    let permitted = canonical.starts_with(&app_data) || was_saved_or_shared;
     if !permitted {
         tracing::warn!(path = %canonical.display(), "reveal path outside allowed set");
         return Err(IpcError::InvalidInput(

@@ -19,8 +19,6 @@ use crate::storage::{DestinationType, RcloneTransport};
 use crate::tests::bundled_rclone::bundled_rclone;
 use crate::tests::imitated_onedrive::ImitatedOneDrive;
 use crate::ui::AppState;
-use crate::ui::auth_commands::try_build_and_swap_rclone_transport;
-use crate::ui::commands_common::prepare_opened_vault;
 use crate::ui::vault_paths::vault_staging_dir;
 
 /// Returns the files of the app that have `secret` in them: in its own folders, and in those that it makes in
@@ -97,7 +95,7 @@ async fn test_pause_that_a_cloud_asks_for_is_told_with_the_name_of_the_storage()
 async fn connector_of(session: &SessionManager) -> Connector {
     Connector {
         rclone_binary_path: bundled_rclone(),
-        connections: session.connections().await.unwrap(),
+        connections: session.connections(),
     }
 }
 
@@ -114,9 +112,14 @@ async fn test_login_of_an_open_vault_is_not_on_the_disk() {
     let session = std::mem::replace(&mut vault.session, test_session_manager());
     state.session_manager = Arc::new(session);
 
-    try_build_and_swap_rclone_transport(&state, &store).await;
+    let vault = state.session_manager.vault().unwrap();
+    vault
+        .finish(async |vault| vault.connect_primary_storage().await)
+        .await
+        .unwrap();
+    drop(store);
 
-    let connected = state.cloud_transport.read().await.clone();
+    let connected = state.session_manager.storage();
     let found = files_with(&secret);
     state.session_manager.lock().await;
     assert_eq!(
@@ -144,11 +147,12 @@ async fn test_opening_a_vault_removes_logins_that_an_older_version_has_left() {
     let other_file = staging_dir.join("other.txt");
     std::fs::write(&other_file, "").unwrap();
 
-    let store = vault.open_store().await;
-    prepare_opened_vault(&AppState::construct_default(), &store, &vault_id).await;
+    vault.session.lock().await;
+    let session = vault.unlock(TEST_PASSWORD, None).await.unwrap();
 
     assert!(logins.iter().all(|name| !staging_dir.join(name).exists()));
     assert!(other_file.exists());
+    session.lock().await;
 }
 
 /// Syncs a vault with the real rclone, and looks for the login all the time.

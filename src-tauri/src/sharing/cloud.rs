@@ -1,8 +1,8 @@
 //! Cloud-layer operations for creating and fetching file shares.
 //!
-//! This module implements the outgoing-share creation ceremony (`create_share`)
+//! This module implements the outgoing-share creation ceremony (`prepare_share`)
 //! and the incoming-share fetch ceremony (`fetch_received_share_to_local`).
-//! `create_share` performs HPKE encryption via [`create_share_package`] to
+//! `prepare_share` performs HPKE encryption via [`create_share_package`] to
 //! seal the file key for the recipient. Chunk blob data itself is never
 //! decrypted — it is copied and uploaded opaquely.
 
@@ -27,20 +27,53 @@ use crate::storage::cloud::deletions::Deletions;
 use crate::storage::cloud::folder_check::is_storage_emptied;
 use crate::storage::cloud::{CloudTransportError, RcloneTransport};
 use crate::storage::metadata_store::MetadataStore;
-use crate::storage::pipeline::LARGEST_BLOB_BYTES;
-use crate::storage::pipeline::{decrypt_epoch_file_to_memory, decrypt_file_to_memory};
-use crate::storage::staging::ensure_staging_directory;
+use crate::storage::pipeline::{LARGEST_BLOB_BYTES, Progress};
+use crate::storage::staging::temporary_file;
 use crate::storage::types::{ChunkRecord, NodeType};
+use crate::storage::vault_ops::download_file_to_memory;
 
-/// Output of a successful [`create_share`] call.
-pub(crate) struct CreateShareOutput {
-    /// The share identifier assigned to the new share row.
-    pub share_id: String,
+/// A share that is ready in the cloud, but not in the vault yet.
+pub(crate) struct NewShare {
+    record: ShareRecord,
+    /// Only for the first share of a file, with the key that isn't wrapped yet.
+    new_snapshot: Option<(FileShareSnapshot, FileKey)>,
     /// HPKE-sealed share package wire bytes to deliver to the recipient.
     pub wire_bytes: Vec<u8>,
 }
 
-/// Data parameters for a [`create_share`] call.
+impl NewShare {
+    /// The share identifier assigned to the new share row.
+    pub(crate) fn share_id(&self) -> &str {
+        &self.record.share_id
+    }
+
+    /// Notes the share in the vault, with the key that the vault has now: it can be a new one since the share was
+    /// prepared.
+    pub(crate) async fn save(
+        self,
+        sharing_store: &dyn SharingStore,
+        key_encryption_key: &KeyEncryptionKey,
+    ) -> Result<(), SharingError> {
+        let new_snapshot = match self.new_snapshot {
+            Some((mut snapshot, share_file_key)) => {
+                let share_file_id = Uuid::parse_str(&snapshot.share_file_id).map_err(|_| {
+                    SharingError::Backend("snapshot share_file_id is not a UUID".to_owned())
+                })?;
+                let share_file_id = FileId::from_uuid(share_file_id);
+                let wrapped = wrap_file_key(&share_file_key, &share_file_id, key_encryption_key)
+                    .map_err(|_| SharingError::Backend("share file key wrap failed".to_owned()))?;
+                snapshot.share_file_key_wrapped = *wrapped.as_bytes();
+                Some(snapshot)
+            }
+            None => None,
+        };
+        sharing_store
+            .insert_share(&self.record, new_snapshot.as_ref())
+            .await
+    }
+}
+
+/// Data parameters for a [`prepare_share`] call.
 pub(crate) struct CreateShareRequest {
     /// The file to share.
     pub file_id: Uuid,
@@ -51,15 +84,17 @@ pub(crate) struct CreateShareRequest {
     /// Current time as Unix seconds (used for `created_at`).
     pub now_unix_seconds: i64,
 }
-/// Creates an outgoing file share for a single recipient.
+
+/// Prepares an outgoing file share for a single recipient: everything in the cloud, and the package. Nothing is in
+/// the vault before [`NewShare::save`]. If a lock comes in between, encrypted parts and a login are left in the cloud,
+/// and nobody has the package that opens them.
 ///
 /// If an active share already exists for this file, the existing `file_share_id` and its
 /// re-encryption snapshot (key, share `file_id`, blob names) are reused and only the
 /// per-recipient package is generated. Otherwise the file is decrypted from the vault —
 /// regardless of whether it is stored standalone or packed into a cross-file epoch blob —
 /// re-encrypted under a fresh share file key and a fresh share `file_id` into standalone
-/// per-chunk blobs at `shared/<file_share_id>/<uuid>.blob`, and the snapshot plus a new
-/// `ShareRecord` row are persisted.
+/// per-chunk blobs at `shared/<file_share_id>/<uuid>.blob`.
 ///
 /// Re-encrypting (rather than copying vault blobs) is what preserves zero-knowledge: the
 /// recipient only ever receives a key scoped to this single file, never a vault epoch-blob
@@ -67,14 +102,15 @@ pub(crate) struct CreateShareRequest {
 ///
 /// # Errors
 /// [`SharingError::StorageEmptied`] if the vault was in its storage before, and nothing of it is there now.
-pub(crate) async fn create_share(
+pub(crate) async fn prepare_share(
     request: CreateShareRequest,
     metadata_store: &dyn MetadataStore,
     sharing_store: &dyn SharingStore,
     cloud: &dyn CloudTransport,
     key_encryption_key: &KeyEncryptionKey,
     staging_directory: &Path,
-) -> Result<CreateShareOutput, SharingError> {
+    progress: Progress<'_>,
+) -> Result<NewShare, SharingError> {
     let CreateShareRequest {
         file_id,
         contact_id,
@@ -95,14 +131,18 @@ pub(crate) async fn create_share(
         .list_active_shares_by_file(&file_id_str)
         .await?;
 
-    let (file_share_id, snapshot, share_file_key) = if let Some(first) = active_shares.first() {
-        let file_share_id = first.file_share_id.clone();
-        let snapshot = sharing_store
-            .get_file_share(&file_share_id)
-            .await?
-            .ok_or_else(|| {
-                SharingError::Backend("active share has no file_shares snapshot".to_owned())
-            })?;
+    // A share whose revocation was stopped is still active, but has no snapshot any more.
+    let mut usable_snapshot = None;
+    for share in &active_shares {
+        usable_snapshot = sharing_store.get_file_share(&share.file_share_id).await?;
+        if usable_snapshot.is_some() {
+            break;
+        }
+    }
+
+    let is_first = usable_snapshot.is_none();
+    let (file_share_id, snapshot, share_file_key) = if let Some(snapshot) = usable_snapshot {
+        let file_share_id = snapshot.file_share_id.clone();
         let share_file_uuid = Uuid::parse_str(&snapshot.share_file_id).map_err(|_| {
             SharingError::Backend("snapshot share_file_id is not a UUID".to_owned())
         })?;
@@ -123,9 +163,9 @@ pub(crate) async fn create_share(
             cloud,
             key_encryption_key,
             staging_directory,
+            progress,
         )
         .await?;
-        sharing_store.insert_file_share(&snapshot).await?;
         (file_share_id, snapshot, share_file_key)
     };
 
@@ -182,7 +222,7 @@ pub(crate) async fn create_share(
     let share_id = Uuid::new_v4().hyphenated().to_string();
 
     let share_record = ShareRecord {
-        share_id: share_id.clone(),
+        share_id,
         file_id: file_id_str,
         contact_id,
         file_share_id: file_share_id.clone(),
@@ -196,10 +236,9 @@ pub(crate) async fn create_share(
         receipt_received_at: None,
     };
 
-    sharing_store.insert_share(&share_record).await?;
-
-    Ok(CreateShareOutput {
-        share_id,
+    Ok(NewShare {
+        record: share_record,
+        new_snapshot: is_first.then_some((snapshot, share_file_key)),
         wire_bytes: wire,
     })
 }
@@ -220,6 +259,7 @@ async fn build_new_file_share(
     cloud: &dyn CloudTransport,
     key_encryption_key: &KeyEncryptionKey,
     staging_directory: &Path,
+    progress: Progress<'_>,
 ) -> Result<(FileShareSnapshot, FileKey), SharingError> {
     let node = metadata_store
         .get_node(file_id)
@@ -229,14 +269,10 @@ async fn build_new_file_share(
         return Err(SharingError::Backend("node is not a file".to_owned()));
     }
 
-    let mut chunks = metadata_store
+    let chunks = metadata_store
         .get_chunks(file_id)
         .await
         .map_err(|e| SharingError::Backend(e.to_string()))?;
-    chunks.sort_by_key(|chunk| chunk.chunk_index);
-    if chunks.is_empty() {
-        return Err(SharingError::Backend("file has no chunks".to_owned()));
-    }
 
     let chunk_size_text = metadata_store
         .get_meta("chunk_size_bytes")
@@ -249,49 +285,29 @@ async fn build_new_file_share(
 
     ensure_vault_blobs_local(&chunks, cloud, staging_directory).await?;
 
-    let plaintext = if chunks[0].epoch_blob_id.is_some() {
-        decrypt_epoch_file_to_memory(
-            &chunks[0],
-            key_encryption_key,
-            staging_directory,
-            metadata_store,
-            None,
-        )
-        .await
-        .map_err(|e| SharingError::Backend(e.to_string()))?
-    } else {
-        let wrapped = node
-            .file_key_wrapped
-            .ok_or_else(|| SharingError::Backend("file node has no wrapped key".to_owned()))?;
-        let file_key = unwrap_file_key(
-            &WrappedFileKey::new(wrapped),
-            &FileId::from_uuid(file_id),
-            key_encryption_key,
-        )
-        .map_err(|_| SharingError::Backend("file key unwrap failed".to_owned()))?;
-        decrypt_file_to_memory(
-            file_id,
-            &file_key,
-            node.size_bytes,
-            &chunks,
-            staging_directory,
-            metadata_store,
-            None,
-        )
-        .await
-        .map_err(|e| SharingError::Backend(e.to_string()))?
-    };
+    let plaintext = download_file_to_memory(
+        file_id,
+        metadata_store,
+        key_encryption_key,
+        staging_directory,
+        progress,
+    )
+    .await
+    .map_err(|e| SharingError::Backend(e.to_string()))?;
+
+    if plaintext.is_empty() {
+        // The receiver couldn't open it.
+        return Err(SharingError::Backend(
+            "an empty file can't be shared".to_owned(),
+        ));
+    }
 
     let file_size = plaintext.len() as u64;
     let share_file_key = generate_file_key();
     let share_file_uuid = Uuid::new_v4();
     let share_file_id = FileId::from_uuid(share_file_uuid);
     let chunk_size_usize = chunk_size as usize;
-    let chunk_count = if plaintext.is_empty() {
-        1
-    } else {
-        plaintext.len().div_ceil(chunk_size_usize)
-    };
+    let chunk_count = plaintext.len().div_ceil(chunk_size_usize);
 
     let mut chunk_uuids: Vec<String> = Vec::with_capacity(chunk_count);
     let mut uploaded_remote_paths: Vec<String> = Vec::new();
@@ -311,7 +327,9 @@ async fn build_new_file_share(
         .map_err(|e| SharingError::Backend(e.to_string()))?;
 
         let blob_name = Uuid::new_v4().hyphenated().to_string();
-        let local_path = staging_directory.join(format!("shared-copy-{}.blob", blob_name));
+        let local_path = temporary_file(staging_directory, "shared-copy")
+            .await
+            .map_err(|error| SharingError::FileSystem(error.to_string()))?;
         let remote_path = format!("shared/{}/{}.blob", file_share_id, blob_name);
 
         if let Err(error) = tokio::fs::write(&local_path, &blob).await {
@@ -413,7 +431,7 @@ pub(crate) fn connect_to_sender(
 /// Fetches the encrypted chunk blobs of a received share into the local
 /// staging directory so the caller can decrypt them for preview or export.
 ///
-/// Blobs are stored in the staging directory as `<blob_name>.blob`.
+/// Blobs are stored in `folder_for_blobs` as `<blob_name>.blob`.
 /// The function does not decrypt the data: [`crate::sharing::ReceivedFiles`] does that.
 ///
 /// `blob_length` is the size that every chunk must have. The sender's cloud can hold anything, so a larger one
@@ -425,12 +443,12 @@ pub(crate) async fn fetch_received_share_to_local(
     share: &ReceivedShare,
     blob_length: u64,
     cloud: &dyn CloudTransport,
-    staging_directory: &Path,
+    folder_for_blobs: &Path,
     connector: Option<&Connector>,
 ) -> Result<Vec<PathBuf>, SharingError> {
-    ensure_staging_directory(staging_directory)
+    tokio::fs::create_dir_all(folder_for_blobs)
         .await
-        .map_err(|e| SharingError::CloudOperation(format!("staging directory: {e}")))?;
+        .map_err(|error| SharingError::FileSystem(error.to_string()))?;
 
     let endpoint = &share.cloud_endpoint;
     let text_field = |name: &str| endpoint.get(name).and_then(|value| value.as_str());
@@ -462,7 +480,7 @@ pub(crate) async fn fetch_received_share_to_local(
 
     let mut local_paths: Vec<PathBuf> = Vec::new();
     for (index, blob_name) in share.blob_names().iter().enumerate() {
-        let local_path = staging_directory.join(format!("{blob_name}.blob"));
+        let local_path = folder_for_blobs.join(format!("{blob_name}.blob"));
         local_paths.push(local_path.clone());
         let remote_path = format!("{folder}{blob_name}.blob");
         let fetched = cloud

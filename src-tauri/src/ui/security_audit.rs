@@ -654,13 +654,13 @@ mod security_audit {
     /// Persisting the service-account JSON to the DB is not enough: the live
     /// `RcloneTransport` keeps `sharing_config = None` until it is rebuilt, so GDrive
     /// sharing silently fails until the next lock/unlock. The command must call
-    /// `try_build_and_swap_rclone_transport` so the credential takes effect immediately.
+    /// `connect_primary_storage` so the credential takes effect immediately.
     #[test]
     fn test_set_gdrive_service_account_rebuilds_transport() {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let sharing_commands = Path::new(manifest_dir).join("src/ui/sharing_commands.rs");
         let fn_marker = "fn set_gdrive_service_account";
-        let rebuild_marker = "try_build_and_swap_rclone_transport";
+        let rebuild_marker = "connect_primary_storage";
 
         let content = fs::read_to_string(&sharing_commands)
             .unwrap_or_else(|e| panic!("Failed to read {}: {e}", sharing_commands.display()));

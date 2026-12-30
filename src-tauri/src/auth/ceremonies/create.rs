@@ -14,7 +14,7 @@ use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::derive_master_key_into;
 use crate::auth::session::{SessionKeys, SessionManager};
 use crate::auth::staging;
-use crate::crypto::{FileId, SqlcipherKey, VaultId};
+use crate::crypto::{FileId, VaultId};
 use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::destination_session::insert_destination_session;
 use crate::storage::cloud::vault_header::VaultHeader;
@@ -161,7 +161,7 @@ pub async fn create_vault(
         }
     };
 
-    let sqlcipher_key = SqlcipherKey::from_slice(session_keys.sqlcipher_key.expose());
+    let sqlcipher_key = session_keys.sqlcipher_key.share();
     let vault_db_path_owned = request.vault_db_path.clone();
     let vault_id_uuid = vault_id.to_uuid();
     let chunk_size_bytes = request.chunk_size_bytes;
@@ -190,12 +190,10 @@ pub async fn create_vault(
     // Doing this inside the ceremony (before finalize_session_install) ensures the
     // session only becomes Active if the destination row is already committed.
     if let Some(ref dest) = request.primary_destination {
-        let dest_db = SqlCipherMetadataStore::open(
-            &request.vault_db_path,
-            session_keys.sqlcipher_key.expose(),
-        )
-        .await
-        .map_err(|_| AuthenticationError::VaultHeaderInvalid);
+        let dest_db =
+            SqlCipherMetadataStore::open(&request.vault_db_path, &session_keys.sqlcipher_key)
+                .await
+                .map_err(|_| AuthenticationError::VaultHeaderInvalid);
         match dest_db {
             Ok(db) => {
                 let insert_result = insert_destination_session(&db, dest).await;
@@ -798,9 +796,12 @@ mod tests {
             .with_sqlcipher_key(|k| *k)
             .await
             .expect("session must be active to read sqlcipher key");
-        let db = crate::storage::SqlCipherMetadataStore::open(&vault_db_path, &sqlcipher_key)
-            .await
-            .expect("vault DB must be openable after ceremony");
+        let db = crate::storage::SqlCipherMetadataStore::open(
+            &vault_db_path,
+            &crate::crypto::SqlcipherKey::from_slice(&sqlcipher_key),
+        )
+        .await
+        .expect("vault DB must be openable after ceremony");
         let destinations =
             crate::storage::cloud::destination_session::list_destination_sessions(&db)
                 .await

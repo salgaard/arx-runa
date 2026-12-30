@@ -8,7 +8,7 @@ use serde::Deserialize;
 pub struct IpcError {
     /// Machine-readable discriminator: `"vaultLocked"`, `"authenticationFailed"`,
     /// `"notFound"`, `"alreadyExists"`, `"cloudError"`, `"invalidInput"`,
-    /// `"internalError"`, `"pendingFlush"`, `"syncConflict"`,
+    /// `"internalError"`, `"syncConflict"`,
     /// `"sharingNotSupported"`, `"dataDesync"`.
     pub kind: String,
     /// User-safe, displayable message (no paths, keys, or internals).

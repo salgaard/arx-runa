@@ -67,6 +67,13 @@ impl<'a> DestinationFile<'a> {
     }
 }
 
+/// Saves the whole contents of a file as `destination`.
+pub(crate) async fn save_contents(destination: &Path, contents: &[u8]) -> Result<(), StorageError> {
+    let mut file = DestinationFile::create(destination).await?;
+    file.write(contents).await?;
+    file.finish().await
+}
+
 /// Returns a new name in the folder of `destination`.
 fn random_path_next_to(destination: &Path) -> PathBuf {
     let name = format!(".arx-runa-decrypt-{}.tmp", Uuid::new_v4().hyphenated());

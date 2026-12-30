@@ -19,6 +19,7 @@ pub(crate) mod login;
 pub mod manifest_backup;
 pub(crate) mod missing_files;
 mod movement;
+pub(crate) mod no_storage;
 pub(crate) mod old_versions;
 pub(crate) mod pause;
 pub(crate) mod pull;
@@ -195,7 +196,7 @@ pub trait CloudTransport: Send + Sync {
 
     /// Returns `true` when this transport is backed by a real cloud backend.
     ///
-    /// The default implementation returns `true`. `NoOpCloudTransport` overrides
+    /// The default implementation returns `true`. `NoStorage` overrides
     /// this to return `false` so callers can skip cloud operations that are
     /// meaningless for local-only vaults without attempting a round-trip that
     /// will always fail.

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::auth::types::user::{AuthUser, AuthUserStore};
 use crate::crypto::SqlcipherKey;
+use crate::memory::{Marker, MemoryLockError};
 use crate::storage::error::StorageError;
 use crate::storage::list_history::{ListHistory, add_sync, read_list_history};
 use crate::storage::metadata_store::MetadataStore;
@@ -45,8 +46,16 @@ pub(crate) struct SnapshotState {
 /// Production metadata store backed by a SQLCipher manifest database.
 #[derive(Debug)]
 pub struct SqlCipherMetadataStore {
-    /// Shared connection guarded for serialized SQL access.
-    conn: Arc<Mutex<Connection>>,
+    database: Arc<OpenDatabase>,
+}
+
+/// The connection, which the threads that work with it share.
+#[derive(Debug)]
+struct OpenDatabase {
+    /// Guarded for serialized SQL access.
+    connection: Mutex<Connection>,
+    /// After the connection, so that it is closed when a lock goes on.
+    marker: OnceLock<Marker>,
 }
 
 /// Raw destination-session row shape returned by SQLCipher helper methods.
@@ -63,10 +72,25 @@ pub(crate) struct DestinationSessionRow {
 }
 
 impl SqlCipherMetadataStore {
+    fn new(connection: Connection) -> Self {
+        Self {
+            database: Arc::new(OpenDatabase {
+                connection: Mutex::new(connection),
+                marker: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Lets the lock of a vault wait until the database is closed. A query runs on another thread, and goes on when the
+    /// work that waits for it is stopped.
+    pub(crate) fn hold_back_lock(&self, marker: Marker) {
+        let _ = self.database.marker.set(marker);
+    }
+
     /// Opens an existing SQLCipher metadata store.
-    pub async fn open(path: &Path, sqlcipher_key: &[u8; 32]) -> Result<Self, StorageError> {
+    pub async fn open(path: &Path, sqlcipher_key: &SqlcipherKey) -> Result<Self, StorageError> {
         let path = path.to_path_buf();
-        let sqlcipher_key = SqlcipherKey::from_slice(sqlcipher_key);
+        let sqlcipher_key = sqlcipher_key.share();
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection, StorageError> {
             let conn = open_keyed_connection(&path, &sqlcipher_key)?;
             apply_epoch_v2_migration(&conn)?;
@@ -88,9 +112,15 @@ impl SqlCipherMetadataStore {
         .await
         .map_err(|error| StorageError::Database(error.to_string()))??;
 
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        Ok(Self::new(conn))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_with_bytes(
+        path: &Path,
+        sqlcipher_key: &[u8; 32],
+    ) -> Result<Self, StorageError> {
+        Self::open(path, &SqlcipherKey::from_bytes(*sqlcipher_key)).await
     }
 
     /// Creates or opens a SQLCipher metadata store and seeds required metadata.
@@ -102,7 +132,12 @@ impl SqlCipherMetadataStore {
         epoch_buffer_enabled: bool,
     ) -> Result<Self, StorageError> {
         let path = path.to_path_buf();
-        let sqlcipher_key = SqlcipherKey::from_slice(sqlcipher_key);
+        let fill = |key: &mut [u8; 32]| {
+            *key = *sqlcipher_key;
+            Ok::<_, MemoryLockError>(())
+        };
+        let sqlcipher_key =
+            SqlcipherKey::new(fill).map_err(|error| StorageError::Database(error.to_string()))?;
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection, StorageError> {
             let conn = open_keyed_connection(&path, &sqlcipher_key)?;
             apply_canonical_schema(&conn)?;
@@ -132,9 +167,7 @@ impl SqlCipherMetadataStore {
         .await
         .map_err(|error| StorageError::Database(error.to_string()))??;
 
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        Ok(Self::new(conn))
     }
 
     /// Enumerates every `chunks.blob_name` currently stored in the manifest.
@@ -920,9 +953,9 @@ impl SqlCipherMetadataStore {
         F: FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
         T: Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
+        let database = Arc::clone(&self.database);
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn.blocking_lock();
+            let mut guard = database.connection.blocking_lock();
             operation(&mut guard)
         })
         .await
@@ -1978,6 +2011,22 @@ impl MetadataStore for SqlCipherMetadataStore {
         .await
     }
 
+    async fn get_waiting_contents(
+        &self,
+        node_id: Uuid,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+        self.with_connection_blocking(move |conn| {
+            conn.query_row(
+                "SELECT plaintext FROM epoch_buffer WHERE node_id = ?1",
+                params![node_id.to_string()],
+                |row| row.get(0).map(Zeroizing::new),
+            )
+            .optional()
+            .map_err(StorageError::from_rusqlite)
+        })
+        .await
+    }
+
     /// Returns the node IDs of all entries currently staged in the epoch buffer.
     async fn get_epoch_buffer_node_ids(&self) -> Result<Vec<Uuid>, StorageError> {
         self.with_connection_blocking(move |conn| {
@@ -2300,7 +2349,7 @@ mod tests {
             .await
             .expect("store should be created");
 
-        let result = SqlCipherMetadataStore::open(&db_path, &wrong_key).await;
+        let result = SqlCipherMetadataStore::open_with_bytes(&db_path, &wrong_key).await;
 
         assert!(matches!(result, Err(StorageError::WrongKey)));
     }

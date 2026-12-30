@@ -307,7 +307,6 @@ pub fn FileItem(
     let is_video = is_video_type(&entry.name);
     // Videos stream via arxvault:// scheme — no size limit; other types cap at 50 MiB.
     let can_preview = !is_dir
-        && !is_pending_flush
         && extension_is_previewable(&entry.name)
         && (is_video || file_size_allows_preview(entry.size_bytes));
 
@@ -400,9 +399,9 @@ pub fn FileItem(
                     >
                         <span
                             class="ml-1 text-xs text-amber-400"
-                            title="File is queued for packing. Press Sync to upload."
+                            title="This file is encrypted on this computer. The next sync uploads it."
                         >
-                            "Encrypting…"
+                            "Waiting for sync"
                         </span>
                     </Show>
                 </span>
@@ -419,25 +418,9 @@ pub fn FileItem(
                 >
                     <div class="flex gap-2 items-center">
                         <button
-                            class=move || {
-                                if is_pending_flush {
-                                    "text-text-muted text-xl px-2 py-1 cursor-not-allowed opacity-50"
-                                } else {
-                                    "text-text-muted hover:text-rune cursor-pointer text-xl px-2 py-1 transition-transform hover:scale-125"
-                                }
-                            }
-                            title=move || {
-                                if is_pending_flush {
-                                    "File is queued for packing. Press Sync to upload."
-                                } else {
-                                    "Download"
-                                }
-                            }
-                            prop:disabled=is_pending_flush
+                            class="text-text-muted hover:text-rune cursor-pointer text-xl px-2 py-1 transition-transform hover:scale-125"
+                            title="Download"
                             on:click=move |_| {
-                                if is_pending_flush {
-                                    return;
-                                }
                                 set_show_download_warn.set(true);
                             }
                         >

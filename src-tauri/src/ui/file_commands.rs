@@ -11,6 +11,7 @@ use tauri::State;
 use tauri::ipc::Channel;
 use uuid::Uuid;
 
+use crate::auth::session::VaultHandle;
 use crate::storage::cloud::sync::fetch_missing_file_blobs;
 use crate::storage::vault_ops::{
     delete_directory as vault_delete_directory, delete_file as vault_delete,
@@ -18,9 +19,7 @@ use crate::storage::vault_ops::{
     get_or_create_root,
 };
 use crate::storage::{MetadataStore, Node, NodeType};
-use crate::ui::commands_common::{
-    ProgressChannel, extract_kek, require_active_session, unix_ts_to_iso8601,
-};
+use crate::ui::commands_common::{ProgressChannel, require_active_session, unix_ts_to_iso8601};
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
 use crate::ui::types::{FileContent, FileEntry, LocalEntry, ProgressUpdate, UploadFileResponse};
@@ -164,11 +163,9 @@ pub async fn upload_file(
     source_path: PathBuf,
     vault_path: String,
     progress: Channel<ProgressUpdate>,
+    vault: VaultHandle,
     state: State<'_, AppState>,
 ) -> Result<UploadFileResponse, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     let vault_path = normalise_vault_path(&vault_path);
     if vault_path.is_empty() {
         return Err(IpcError::InvalidInput(
@@ -199,8 +196,7 @@ pub async fn upload_file(
         }
     };
 
-    let uploaded = state
-        .session_manager
+    let uploaded = vault
         .add_file(&source_path, folder, &name, &progress_fn)
         .await?;
 
@@ -219,30 +215,11 @@ pub async fn download_file(
     file_id: String,
     destination_path: PathBuf,
     progress: Channel<ProgressUpdate>,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     validate_file_id(&file_id)?;
     let node_uuid =
         Uuid::parse_str(&file_id).map_err(|_| IpcError::InvalidInput("Invalid file ID".into()))?;
-
-    let vault_id = require_vault_id(&state).await?;
-    let staging_dir = vault_staging_dir(&vault_id);
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
-
-    let kek = extract_kek(&state).await?;
-
-    // Download any blobs uploaded to cloud that were pruned from local staging.
-    let cloud = state.cloud_transport.read().await.clone();
-    fetch_missing_file_blobs(node_uuid, db, &staging_dir, cloud.as_ref(), None).await?;
 
     // Wrap the Tauri channel in a ProgressChannel to gracefully handle
     // closed connections (M3: Streaming Progress Channel Validation)
@@ -260,16 +237,30 @@ pub async fn download_file(
         }
     };
 
-    vault_download(
-        &destination_path,
-        node_uuid,
-        db,
-        &kek,
-        &staging_dir,
-        Some(&progress_fn),
-    )
-    .await
-    .map_err(IpcError::from)
+    let download = vault.run(async |vault| {
+        let store = vault.store()?;
+        let db = &*store;
+        let staging_dir = vault.staging_directory();
+
+        // Download any blobs uploaded to cloud that were pruned from local staging.
+        fetch_missing_file_blobs(node_uuid, db, staging_dir, &*vault.storage(), None).await?;
+
+        let on_progress = |bytes_processed: u64, bytes_total: u64| {
+            vault.note_activity();
+            progress_fn(bytes_processed, bytes_total);
+        };
+        vault_download(
+            &destination_path,
+            node_uuid,
+            db,
+            &vault.keys().key_encryption_key,
+            staging_dir,
+            Some(&on_progress),
+        )
+        .await
+        .map_err(IpcError::from)
+    });
+    download.await?
 }
 
 /// Delete a file from the vault.
@@ -349,39 +340,11 @@ pub async fn delete_directory(
 pub async fn get_file_content(
     file_id: String,
     progress: Channel<ProgressUpdate>,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<FileContent, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     validate_file_id(&file_id)?;
     let node_uuid =
         Uuid::parse_str(&file_id).map_err(|_| IpcError::InvalidInput("Invalid file ID".into()))?;
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
-
-    // Check manifest size BEFORE decrypting to enforce the 50 MiB limit.
-    let node = db.get_node(node_uuid).await.map_err(IpcError::from)?;
-    const FIFTY_MIB: u64 = 50 * 1024 * 1024;
-    if node.size_bytes > FIFTY_MIB {
-        return Err(IpcError::InvalidInput(
-            "File exceeds 50 MiB in-app viewing limit".into(),
-        ));
-    }
-
-    let vault_id = require_vault_id(&state).await?;
-    let staging_dir = vault_staging_dir(&vault_id);
-
-    let kek = extract_kek(&state).await?;
-
-    // Download any blobs uploaded to cloud that were pruned from local staging.
-    let cloud = state.cloud_transport.read().await.clone();
-    fetch_missing_file_blobs(node_uuid, db, &staging_dir, cloud.as_ref(), None).await?;
 
     // Wrap the Tauri channel in a ProgressChannel to gracefully handle
     // closed connections (M3: Streaming Progress Channel Validation)
@@ -399,20 +362,49 @@ pub async fn get_file_content(
         }
     };
 
-    // Decrypt entirely in RAM — no temp file written to disk (Zero-Trace).
-    let bytes = vault_download_to_memory(node_uuid, db, &kek, &staging_dir, Some(&progress_fn))
-        .await
-        .map_err(IpcError::from)?;
+    let decryption = vault.run(async |vault| {
+        let store = vault.store()?;
+        let db = &*store;
+        let staging_dir = vault.staging_directory();
 
-    let mime_type = detect_mime_type(&bytes).to_owned();
-    let size_bytes = bytes.len() as u64;
-    let data_base64 = BASE64_STANDARD.encode(&bytes);
+        // Check manifest size BEFORE decrypting to enforce the 50 MiB limit.
+        let node = db.get_node(node_uuid).await.map_err(IpcError::from)?;
+        const FIFTY_MIB: u64 = 50 * 1024 * 1024;
+        if node.size_bytes > FIFTY_MIB {
+            return Err(IpcError::InvalidInput(
+                "File exceeds 50 MiB in-app viewing limit".into(),
+            ));
+        }
 
-    Ok(FileContent {
-        mime_type,
-        data_base64,
-        size_bytes,
-    })
+        // Download any blobs uploaded to cloud that were pruned from local staging.
+        fetch_missing_file_blobs(node_uuid, db, staging_dir, &*vault.storage(), None).await?;
+
+        // Decrypt entirely in RAM — no temp file written to disk (Zero-Trace).
+        let on_progress = |bytes_processed: u64, bytes_total: u64| {
+            vault.note_activity();
+            progress_fn(bytes_processed, bytes_total);
+        };
+        let contents = vault_download_to_memory(
+            node_uuid,
+            db,
+            &vault.keys().key_encryption_key,
+            staging_dir,
+            Some(&on_progress),
+        )
+        .await?;
+        Ok(content_for_window(&contents))
+    });
+    decryption.await?
+}
+
+/// Prepares the contents of a file for the window. Call it while the vault is borrowed, so that the decrypted contents
+/// are gone before a lock is done.
+pub(crate) fn content_for_window(contents: &[u8]) -> FileContent {
+    FileContent {
+        mime_type: detect_mime_type(contents).to_owned(),
+        data_base64: BASE64_STANDARD.encode(contents),
+        size_bytes: contents.len() as u64,
+    }
 }
 
 /// Pre-fetch any missing cloud blobs for a video file and return the streaming
@@ -424,24 +416,11 @@ pub async fn get_file_content(
 pub async fn prefetch_video(
     file_id: String,
     progress: Channel<ProgressUpdate>,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<String, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     validate_file_id(&file_id)?;
     let node_uuid =
         Uuid::parse_str(&file_id).map_err(|_| IpcError::InvalidInput("Invalid file ID".into()))?;
-
-    let vault_id = require_vault_id(&state).await?;
-    let staging_dir = vault_staging_dir(&vault_id);
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
 
     let progress_ch = ProgressChannel::new(progress);
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
@@ -451,7 +430,6 @@ pub async fn prefetch_video(
         status: "Downloading video…".into(),
     });
 
-    let cloud = state.cloud_transport.read().await.clone();
     let on_blob_downloaded = {
         let progress_ch = progress_ch.clone();
         move |done: u64, total: u64| {
@@ -464,14 +442,18 @@ pub async fn prefetch_video(
             });
         }
     };
-    fetch_missing_file_blobs(
-        node_uuid,
-        db,
-        &staging_dir,
-        cloud.as_ref(),
-        Some(&on_blob_downloaded),
-    )
-    .await?;
+    let fetch = vault.run(async |vault| {
+        fetch_missing_file_blobs(
+            node_uuid,
+            &*vault.store()?,
+            vault.staging_directory(),
+            &*vault.storage(),
+            Some(&on_blob_downloaded),
+        )
+        .await
+        .map_err(IpcError::from)
+    });
+    fetch.await??;
 
     let _ = progress_ch.try_send_if_open(ProgressUpdate {
         percent: 100,

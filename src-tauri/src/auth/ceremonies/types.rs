@@ -115,8 +115,6 @@ pub struct ChangePasswordRequest<'a> {
     pub argon2_params: Argon2Params,
     /// Argon2 parameter migration intent.
     pub argon2_migration_intent: Argon2MigrationIntent,
-    /// Vault database path.
-    pub vault_db_path: PathBuf,
 }
 
 /// Request payload for [`rotate_key_file`].
@@ -134,8 +132,6 @@ pub struct RotateKeyFileRequest<'a> {
     pub argon2_params: Argon2Params,
     /// Argon2 parameter migration intent.
     pub argon2_migration_intent: Argon2MigrationIntent,
-    /// Vault database path.
-    pub vault_db_path: PathBuf,
 }
 
 /// Request payload for [`recover_vault`].
@@ -194,8 +190,6 @@ pub struct SetupRecoveryRequest<'a> {
     pub argon2_params: Argon2Params,
     /// Argon2 parameter migration intent.
     pub argon2_migration_intent: Argon2MigrationIntent,
-    /// Vault database path (used to verify current credentials).
-    pub vault_db_path: PathBuf,
 }
 
 /// Request payload for [`recover_with_phrase`].

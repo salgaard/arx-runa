@@ -277,7 +277,11 @@ impl SharingStore for SqlCipherMetadataStore {
     }
 
     /// Inserts one outgoing share row.
-    async fn insert_share(&self, share: &ShareRecord) -> Result<(), SharingError> {
+    async fn insert_share(
+        &self,
+        share: &ShareRecord,
+        new_snapshot: Option<&FileShareSnapshot>,
+    ) -> Result<(), SharingError> {
         let share_id = share.share_id.clone();
         let file_id = share.file_id.clone();
         let contact_id_text = share.contact_id.to_uuid().hyphenated().to_string();
@@ -290,14 +294,51 @@ impl SharingStore for SqlCipherMetadataStore {
         let download_folder_id = share.download_folder_id.clone();
         let receipt_requested = share.receipt_requested as i64;
         let receipt_received_at = share.receipt_received_at;
+        let new_snapshot = new_snapshot
+            .map(|snapshot| {
+                serde_json::to_string(&snapshot.chunk_uuids)
+                    .map(|chunk_uuids| (snapshot.clone(), chunk_uuids))
+            })
+            .transpose()
+            .map_err(|error| SharingError::InvalidJsonPayload(error.to_string()))?;
 
         self.with_connection_blocking(move |connection| {
-            connection
+            let tx = connection
+                .transaction()
+                .map_err(StorageError::from_rusqlite)?;
+            if let Some((snapshot, chunk_uuids)) = new_snapshot {
+                tx.execute(
+                    "INSERT INTO file_shares (file_share_id, share_file_id, share_file_key_wrapped, chunk_uuids, chunk_size, file_size, file_name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        snapshot.file_share_id,
+                        snapshot.share_file_id,
+                        snapshot.share_file_key_wrapped.to_vec(),
+                        chunk_uuids,
+                        snapshot.chunk_size as i64,
+                        snapshot.file_size as i64,
+                        snapshot.file_name,
+                        snapshot.created_at
+                    ],
+                )
+                .map_err(StorageError::from_rusqlite)?;
+            }
+            let has_snapshot: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM file_shares WHERE file_share_id = ?1)",
+                    params![file_share_id],
+                    |row| row.get(0),
+                )
+                .map_err(StorageError::from_rusqlite)?;
+            if !has_snapshot {
+                return Err(StorageError::NotFound);
+            }
+            tx
                 .execute(
                     "INSERT INTO shares (share_id, file_id, contact_id, file_share_id, cloud_path, created_at, expires_at, revoked_at, download_key_id, receipt_requested, receipt_received_at, download_folder_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![share_id, file_id, contact_id_text, file_share_id, cloud_path, created_at, expires_at, revoked_at, download_key_id, receipt_requested, receipt_received_at, download_folder_id],
                 )
                 .map_err(StorageError::from_rusqlite)?;
+            tx.commit().map_err(StorageError::from_rusqlite)?;
             Ok(())
         })
         .await
@@ -402,6 +443,41 @@ impl SharingStore for SqlCipherMetadataStore {
         rows.into_iter().map(parse_share_row).collect()
     }
 
+    /// In one transaction, so that no new share can come in between.
+    async fn remove_unshared_snapshot(&self, share_id: &str) -> Result<bool, SharingError> {
+        let share_id = share_id.to_owned();
+        self.with_connection_blocking(move |connection| {
+            let tx = connection
+                .transaction()
+                .map_err(StorageError::from_rusqlite)?;
+            let is_unshared: bool = tx
+                .query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM shares AS other
+                                        WHERE other.file_share_id = shares.file_share_id
+                                          AND other.share_id != shares.share_id
+                                          AND other.revoked_at IS NULL)
+                     FROM shares WHERE share_id = ?1",
+                    params![share_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StorageError::from_rusqlite)?
+                .ok_or(StorageError::NotFound)?;
+            if is_unshared {
+                tx.execute(
+                    "DELETE FROM file_shares
+                     WHERE file_share_id = (SELECT file_share_id FROM shares WHERE share_id = ?1)",
+                    params![share_id],
+                )
+                .map_err(StorageError::from_rusqlite)?;
+            }
+            tx.commit().map_err(StorageError::from_rusqlite)?;
+            Ok(is_unshared)
+        })
+        .await
+        .map_err(map_share_error)
+    }
+
     /// Sets `revoked_at` timestamp on a share row (only if currently active).
     ///
     /// Returns `ShareNotFound` if the `share_id` does not exist, or
@@ -444,31 +520,6 @@ impl SharingStore for SqlCipherMetadataStore {
             StorageError::ConstraintViolation(_) => SharingError::ShareAlreadyRevoked,
             _ => SharingError::Backend("storage backend failure".to_owned()),
         })
-    }
-
-    /// Inserts one `file_shares` re-encryption snapshot row.
-    async fn insert_file_share(&self, snapshot: &FileShareSnapshot) -> Result<(), SharingError> {
-        let file_share_id = snapshot.file_share_id.clone();
-        let share_file_id = snapshot.share_file_id.clone();
-        let wrapped_blob = snapshot.share_file_key_wrapped.to_vec();
-        let chunk_uuids_json = serde_json::to_string(&snapshot.chunk_uuids)
-            .map_err(|error| SharingError::InvalidJsonPayload(error.to_string()))?;
-        let chunk_size = snapshot.chunk_size as i64;
-        let file_size = snapshot.file_size as i64;
-        let file_name = snapshot.file_name.clone();
-        let created_at = snapshot.created_at;
-
-        self.with_connection_blocking(move |connection| {
-            connection
-                .execute(
-                    "INSERT INTO file_shares (file_share_id, share_file_id, share_file_key_wrapped, chunk_uuids, chunk_size, file_size, file_name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![file_share_id, share_file_id, wrapped_blob, chunk_uuids_json, chunk_size, file_size, file_name, created_at],
-                )
-                .map_err(StorageError::from_rusqlite)?;
-            Ok(())
-        })
-        .await
-        .map_err(map_storage_error)
     }
 
     /// Fetches the re-encryption snapshot for a `file_share_id`, or `None` if absent.
@@ -536,22 +587,6 @@ impl SharingStore for SqlCipherMetadataStore {
             file_name,
             created_at,
         }))
-    }
-
-    /// Deletes the `file_shares` snapshot row for a `file_share_id` (idempotent).
-    async fn delete_file_share(&self, file_share_id: &str) -> Result<(), SharingError> {
-        let file_share_id_owned = file_share_id.to_owned();
-        self.with_connection_blocking(move |connection| {
-            connection
-                .execute(
-                    "DELETE FROM file_shares WHERE file_share_id = ?1",
-                    params![file_share_id_owned],
-                )
-                .map_err(StorageError::from_rusqlite)?;
-            Ok(())
-        })
-        .await
-        .map_err(map_storage_error)
     }
 }
 
@@ -1267,7 +1302,7 @@ mod tests {
         let share = sample_share(&file_id, contact.contact_id, 0x01);
 
         store
-            .insert_share(&share)
+            .insert_share(&share, Some(&snapshot_of(&share)))
             .await
             .expect("insert should succeed");
 
@@ -1305,7 +1340,7 @@ mod tests {
         share.receipt_received_at = Some(1_800_000_000);
 
         store
-            .insert_share(&share)
+            .insert_share(&share, Some(&snapshot_of(&share)))
             .await
             .expect("insert should succeed");
 
@@ -1334,11 +1369,11 @@ mod tests {
         let share_a = sample_share(&file_id_a, contact.contact_id, 0x01);
         let share_b = sample_share(&file_id_b, contact.contact_id, 0x02);
         store
-            .insert_share(&share_a)
+            .insert_share(&share_a, Some(&snapshot_of(&share_a)))
             .await
             .expect("insert share_a should succeed");
         store
-            .insert_share(&share_b)
+            .insert_share(&share_b, Some(&snapshot_of(&share_b)))
             .await
             .expect("insert share_b should succeed");
 
@@ -1364,11 +1399,11 @@ mod tests {
         let share_active = sample_share(&file_id, contact.contact_id, 0x01);
         let share_revoked = sample_share(&file_id, contact.contact_id, 0x02);
         store
-            .insert_share(&share_active)
+            .insert_share(&share_active, Some(&snapshot_of(&share_active)))
             .await
             .expect("insert active should succeed");
         store
-            .insert_share(&share_revoked)
+            .insert_share(&share_revoked, Some(&snapshot_of(&share_revoked)))
             .await
             .expect("insert revoked should succeed");
         store
@@ -1407,15 +1442,15 @@ mod tests {
         share_3.file_share_id = other_file_share_id.clone();
         share_3.cloud_path = format!("shared/{}/", other_file_share_id);
         store
-            .insert_share(&share_1)
+            .insert_share(&share_1, Some(&snapshot_of(&share_1)))
             .await
             .expect("insert share_1 should succeed");
         store
-            .insert_share(&share_2)
+            .insert_share(&share_2, None)
             .await
             .expect("insert share_2 should succeed");
         store
-            .insert_share(&share_3)
+            .insert_share(&share_3, Some(&snapshot_of(&share_3)))
             .await
             .expect("insert share_3 should succeed");
 
@@ -1428,6 +1463,71 @@ mod tests {
             listed.iter().map(|share| share.share_id.as_str()).collect();
         assert!(returned_ids.contains(share_1.share_id.as_str()));
         assert!(returned_ids.contains(share_2.share_id.as_str()));
+    }
+
+    fn snapshot_of(share: &ShareRecord) -> super::FileShareSnapshot {
+        super::FileShareSnapshot {
+            file_share_id: share.file_share_id.clone(),
+            share_file_id: Uuid::new_v4().hyphenated().to_string(),
+            share_file_key_wrapped: [7; 72],
+            chunk_uuids: vec![Uuid::new_v4().hyphenated().to_string()],
+            chunk_size: 131_072,
+            file_size: 10,
+            file_name: "report.txt".to_owned(),
+            created_at: 1_700_000_000,
+        }
+    }
+
+    /// Whoever revokes a share deletes the encrypted parts only then.
+    #[tokio::test]
+    async fn test_snapshot_is_only_removed_when_no_other_share_uses_it() {
+        let (_directory, store) = create_store().await;
+        let contact = sample_contact("Dave", None, 4);
+        store.insert_contact(&contact).await.unwrap();
+        let file_id = Uuid::new_v4().hyphenated().to_string();
+        seed_node(&store, &file_id).await;
+        let first = sample_share(&file_id, contact.contact_id, 0x01);
+        let mut second = sample_share(&file_id, contact.contact_id, 0x02);
+        second.file_share_id = first.file_share_id.clone();
+        store
+            .insert_share(&first, Some(&snapshot_of(&first)))
+            .await
+            .unwrap();
+        store.insert_share(&second, None).await.unwrap();
+
+        assert!(
+            !store
+                .remove_unshared_snapshot(&first.share_id)
+                .await
+                .unwrap()
+        );
+        let kept = store.get_file_share(&first.file_share_id).await.unwrap();
+        assert!(kept.is_some());
+
+        store
+            .set_share_revoked_at(&first.share_id, 1_800_000_000)
+            .await
+            .unwrap();
+        // The second time is for a revocation that was stopped.
+        for _ in 0..2 {
+            assert!(
+                store
+                    .remove_unshared_snapshot(&second.share_id)
+                    .await
+                    .unwrap()
+            );
+            let snapshot = store.get_file_share(&first.file_share_id).await.unwrap();
+            assert!(snapshot.is_none());
+        }
+
+        // Its encrypted parts are being deleted now, so nobody else may get them.
+        let mut third = sample_share(&file_id, contact.contact_id, 0x03);
+        third.file_share_id = first.file_share_id.clone();
+        let refused = store.insert_share(&third, None).await;
+        assert!(
+            matches!(refused, Err(SharingError::ShareNotFound)),
+            "{refused:?}"
+        );
     }
 
     /// Verifies `set_share_revoked_at` on a missing share identifier returns `ShareNotFound`.
@@ -1455,7 +1555,7 @@ mod tests {
         seed_node(&store, &file_id).await;
         let share = sample_share(&file_id, contact.contact_id, 0x01);
         store
-            .insert_share(&share)
+            .insert_share(&share, Some(&snapshot_of(&share)))
             .await
             .expect("insert should succeed");
         store

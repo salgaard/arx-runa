@@ -1,24 +1,19 @@
-use std::sync::Arc;
-
 use zeroize::Zeroizing;
 
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::{Argon2Params, derive_master_key_into};
-use crate::crypto::derive_vault_keys;
-use crate::memory::SecureBytes;
-use crate::storage::SqlCipherMetadataStore;
+use crate::crypto::error::CryptoError;
+use crate::crypto::{KeyEncryptionKey, ManifestKey, SqlcipherKey, derive_vault_keys};
+use crate::memory::InUse;
 
-/// Holds all derived keys for the duration of an authenticated session.
+/// The keys of a vault. Everybody shares the same ones, see [`crate::crypto::types`].
 pub(crate) struct SessionKeys {
     /// Key-encryption key used to wrap file keys.
-    pub(crate) key_encryption_key: SecureBytes<32>,
+    pub(crate) key_encryption_key: KeyEncryptionKey,
     /// SQLCipher key used for the metadata database.
-    pub(crate) sqlcipher_key: SecureBytes<32>,
+    pub(crate) sqlcipher_key: SqlcipherKey,
     /// Manifest key used for manifest backup encryption.
-    pub(crate) manifest_key: SecureBytes<32>,
-    /// Opened vault metadata store (SQLCipher connection).
-    /// Held for the duration of the session and dropped in `lock()`.
-    pub(crate) metadata_store: Option<Arc<SqlCipherMetadataStore>>,
+    pub(crate) manifest_key: ManifestKey,
 }
 
 impl AsRef<SessionKeys> for SessionKeys {
@@ -55,36 +50,30 @@ impl SessionKeys {
     pub(crate) fn from_master_key_bytes(
         master_key_bytes: &[u8; 32],
     ) -> Result<Self, AuthenticationError> {
-        let vault_keys = derive_vault_keys(master_key_bytes)
-            .map_err(|_| AuthenticationError::InvalidCredentials)?;
-        let mut key_encryption_key = SecureBytes::<32>::new()?;
-        let mut sqlcipher_key = SecureBytes::<32>::new()?;
-        let mut manifest_key = SecureBytes::<32>::new()?;
-
-        vault_keys
-            .key_encryption_key
-            .with_exposed(|bytes| key_encryption_key.as_mut().copy_from_slice(bytes));
-        vault_keys
-            .sqlcipher_key
-            .with_exposed(|bytes| sqlcipher_key.as_mut().copy_from_slice(bytes));
-        vault_keys
-            .manifest_key
-            .with_exposed(|bytes| manifest_key.as_mut().copy_from_slice(bytes));
-
+        let keys = derive_vault_keys(master_key_bytes).map_err(|error| match error {
+            CryptoError::MemoryLockFailed(error) => error.into(),
+            _ => AuthenticationError::InvalidCredentials,
+        })?;
         Ok(Self {
-            key_encryption_key,
-            sqlcipher_key,
-            manifest_key,
-            metadata_store: None,
+            key_encryption_key: keys.key_encryption_key,
+            sqlcipher_key: keys.sqlcipher_key,
+            manifest_key: keys.manifest_key,
         })
     }
 
-    /// Returns a reference to the opened metadata store, if available.
-    ///
-    /// The store is only available while the session is `Active`.
-    /// Returns `None` if the database could not be opened or the session is not active.
-    pub(crate) fn get_metadata_store(&self) -> Option<Arc<SqlCipherMetadataStore>> {
-        self.metadata_store.as_ref().map(Arc::clone)
+    /// Lets the lock wait until nobody has one of these keys any more.
+    pub(super) fn hold_back_lock(&self, in_use: &InUse) {
+        self.key_encryption_key.hold_back_lock(in_use.marker());
+        self.sqlcipher_key.hold_back_lock(in_use.marker());
+        self.manifest_key.hold_back_lock(in_use.marker());
+    }
+
+    /// Returns `true` when all keys contain at least one non-zero byte.
+    pub(super) fn are_initialized(&self) -> bool {
+        let is_set = |key: &[u8; 32]| key.iter().any(|byte| *byte != 0);
+        self.key_encryption_key.with_exposed(is_set)
+            && self.sqlcipher_key.with_exposed(is_set)
+            && self.manifest_key.with_exposed(is_set)
     }
 }
 

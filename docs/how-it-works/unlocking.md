@@ -24,7 +24,7 @@ This is why unlocking takes a moment — typically about a second. That pause is
 
 After Argon2id finishes, [HKDF](../guides/glossary.md) expands the output into your session keys (as described in [The Vault](the-vault.md)). Those keys are immediately locked into physical RAM — the operating system is instructed not to write them to its swap file on the disk. The glossary has [what this doesn't cover](../guides/glossary.md#mlock). If memory locking fails for any reason, Arx Runa refuses to open the session rather than silently operating with weaker protection.
 
-Your session stays open while you're active. After 15 minutes of inactivity, Arx Runa zeroes every session key and closes your vault. Adding a file counts as activity, so a large one is finished first. You can also lock manually at any time. That stops a file that is still being encrypted, so you have to add it again. For Tier 2 vaults, removing the USB drive triggers an immediate lock — the physical key must be present to keep the vault open.
+Your session stays open while you're active. After 15 minutes of inactivity, Arx Runa zeroes every session key and closes your vault. As long as files are being added, saved or synced, or a video plays, the vault stays open, and the 15 minutes start when that ends. If nothing moves any more, for example because a network drive is gone, it locks anyway. You can also lock manually at any time. That stops everything that still runs: a file that is being added has to be added again, and the next sync goes on where this one stopped. Closing the app does the same. For Tier 2 vaults, removing the USB drive triggers an immediate lock — the physical key must be present to keep the vault open.
 
 ```mermaid
 sequenceDiagram

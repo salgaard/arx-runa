@@ -4,6 +4,7 @@
 
 use std::future::ready;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -49,16 +50,22 @@ pub(super) struct RunningRclone {
     last_pause: LastPause,
     /// How many commands there were. Each one gets its number as a name, to ask how much it has moved.
     commands: AtomicU64,
+    on_sign: Arc<OnSign>,
 }
+
+/// Is called whenever something moves, or the cloud asks for a pause.
+pub(super) type OnSign = dyn Fn() + Send + Sync;
 
 impl RunningRclone {
     /// Starts rclone and gives it the login. `folder` is the vault's own folder in the storage. `on_pause`
-    /// gets each pause that the cloud asks for, and `None` when it is over.
+    /// gets each pause that the cloud asks for, and `None` when it is over. `on_sign` is called as long as something
+    /// happens.
     pub(super) async fn start(
         binary_path: &Path,
         login: &Login,
         folder: &str,
         on_pause: impl Fn(Option<Pause>) + Send + 'static,
+        on_sign: Arc<OnSign>,
     ) -> Result<Self, CloudTransportError> {
         let password = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
         let arguments = [
@@ -118,6 +125,7 @@ impl RunningRclone {
             log: tokio::spawn(follow_pauses(log, last_pause.clone(), on_pause)),
             last_pause,
             commands: AtomicU64::new(0),
+            on_sign,
         };
 
         rclone.add_storage(STORAGE, login).await?;
@@ -201,7 +209,8 @@ impl RunningRclone {
         work: impl Future<Output = Result<T, CloudTransportError>>,
         moved: impl Fn() -> Look,
     ) -> Result<T, CloudTransportError> {
-        while_it_moves(work, moved, || self.last_pause.is_going_on()).await
+        let is_pausing = || self.last_pause.is_going_on();
+        while_it_moves(work, moved, is_pausing, &*self.on_sign).await
     }
 
     async fn send(
@@ -270,6 +279,11 @@ impl RunningRclone {
     /// Stops rclone, and returns when it has ended.
     pub(super) async fn stop(&self) {
         self.program.stop().await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn address(&self) -> &str {
+        &self.address
     }
 }
 
@@ -343,7 +357,7 @@ mod tests {
     use crate::tests::imitated_onedrive::ImitatedOneDrive;
 
     async fn start_with(login: &Login) -> RunningRclone {
-        RunningRclone::start(&bundled_rclone(), login, "", |_| {})
+        RunningRclone::start(&bundled_rclone(), login, "", |_| {}, Arc::new(|| {}))
             .await
             .unwrap()
     }
@@ -466,7 +480,7 @@ mod tests {
         let (sender, mut pauses) = tokio::sync::mpsc::unbounded_channel();
         let on_pause = move |pause| sender.send(pause).unwrap();
         let (binary_path, login) = (bundled_rclone(), cloud.login());
-        let start = RunningRclone::start(&binary_path, &login, "", on_pause);
+        let start = RunningRclone::start(&binary_path, &login, "", on_pause, Arc::new(|| {}));
         let rclone = start.await.unwrap();
         cloud.ask_for_pause(Duration::from_secs(6));
         let input = json!({ "fs": in_storage("vault"), "remote": "a.blob" });

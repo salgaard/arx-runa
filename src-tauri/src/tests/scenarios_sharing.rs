@@ -3,6 +3,7 @@
 //! Tests the share package round trip: sender creates a package → recipient imports it →
 //! recipient can unwrap the original file key.
 
+use super::vault_of;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use crate::auth::ceremonies::test_support::{
     TEST_CHUNK_SIZE_BYTES, VaultOnDisk, create_vault_on_disk, temp_dir,
 };
 use crate::crypto::{FileId, KeyEncryptionKey, WrappedFileKey, generate_file_key, unwrap_file_key};
-use crate::sharing::cloud::{CreateShareOutput, CreateShareRequest, create_share};
+use crate::sharing::cloud::{CreateShareRequest, prepare_share};
 use crate::sharing::{
     Contact, ContactId, DisplayName, FileShareSnapshot, ReceivedFiles, ReceivedShare, ShareRecord,
     SharingError, SharingStore, X25519PublicKey, create_share_package, import_share_package,
@@ -114,7 +115,12 @@ impl SharingStore for FakeSharingStore {
         Ok(self.received_shares.lock().await.clone())
     }
 
-    async fn insert_share(&self, share: &ShareRecord) -> Result<(), SharingError> {
+    async fn insert_share(
+        &self,
+        share: &ShareRecord,
+        new_snapshot: Option<&FileShareSnapshot>,
+    ) -> Result<(), SharingError> {
+        self.file_shares.lock().await.extend(new_snapshot.cloned());
         self.shares.lock().await.push(share.clone());
         Ok(())
     }
@@ -168,17 +174,16 @@ impl SharingStore for FakeSharingStore {
             .collect())
     }
 
+    async fn remove_unshared_snapshot(&self, _share_id: &str) -> Result<bool, SharingError> {
+        unimplemented!()
+    }
+
     async fn set_share_revoked_at(
         &self,
         _share_id: &str,
         _revoked_at: i64,
     ) -> Result<(), SharingError> {
         unimplemented!()
-    }
-
-    async fn insert_file_share(&self, snapshot: &FileShareSnapshot) -> Result<(), SharingError> {
-        self.file_shares.lock().await.push(snapshot.clone());
-        Ok(())
     }
 
     async fn get_file_share(
@@ -192,14 +197,6 @@ impl SharingStore for FakeSharingStore {
             .iter()
             .find(|s| s.file_share_id == file_share_id)
             .cloned())
-    }
-
-    async fn delete_file_share(&self, file_share_id: &str) -> Result<(), SharingError> {
-        self.file_shares
-            .lock()
-            .await
-            .retain(|s| s.file_share_id != file_share_id);
-        Ok(())
     }
 }
 
@@ -396,7 +393,7 @@ async fn test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext()
         .await
         .expect("seed contact");
 
-    let output = create_share(
+    let output = prepare_share(
         CreateShareRequest {
             file_id: shared_node_id,
             contact_id,
@@ -408,9 +405,10 @@ async fn test_share_epoch_packed_file_recipient_recovers_only_shared_plaintext()
         &cloud,
         &sender_kek,
         staging.path(),
+        None,
     )
     .await
-    .expect("create_share must succeed for an epoch-packed file");
+    .expect("an epoch-packed file must be shared");
 
     // Recipient imports the package.
     let recipient_store = FakeSharingStore::empty(recipient_public);
@@ -493,6 +491,10 @@ impl VaultWithReceivedFile {
     /// Shares a file with these contents from one vault, and imports it in another one.
     async fn new(file_name: &str, contents: &[u8]) -> Self {
         let sender = create_vault_on_disk(Tier::One).await;
+        Self::from(sender, file_name, contents).await
+    }
+
+    async fn from(sender: VaultOnDisk, file_name: &str, contents: &[u8]) -> Self {
         let receiver = create_vault_on_disk(Tier::One).await;
         let package = share_file_with(&sender, &receiver, file_name, contents).await;
         let vault_id = receiver.vault_id.to_uuid().to_string();
@@ -501,7 +503,7 @@ impl VaultWithReceivedFile {
         let directory = temp_dir();
         let package_path = directory.path().join("package.arxshare");
         std::fs::write(&package_path, package).expect("the package must be saved");
-        let imported = import_share(package_path, app.state())
+        let imported = import_share(package_path, vault_of(&app), app.state())
             .await
             .expect("the package must be imported");
         Self {
@@ -549,7 +551,12 @@ impl VaultWithReceivedFile {
 
     /// Opens the file in the window, and returns its contents.
     async fn preview(&self) -> Result<Vec<u8>, IpcError> {
-        let content = get_received_share_content(self.share_id.clone(), self.app.state()).await?;
+        let content = get_received_share_content(
+            self.share_id.clone(),
+            vault_of(&self.app),
+            self.app.state(),
+        )
+        .await?;
         let bytes = BASE64_STANDARD
             .decode(content.data_base64)
             .expect("the contents must be base64");
@@ -566,6 +573,7 @@ impl VaultWithReceivedFile {
                 .expect("the path must be text")
                 .to_owned(),
             Channel::new(|_| Ok(())),
+            vault_of(&self.app),
             self.app.state(),
         )
         .await
@@ -582,6 +590,8 @@ impl VaultWithReceivedFile {
         };
         left.retain(|name| !["pending", "cache"].contains(&name.as_str()));
         assert!(left.is_empty(), "left in the vault's folder: {left:?}");
+        let received = self.staging_directory.join("cache/received");
+        assert!(!received.exists() || names_in(&received).is_empty());
         let state = self.app.state::<AppState>();
         state.session_manager.lock().await;
     }
@@ -593,9 +603,8 @@ async fn open_in_app(
     cloud: &MockCloudTransport,
 ) -> tauri::App<tauri::test::MockRuntime> {
     let mut state = AppState::construct_default();
-    *state.active_vault_id.write().await = Some(vault.vault_id.to_uuid().to_string());
     state.session_manager = Arc::new(vault.session);
-    state.swap_cloud_transport(Arc::new(cloud.clone())).await;
+    state.session_manager.use_storage(Arc::new(cloud.clone()));
     let app = tauri::test::mock_app();
     app.manage(state);
     app
@@ -611,7 +620,6 @@ async fn share_file_with(
     try_to_share_file(sender, receiver, file_name, contents)
         .await
         .expect("the file must be shared")
-        .wire_bytes
 }
 
 async fn try_to_share_file(
@@ -619,7 +627,7 @@ async fn try_to_share_file(
     receiver: &VaultOnDisk,
     file_name: &str,
     contents: &[u8],
-) -> Result<CreateShareOutput, SharingError> {
+) -> Result<Vec<u8>, SharingError> {
     let now = 1_700_000_000;
     let store = sender.open_store().await;
     let key_encryption_key = sender
@@ -667,7 +675,7 @@ async fn try_to_share_file(
         })
         .await
         .expect("the contact must be saved");
-    create_share(
+    let share = prepare_share(
         CreateShareRequest {
             file_id,
             contact_id,
@@ -679,8 +687,12 @@ async fn try_to_share_file(
         &sender.cloud,
         &key_encryption_key,
         &staging_directory,
+        None,
     )
-    .await
+    .await?;
+    let package = share.wire_bytes.clone();
+    share.save(&*store, &key_encryption_key).await?;
+    Ok(package)
 }
 
 /// If the vault's folder is in the trash, the app tells the user to delete the new one that rclone has made. A
@@ -696,13 +708,13 @@ async fn test_file_is_not_shared_from_a_storage_that_was_emptied() {
 
     let result = try_to_share_file(&sender, &receiver, "second.txt", b"second").await;
 
-    let message = IpcError::from(result.err().expect("the storage is empty")).to_string();
+    let message = IpcError::from(result.expect_err("the storage is empty")).to_string();
     assert!(message.contains("no longer in its storage"), "{message}");
     assert!(contents_of(&sender.cloud).await.is_empty());
 }
 
 /// Returns the names of the files and folders in a folder.
-fn names_in(directory: &Path) -> Vec<String> {
+pub(super) fn names_in(directory: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(directory)
         .expect("the folder must be readable")
         .map(|entry| {
@@ -715,7 +727,7 @@ fn names_in(directory: &Path) -> Vec<String> {
 }
 
 /// Contents of two and a half chunks, in which every chunk is different.
-fn contents_of_several_chunks() -> Vec<u8> {
+pub(super) fn contents_of_several_chunks() -> Vec<u8> {
     let length = TEST_CHUNK_SIZE_BYTES as usize * 5 / 2;
     (0..length).map(|index| (index / 1000) as u8).collect()
 }
@@ -881,7 +893,7 @@ async fn test_share_id_that_is_a_path_does_not_touch_other_files() {
         staging_directory: &vault.staging_directory,
         connector: Some(Connector {
             rclone_binary_path: other_directory.join("no rclone here"),
-            connections: state.session_manager.connections().await.unwrap(),
+            connections: state.session_manager.connections(),
         }),
     };
     received_files
@@ -894,6 +906,32 @@ async fn test_share_id_that_is_a_path_does_not_touch_other_files() {
     assert_eq!(contents, b"settings of another program");
     let listed = list_received_shares(vault.app.state()).await;
     assert!(listed.unwrap().is_empty(), "the share must not be shown");
+    vault.finish().await;
+}
+
+/// Such a file has no encrypted parts yet. An empty one arrived as 4 MiB of zeros (issue 109).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_small_file_that_is_not_packed_yet_can_be_shared_unless_it_is_empty() {
+    let sender = create_vault_on_disk(Tier::One).await;
+    let store = sender.open_store().await;
+    store
+        .with_connection_blocking(|conn| {
+            let enable =
+                "UPDATE manifest_meta SET value = 'true' WHERE key = 'epoch_buffer_enabled'";
+            conn.execute_batch(enable)
+                .map_err(crate::storage::StorageError::from_rusqlite)
+        })
+        .await
+        .unwrap();
+    let receiver = create_vault_on_disk(Tier::One).await;
+    let empty = try_to_share_file(&sender, &receiver, "empty.txt", b"").await;
+    let error = empty.expect_err("it must be refused").to_string();
+    assert!(error.contains("empty"), "{error}");
+
+    let vault = VaultWithReceivedFile::from(sender, "note.txt", b"a small file").await;
+
+    assert_eq!(store.get_epoch_buffer_count().await.unwrap(), 2);
+    assert_eq!(vault.preview().await.unwrap(), b"a small file");
     vault.finish().await;
 }
 
@@ -929,7 +967,7 @@ async fn test_receipts_are_read_and_large_ones_are_not_downloaded() {
         cloud.upload_blob(&path, &remote_path).await.unwrap();
     }
 
-    let shares = check_share_receipts(app.state()).await.unwrap();
+    let shares = check_share_receipts(vault_of(&app)).await.unwrap();
 
     assert_eq!(shares.len(), 1);
     assert!(shares[0].receipt_received_at.is_some());
@@ -1034,6 +1072,7 @@ async fn test_save_received_file_releases_the_database_after_the_download() {
         vault.share_id.clone(),
         destination.to_str().unwrap().to_owned(),
         progress,
+        vault_of(&vault.app),
         vault.app.state(),
     )
     .await

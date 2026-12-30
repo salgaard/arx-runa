@@ -15,7 +15,6 @@ use rand::TryRng;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
-use zeroize::Zeroizing;
 
 use super::backup::queue_for_backups;
 use super::confirmed_upload::{WaitingBlob, confirm, find_unsent};
@@ -210,14 +209,13 @@ pub(crate) async fn read_cloud_snapshot_state(
 ) -> Result<Option<CloudSnapshotState>, SyncError> {
     let probe_path = staging_dir.join(CONFLICT_PROBE_DB_FILE_NAME);
     remove_file_if_present(&probe_path).await?;
-    let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
 
     let download_result = match header_salt {
         Some(argon2_salt) => {
             download_manifest_for_header(
                 cloud_transport,
                 staging_dir,
-                &manifest_key_bytes,
+                manifest_key,
                 vault_id,
                 argon2_salt,
                 &probe_path,
@@ -228,7 +226,7 @@ pub(crate) async fn read_cloud_snapshot_state(
         None => download_manifest_backup(
             cloud_transport,
             staging_dir,
-            &manifest_key_bytes,
+            manifest_key,
             vault_id,
             &probe_path,
             sqlcipher_key,
@@ -716,7 +714,7 @@ async fn read_cloud_snapshot_from_probe_db(
     manifest: FetchedManifest,
 ) -> Result<Option<CloudSnapshotState>, SyncError> {
     let probe_path = probe_path.to_path_buf();
-    let sqlcipher_key = sqlcipher_key.with_exposed(SqlcipherKey::from_slice);
+    let sqlcipher_key = sqlcipher_key.share();
     tokio::task::spawn_blocking(move || -> Result<Option<CloudSnapshotState>, SyncError> {
         let found = read_snapshot_state_from_database(&probe_path, &sqlcipher_key)?;
         Ok(Some(CloudSnapshotState {
@@ -990,7 +988,7 @@ mod tests {
         upload_manifest_backup(
             &db_path,
             &sqlcipher_key,
-            manifest_key.expose(),
+            &manifest_key,
             &vault_id,
             &cloud,
             temp.path(),
@@ -1030,7 +1028,7 @@ mod tests {
         upload_manifest_backup(
             &db_path,
             &sqlcipher_key,
-            manifest_key.expose(),
+            &manifest_key,
             &vault_id,
             &cloud,
             temp.path(),
@@ -1138,12 +1136,11 @@ mod tests {
         let old_store = setup_store(&old_db_path, &old_key_bytes)
             .await
             .expect("old store should be created");
-        let old_manifest_key_bytes = Zeroizing::new(old_manifest_key.with_exposed(|bytes| *bytes));
         let old_vault_id = VaultId::new([0x01u8; 16]);
         upload_manifest_backup(
             &old_db_path,
             &old_sqlcipher_key,
-            &old_manifest_key_bytes,
+            &old_manifest_key,
             &old_vault_id,
             &cloud,
             staging_dir,
@@ -1213,7 +1210,7 @@ mod tests {
         upload_manifest_backup(
             &cloud_db,
             &sqlcipher_key,
-            manifest_key.expose(),
+            &manifest_key,
             &sample_vault_id,
             &cloud,
             temp.path(),

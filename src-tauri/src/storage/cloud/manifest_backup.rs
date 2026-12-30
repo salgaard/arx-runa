@@ -15,10 +15,10 @@ use zeroize::Zeroizing;
 
 use super::confirmed_upload::upload_and_read_back;
 use super::{CloudTransport, CloudTransportError};
-use crate::crypto::SqlcipherKey;
 use crate::crypto::VaultId;
 use crate::crypto::error::CryptoError;
 use crate::crypto::nonce::generate_nonce;
+use crate::crypto::{ManifestKey, SqlcipherKey};
 use crate::storage::error::StorageError;
 use crate::storage::schema::{validate_manifest_meta, validate_schema_integrity};
 use crate::storage::sqlcipher::open_sqlcipher;
@@ -74,11 +74,12 @@ pub enum ManifestBackupSyncError {
 /// Returns the wire-format blob `[nonce || ciphertext || tag]`.
 pub(crate) fn encrypt_manifest_backup(
     mut plaintext: Zeroizing<Vec<u8>>,
-    manifest_key: &[u8; 32],
+    manifest_key: &ManifestKey,
     vault_id: &VaultId,
 ) -> Result<Vec<u8>, CryptoError> {
     let nonce_bytes = generate_nonce();
-    let cipher = XChaCha20Poly1305::new(GenericArray::from_slice(manifest_key));
+    let cipher =
+        manifest_key.with_exposed(|key| XChaCha20Poly1305::new(GenericArray::from_slice(key)));
     let nonce = GenericArray::from_slice(&nonce_bytes);
     let tag = cipher
         .encrypt_in_place_detached(nonce, vault_id.as_bytes(), plaintext.as_mut_slice())
@@ -97,7 +98,7 @@ pub(crate) fn encrypt_manifest_backup(
 /// Returns plaintext bytes wrapped in [`Zeroizing`] for controlled lifetime.
 pub(crate) fn decrypt_manifest_backup(
     wire: &[u8],
-    manifest_key: &[u8; 32],
+    manifest_key: &ManifestKey,
     vault_id: &VaultId,
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     if wire.len() < NONCE_LEN + TAG_LEN {
@@ -107,7 +108,8 @@ pub(crate) fn decrypt_manifest_backup(
     let ciphertext_slice = &wire[NONCE_LEN..wire.len() - TAG_LEN];
     let tag_slice = &wire[wire.len() - TAG_LEN..];
 
-    let cipher = XChaCha20Poly1305::new(GenericArray::from_slice(manifest_key));
+    let cipher =
+        manifest_key.with_exposed(|key| XChaCha20Poly1305::new(GenericArray::from_slice(key)));
     let nonce = GenericArray::from_slice(nonce_slice);
     let tag = GenericArray::from_slice(tag_slice);
 
@@ -123,7 +125,7 @@ pub(crate) fn decrypt_manifest_backup(
 pub async fn upload_manifest_backup(
     vault_db_path: &Path,
     sqlcipher_key: &SqlcipherKey,
-    manifest_key: &[u8; 32],
+    manifest_key: &ManifestKey,
     vault_id: &VaultId,
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
@@ -145,7 +147,7 @@ pub(super) async fn upload_manifest_to(
     remote_path: &str,
     vault_db_path: &Path,
     sqlcipher_key: &SqlcipherKey,
-    manifest_key: &[u8; 32],
+    manifest_key: &ManifestKey,
     vault_id: &VaultId,
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
@@ -260,7 +262,7 @@ pub(super) async fn download_encrypted_manifest(
 pub async fn download_manifest_backup(
     cloud_transport: &dyn CloudTransport,
     staging_dir: &Path,
-    manifest_key: &[u8; 32],
+    manifest_key: &ManifestKey,
     vault_id: &VaultId,
     destination_db_path: &Path,
     sqlcipher_key: &SqlcipherKey,
@@ -299,7 +301,7 @@ pub(super) async fn refuse_existing_database(
 /// Call [`refuse_existing_database`] first: this replaces a file at the destination.
 pub(super) async fn open_encrypted_manifest(
     wire: &[u8],
-    manifest_key: &[u8; 32],
+    manifest_key: &ManifestKey,
     vault_id: &VaultId,
     destination_db_path: &Path,
     sqlcipher_key: &SqlcipherKey,
@@ -319,14 +321,19 @@ pub(super) async fn open_encrypted_manifest(
 
     let destination_db_path = destination_db_path.to_path_buf();
     let destination_for_persist = destination_db_path.clone();
+    // Goes on when a lock stops this. The lock waits as long as somebody has the key, so the list can't come back after
+    // the next opening has removed it.
+    let holds_back_lock = sqlcipher_key.share();
     tokio::task::spawn_blocking(move || {
-        persist_manifest_database_atomically(&destination_for_persist, plaintext)
+        let persisted = persist_manifest_database_atomically(&destination_for_persist, plaintext);
+        drop(holds_back_lock);
+        persisted
     })
     .await
     .map_err(|error| ManifestBackupSyncError::DbPersistIo(error.to_string()))??;
 
     let destination_for_integrity = destination_db_path.clone();
-    let verify_key = sqlcipher_key.with_exposed(SqlcipherKey::from_slice);
+    let verify_key = sqlcipher_key.share();
     let integrity_join = tokio::task::spawn_blocking(move || {
         verify_manifest_database_integrity(&destination_for_integrity, &verify_key)
     })
@@ -367,7 +374,7 @@ async fn export_list(
 ) -> Result<ExportedList, ManifestBackupSyncError> {
     let vault_db_path = vault_db_path.to_path_buf();
     let export = ExportedList(export_path.to_path_buf());
-    let sqlcipher_key = sqlcipher_key.with_exposed(SqlcipherKey::from_slice);
+    let sqlcipher_key = sqlcipher_key.share();
     tokio::task::spawn_blocking(move || {
         run_vacuum_into_export(&vault_db_path, &sqlcipher_key, &export.0).map(|()| export)
     })
@@ -501,7 +508,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_manifest_backup_round_trip_returns_plaintext() {
-        let manifest_key = [0x11u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x11u8; 32]);
         let vault_id = VaultId::new([0x01u8; 16]);
         let plaintext = b"CREATE TABLE foo (id INTEGER);";
 
@@ -519,12 +526,16 @@ mod tests {
         let vault_id = VaultId::new([0x01u8; 16]);
         let wire = encrypt_manifest_backup(
             Zeroizing::new(b"payload".to_vec()),
-            &[0x11u8; 32],
+            &crate::crypto::ManifestKey::from_slice(&[0x11u8; 32]),
             &vault_id,
         )
         .expect("encrypt must succeed");
 
-        let result = decrypt_manifest_backup(&wire, &[0x22u8; 32], &vault_id);
+        let result = decrypt_manifest_backup(
+            &wire,
+            &crate::crypto::ManifestKey::from_slice(&[0x22u8; 32]),
+            &vault_id,
+        );
 
         assert!(matches!(result, Err(CryptoError::DecryptionFailed)));
     }
@@ -532,14 +543,18 @@ mod tests {
     #[tokio::test]
     async fn test_manifest_backup_truncated_wire_returns_decryption_failed() {
         let vault_id = VaultId::new([0x01u8; 16]);
-        let result = decrypt_manifest_backup(&[0u8; 10], &[0x11u8; 32], &vault_id);
+        let result = decrypt_manifest_backup(
+            &[0u8; 10],
+            &crate::crypto::ManifestKey::from_slice(&[0x11u8; 32]),
+            &vault_id,
+        );
 
         assert!(matches!(result, Err(CryptoError::DecryptionFailed)));
     }
 
     #[tokio::test]
     async fn test_manifest_backup_corrupted_tag_returns_decryption_failed() {
-        let manifest_key = [0x11u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x11u8; 32]);
         let vault_id = VaultId::new([0x01u8; 16]);
         let mut wire = encrypt_manifest_backup(
             Zeroizing::new(b"payload".to_vec()),
@@ -557,7 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_manifest_backup_wrong_vault_id_returns_decryption_failed() {
-        let manifest_key = [0x11u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x11u8; 32]);
         let vault_id_a = VaultId::new([0xAAu8; 16]);
         let vault_id_b = VaultId::new([0xBBu8; 16]);
         let wire = encrypt_manifest_backup(
@@ -582,7 +597,7 @@ mod tests {
         let staging_dir = temp.path().join("staging");
         let sqlcipher_key_bytes = [0x41u8; 32];
         let sqlcipher_key = sqlcipher_key_from_bytes(sqlcipher_key_bytes);
-        let manifest_key = [0x51u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x51u8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
 
@@ -628,7 +643,7 @@ mod tests {
         let staging_dir = temp.path().join("staging");
         let sqlcipher_key_bytes = [0x42u8; 32];
         let sqlcipher_key = sqlcipher_key_from_bytes(sqlcipher_key_bytes);
-        let manifest_key = [0x52u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x52u8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
 
@@ -669,7 +684,7 @@ mod tests {
         let download_staging_dir = temp.path().join("download-staging");
         let sqlcipher_key_bytes = [0x43u8; 32];
         let sqlcipher_key = sqlcipher_key_from_bytes(sqlcipher_key_bytes);
-        let manifest_key = [0x53u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x53u8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
 
@@ -717,7 +732,7 @@ mod tests {
         let download_staging_dir = temp.path().join("download-staging");
         let sqlcipher_key_bytes = [0x58u8; 32];
         let sqlcipher_key = sqlcipher_key_from_bytes(sqlcipher_key_bytes);
-        let manifest_key = [0x68u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x68u8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
 
@@ -775,7 +790,7 @@ mod tests {
         let upload_key_bytes = [0xAAu8; 32];
         let upload_sqlcipher_key = sqlcipher_key_from_bytes(upload_key_bytes);
         let wrong_sqlcipher_key = sqlcipher_key_from_bytes([0xBBu8; 32]);
-        let manifest_key = [0xCCu8; 32];
+        let manifest_key = ManifestKey::from_bytes([0xCCu8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
 
@@ -813,7 +828,7 @@ mod tests {
         let temp = tempdir().expect("tempdir must succeed");
         let destination_db_path = temp.path().join("recovered.db");
         let download_staging_dir = temp.path().join("download-staging");
-        let manifest_key = [0x55u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x55u8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
         let sqlcipher_key = sqlcipher_key_from_bytes([0u8; 32]);
@@ -851,7 +866,7 @@ mod tests {
         let download_staging_dir = temp.path().join("download-staging");
         let sqlcipher_key_bytes = [0x5Au8; 32];
         let sqlcipher_key = sqlcipher_key_from_bytes(sqlcipher_key_bytes);
-        let manifest_key = [0x6Au8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x6Au8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
 
@@ -912,7 +927,7 @@ mod tests {
         let temp = tempdir().expect("tempdir must succeed");
         let destination_db_path = temp.path().join("already-present.db");
         let download_staging_dir = temp.path().join("download-staging");
-        let manifest_key = [0x56u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x56u8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
         let sqlcipher_key = sqlcipher_key_from_bytes([0u8; 32]);
@@ -946,7 +961,7 @@ mod tests {
         let temp = tempdir().expect("tempdir must succeed");
         let destination_db_path = temp.path().join("recovered.db");
         let download_staging_dir = temp.path().join("download-staging");
-        let manifest_key = [0x57u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x57u8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
         let sqlcipher_key = sqlcipher_key_from_bytes([0u8; 32]);
@@ -981,7 +996,7 @@ mod tests {
         let missing_db_path = temp.path().join("missing-dir").join("missing.db");
         let staging_dir = temp.path().join("staging");
         let sqlcipher_key = sqlcipher_key_from_bytes([0x48u8; 32]);
-        let manifest_key = [0x58u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x58u8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
 
@@ -1022,7 +1037,7 @@ mod tests {
         let staging_path_that_is_file = temp.path().join("not-a-directory");
         let sqlcipher_key_bytes = [0x49u8; 32];
         let sqlcipher_key = sqlcipher_key_from_bytes(sqlcipher_key_bytes);
-        let manifest_key = [0x59u8; 32];
+        let manifest_key = ManifestKey::from_bytes([0x59u8; 32]);
         let cloud_transport = MockCloudTransport::new();
         let vault_id = VaultId::new([0x11u8; 16]);
 
@@ -1056,7 +1071,7 @@ mod tests {
     async fn test_download_manifest_backup_changes_nothing_in_the_copy() {
         let directory = tempdir().unwrap();
         let sqlcipher_key = [0x51; 32];
-        let manifest_key = [0x52; 32];
+        let manifest_key = ManifestKey::from_bytes([0x52; 32]);
         let vault_id = VaultId::from_uuid(Uuid::new_v4());
         let database = directory.path().join("vault.db");
         create_manifest_database(&database, &sqlcipher_key).await;

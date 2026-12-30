@@ -76,9 +76,8 @@ async fn test_tier2_key_rotation_old_key_rejected_on_reuse() {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         },
-        &vault.session,
+        &vault.session.vault().unwrap(),
         &vault.cloud,
         &mut vault.header,
         &vault.vault_id,
@@ -95,9 +94,8 @@ async fn test_tier2_key_rotation_old_key_rejected_on_reuse() {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         },
-        &vault.session,
+        &vault.session.vault().unwrap(),
         &vault.cloud,
         &mut vault.header,
         &vault.vault_id,
@@ -132,9 +130,8 @@ async fn test_change_password_with_phrase_recovery_slot_preserved_in_header() {
             recovery_phrase: Some(phrase.as_bytes()),
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         },
-        &vault.session,
+        &vault.session.vault().unwrap(),
         &vault.cloud,
         &mut vault.header,
         &vault.vault_id,
@@ -163,9 +160,8 @@ async fn test_change_password_without_phrase_recovery_slot_cleared() {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         },
-        &vault.session,
+        &vault.session.vault().unwrap(),
         &vault.cloud,
         &mut vault.header,
         &vault.vault_id,
@@ -303,7 +299,7 @@ async fn test_change_password_existing_file_still_downloadable() {
 
     let original_keys = derive_vault_keys_tier_one(&vault);
     let pre_store =
-        SqlCipherMetadataStore::open(&vault.vault_db_path, &original_keys.sqlcipher_key)
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &original_keys.sqlcipher_key)
             .await
             .expect("store must open with original key");
     let original_kek = KeyEncryptionKey::from_bytes(original_keys.key_encryption_key);
@@ -333,9 +329,8 @@ async fn test_change_password_existing_file_still_downloadable() {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         },
-        &vault.session,
+        &vault.session.vault().unwrap(),
         &vault.cloud,
         &mut vault.header,
         &vault.vault_id,
@@ -345,9 +340,10 @@ async fn test_change_password_existing_file_still_downloadable() {
 
     // Re-derive keys from updated header and new password.
     let new_keys = derive_vault_keys_from_header(&vault.header, TEST_NEW_PASSWORD);
-    let post_store = SqlCipherMetadataStore::open(&vault.vault_db_path, &new_keys.sqlcipher_key)
-        .await
-        .expect("store must open with new key after password change");
+    let post_store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &new_keys.sqlcipher_key)
+            .await
+            .expect("store must open with new key after password change");
     let new_kek = KeyEncryptionKey::from_bytes(new_keys.key_encryption_key);
 
     let recovered = download_file_to_memory(node_id, &post_store, &new_kek, &staging, None)
@@ -387,7 +383,7 @@ async fn test_tier2_key_rotate_existing_file_still_downloadable() {
     let original_keys =
         derive_vault_keys_from_header_tier_two(&vault.header, TEST_PASSWORD, &original_key_bytes);
     let pre_store =
-        SqlCipherMetadataStore::open(&vault.vault_db_path, &original_keys.sqlcipher_key)
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &original_keys.sqlcipher_key)
             .await
             .expect("store must open with original key");
     let original_kek = KeyEncryptionKey::from_bytes(original_keys.key_encryption_key);
@@ -418,9 +414,8 @@ async fn test_tier2_key_rotate_existing_file_still_downloadable() {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         },
-        &vault.session,
+        &vault.session.vault().unwrap(),
         &vault.cloud,
         &mut vault.header,
         &vault.vault_id,
@@ -435,9 +430,10 @@ async fn test_tier2_key_rotate_existing_file_still_downloadable() {
         .expect("rotated key file must be 32 bytes");
     let new_keys =
         derive_vault_keys_from_header_tier_two(&vault.header, TEST_PASSWORD, &new_key_bytes);
-    let post_store = SqlCipherMetadataStore::open(&vault.vault_db_path, &new_keys.sqlcipher_key)
-        .await
-        .expect("store must open with new key after rotation");
+    let post_store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &new_keys.sqlcipher_key)
+            .await
+            .expect("store must open with new key after rotation");
     let new_kek = KeyEncryptionKey::from_bytes(new_keys.key_encryption_key);
 
     let recovered = download_file_to_memory(node_id, &post_store, &new_kek, &staging, None)
@@ -472,7 +468,7 @@ async fn test_tier1_recovery_with_phrase_existing_file_still_downloadable() {
 
     let original_keys = derive_vault_keys_tier_one(&vault);
     let pre_store =
-        SqlCipherMetadataStore::open(&vault.vault_db_path, &original_keys.sqlcipher_key)
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &original_keys.sqlcipher_key)
             .await
             .expect("store must open with original key");
     let original_kek = KeyEncryptionKey::from_bytes(original_keys.key_encryption_key);
@@ -520,9 +516,10 @@ async fn test_tier1_recovery_with_phrase_existing_file_still_downloadable() {
 
     // Derive new keys from the recovered header and new password.
     let new_keys = derive_vault_keys_from_header(&recovered.header, TEST_NEW_PASSWORD);
-    let post_store = SqlCipherMetadataStore::open(&recovered_db_path, &new_keys.sqlcipher_key)
-        .await
-        .expect("recovered vault DB must open with new key");
+    let post_store =
+        SqlCipherMetadataStore::open_with_bytes(&recovered_db_path, &new_keys.sqlcipher_key)
+            .await
+            .expect("recovered vault DB must open with new key");
     let new_kek = KeyEncryptionKey::from_bytes(new_keys.key_encryption_key);
 
     // Blobs are still in the original staging dir — recovery only restores

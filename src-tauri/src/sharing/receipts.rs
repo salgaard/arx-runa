@@ -9,6 +9,7 @@ use crate::sharing::received_remote::{DriveScope, received_remote};
 use crate::sharing::{RECEIPT_BLOB_NAME, RECEIPT_PLACEHOLDER, X25519PublicKey, hpke};
 use crate::storage::CloudTransport;
 use crate::storage::cloud::connection::Connector;
+use crate::storage::staging::temporary_file;
 
 /// Much more than a receipt has. The receiver can write anything in its place, so larger files aren't
 /// downloaded.
@@ -23,7 +24,9 @@ pub(crate) async fn read_receipt(
     staging_directory: &Path,
     time_field: &str,
 ) -> Option<i64> {
-    let local_path = staging_directory.join(format!("receipt-check-{}.blob", Uuid::new_v4()));
+    let local_path = temporary_file(staging_directory, "receipt-check")
+        .await
+        .ok()?;
     let downloaded = cloud
         .download_blob(remote_path, &local_path, LARGEST_RECEIPT_BYTES)
         .await;
@@ -100,7 +103,9 @@ pub(crate) async fn send_receipt(
     let remote_path = format!("{}/{name}", kind.folder());
     let sender_cloud = connect_to_sender(connector, remote).map_err(|error| error.to_string())?;
 
-    let local_path = staging_directory.join(format!("receipt-{}.blob", Uuid::new_v4()));
+    let local_path = temporary_file(staging_directory, "receipt")
+        .await
+        .map_err(|error| error.to_string())?;
     tokio::fs::write(&local_path, &sealed)
         .await
         .map_err(|error| error.to_string())?;

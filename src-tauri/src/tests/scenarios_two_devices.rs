@@ -4,6 +4,7 @@
 //! The device with the old keys can't read what is in the cloud any more. It must stop, and
 //! leave the cloud as it is.
 
+use super::vault_of;
 use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -864,12 +865,12 @@ async fn test_pull_after_a_password_change_on_another_device_says_so() {
         test_session_manager(),
     ));
     state
-        .swap_cloud_transport(Arc::new(first.cloud.clone()))
-        .await;
+        .session_manager
+        .use_storage(Arc::new(first.cloud.clone()));
     let app = tauri::test::mock_app();
     app.manage(state);
 
-    let result = pull_and_reconcile(Channel::new(|_| Ok(())), app.state()).await;
+    let result = pull_and_reconcile(Channel::new(|_| Ok(())), vault_of(&app), app.state()).await;
 
     assert!(
         matches!(&result, Err(IpcError::InvalidInput(message))
@@ -1109,8 +1110,8 @@ async fn test_keys_and_recovery_phrase_can_not_change_during_a_sync() {
         test_session_manager(),
     ));
     state
-        .swap_cloud_transport(Arc::new(vault.cloud.clone()))
-        .await;
+        .session_manager
+        .use_storage(Arc::new(vault.cloud.clone()));
     let app = tauri::test::mock_app();
     app.manage(state);
     let password = || String::from_utf8(TEST_PASSWORD.to_vec()).unwrap();
@@ -1118,14 +1119,19 @@ async fn test_keys_and_recovery_phrase_can_not_change_during_a_sync() {
     let key_file = vault.key_file_path.clone().unwrap();
 
     let state = app.state::<AppState>();
-    let sync_is_running = state.sync_mutex.lock().await;
+    let sync_is_running = state
+        .session_manager
+        .vault()
+        .unwrap()
+        .lock_out_sync()
+        .unwrap();
     let results = [
         change_password(
             password(),
             new_password,
             None,
             Some(key_file.clone()),
-            app.state(),
+            vault_of(&app),
         )
         .await
         .map(|_| ()),
@@ -1134,11 +1140,11 @@ async fn test_keys_and_recovery_phrase_can_not_change_during_a_sync() {
             key_file.clone(),
             vault.directory.join("new-key-file"),
             None,
-            app.state(),
+            vault_of(&app),
         )
         .await
         .map(|_| ()),
-        setup_recovery(password(), Some(key_file), app.state())
+        setup_recovery(password(), Some(key_file), vault_of(&app))
             .await
             .map(|_| ()),
     ];

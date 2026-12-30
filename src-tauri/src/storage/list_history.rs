@@ -253,7 +253,9 @@ mod tests {
         assert_eq!(history.await.unwrap(), None);
 
         let path = list.directory.path().join("vault.db");
-        let store = SqlCipherMetadataStore::open(&path, &KEY).await.unwrap();
+        let store = SqlCipherMetadataStore::open_with_bytes(&path, &KEY)
+            .await
+            .unwrap();
         let list = TestList { store, ..list };
 
         let version = list.store.get_meta("schema_version").await.unwrap();

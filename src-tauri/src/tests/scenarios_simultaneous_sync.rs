@@ -5,6 +5,7 @@
 //! one's. No file may get lost by that: whoever finds a list that it doesn't know must get a conflict,
 //! and the pull that follows must bring its own files along.
 
+use super::vault_of;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,7 +44,6 @@ use crate::storage::vault_ops::{
     delete_file, download_file_to_memory, get_or_create_root, upload_file,
 };
 use crate::storage::{MetadataStore, Node, NodeId, NodeType, SyncError};
-use crate::ui::commands_common::prepare_opened_vault;
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
 use crate::ui::sync_commands::pull_and_reconcile;
@@ -175,10 +175,12 @@ async fn pull_from(
     ));
     let mut state = AppState::construct_default();
     state.session_manager = session.clone();
-    state.swap_cloud_transport(cloud_for(session.clone())).await;
+    state
+        .session_manager
+        .use_storage(cloud_for(session.clone()));
     let app = tauri::test::mock_app();
     app.manage(state);
-    let result = pull_and_reconcile(Channel::new(|_| Ok(())), app.state()).await;
+    let result = pull_and_reconcile(Channel::new(|_| Ok(())), vault_of(&app), app.state()).await;
     session.lock().await;
     device.session = device
         .unlock(TEST_PASSWORD, device.key_file_path.clone())
@@ -396,7 +398,7 @@ async fn test_list_without_a_history_is_only_a_conflict_if_it_is_newer() {
         upload_manifest_backup(
             &second.vault_db_path,
             &second.sqlcipher_key().await,
-            second.manifest_key().await.expose(),
+            &crate::crypto::ManifestKey::from_slice(second.manifest_key().await.expose()),
             &VaultId::from_uuid(vault_id),
             &second.cloud,
             &second.directory.join("staging"),
@@ -545,15 +547,12 @@ async fn test_file_without_contents_stays_on_the_list_until_it_is_deleted_again(
     assert_synced_files(&first, expected).await;
 }
 
-/// A lock doesn't stop a pull, so it can go on when the same vault is opened again. Its list must stay then.
-/// Without a pull, the list is from one that was stopped, and must go. So must the lists of a sync or a key
-/// change that was stopped while it sent them.
+/// A pull, a sync or a key change that was stopped while it sent or fetched a list has left it here. A later password
+/// change doesn't reach it.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_opening_a_vault_only_removes_lists_that_nobody_uses_any_more() {
+async fn test_opening_a_vault_removes_lists_that_stopped_work_has_left() {
     let vault = create_vault_on_disk(Tier::One).await;
     let vault_id = vault.vault_id.to_uuid().to_string();
-    let store = vault.open_store().await;
-    let state = AppState::construct_default();
     let staging_dir = vault_staging_dir(&vault_id);
     let mut lists = vec![pulled_database_path(&staging_dir)];
     for directory in [&staging_dir, &staging_directory().await.unwrap()] {
@@ -577,15 +576,13 @@ async fn test_opening_a_vault_only_removes_lists_that_nobody_uses_any_more() {
         std::fs::write(list, b"file names").unwrap();
     }
 
-    let running_pull = state.sync_mutex.lock().await;
-    prepare_opened_vault(&state, &store, &vault_id).await;
-    assert!(lists.iter().all(|list| list.exists()));
+    vault.session.lock().await;
+    let session = vault.unlock(TEST_PASSWORD, None).await.unwrap();
 
-    drop(running_pull);
-    prepare_opened_vault(&state, &store, &vault_id).await;
     for list in &lists {
         assert!(!list.exists(), "{list:?}");
     }
+    session.lock().await;
 }
 
 /// A cloud during whose second download of the list the user does something else.

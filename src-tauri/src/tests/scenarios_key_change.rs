@@ -86,11 +86,10 @@ pub(super) async fn change_test_password(
         recovery_phrase,
         argon2_params: test_parameters(),
         argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-        vault_db_path: vault.vault_db_path.clone(),
     };
     change_password(
         request,
-        &vault.session,
+        &vault.session.vault().unwrap(),
         cloud,
         &mut vault.saved_header(),
         &vault.vault_id,
@@ -112,11 +111,10 @@ pub(super) async fn rotate_test_key_file(
         recovery_phrase: None,
         argon2_params: test_parameters(),
         argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-        vault_db_path: vault.vault_db_path.clone(),
     };
     let result = rotate_key_file(
         request,
-        &vault.session,
+        &vault.session.vault().unwrap(),
         cloud,
         &mut vault.saved_header(),
         &vault.vault_id,
@@ -149,9 +147,8 @@ pub(super) async fn set_up_test_recovery(
             current_key_source: key_source.as_ref().map(|source| source as _),
             argon2_params: test_parameters(),
             argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         },
-        &vault.session,
+        &vault.session.vault().unwrap(),
         &vault.cloud,
         &mut vault.saved_header(),
         &vault.vault_id,
@@ -335,24 +332,29 @@ async fn test_fetched_and_recovered_vaults_know_what_opens_them() {
     assert_eq!(vault.session.unlock_methods().await, expected);
 }
 
-/// The lock waits for work that has already started. A password change that starts after it
-/// would put its new keys into the memory of a vault that is locked by then.
+/// A password change that starts after a lock would put its new keys into the memory of a vault that is locked by then.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_change_password_is_refused_once_the_vault_is_locking() {
     let vault = create_vault_on_disk(Tier::One).await;
-    let other_work = vault.session.begin_operation().unwrap();
-    let mut lock = std::pin::pin!(vault.session.lock());
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(100), &mut lock).await;
-    assert!(waited.is_err(), "the lock must wait for the other work");
+    let handle = vault.session.vault().unwrap();
+    vault.session.lock().await;
 
-    let result = change_test_password(&vault, &vault.cloud, None).await;
+    let request = ChangePasswordRequest {
+        current_password_bytes: TEST_PASSWORD,
+        new_password_bytes: TEST_NEW_PASSWORD,
+        current_key_source: None,
+        recovery_phrase: None,
+        argon2_params: test_parameters(),
+        argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
+    };
+    let mut header = vault.saved_header();
+    let result =
+        change_password(request, &handle, &vault.cloud, &mut header, &vault.vault_id).await;
+
     assert!(
         matches!(result, Err(AuthenticationError::SessionNotActive)),
         "got: {result:?}"
     );
-
-    drop(other_work);
-    lock.await;
     vault
         .unlock(TEST_PASSWORD, None)
         .await

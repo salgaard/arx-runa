@@ -184,12 +184,11 @@ pub(crate) async fn add_recovery_slot_and_return_phrase(
         current_key_source: None,
         argon2_params: test_parameters(),
         argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-        vault_db_path: vault.vault_db_path.clone(),
     };
     let cloud_arc: Arc<dyn CloudTransport> = Arc::new(vault.cloud.clone());
     setup_recovery(
         request,
-        &vault.session,
+        &vault.session.vault().unwrap(),
         cloud_arc.as_ref(),
         &mut vault.header,
         &vault.vault_id,
@@ -210,7 +209,7 @@ pub(crate) async fn upload_manifest_backup_for(vault: &TierOneVault) {
     upload_manifest_backup(
         &vault.vault_db_path,
         &sqlcipher_key,
-        &manifest_key,
+        &crate::crypto::ManifestKey::from_slice(&manifest_key),
         &vault.vault_id,
         &vault.cloud,
         staging_root.path(),
@@ -228,7 +227,7 @@ pub(crate) async fn upload_manifest_backup_payload_for(vault: &TierOneVault, pay
     let manifest_key: [u8; 32] = *keys.manifest_key.expose();
     let wire = encrypt_manifest_backup(
         Zeroizing::new(payload.to_vec()),
-        &manifest_key,
+        &crate::crypto::ManifestKey::from_slice(&manifest_key),
         &vault.vault_id,
     )
     .unwrap();
@@ -315,12 +314,11 @@ pub(crate) async fn add_recovery_slot_and_return_phrase_tier_two(
         current_key_source: Some(&key_source),
         argon2_params: test_parameters(),
         argon2_migration_intent: Argon2MigrationIntent::PreserveTrusted,
-        vault_db_path: vault.vault_db_path.clone(),
     };
     let cloud_arc: Arc<dyn CloudTransport> = Arc::new(vault.cloud.clone());
     setup_recovery(
         request,
-        &vault.session,
+        &vault.session.vault().unwrap(),
         cloud_arc.as_ref(),
         &mut vault.header,
         &vault.vault_id,
@@ -354,7 +352,7 @@ pub(crate) async fn upload_manifest_backup_for_tier_two(vault: &TierTwoVault) {
     upload_manifest_backup(
         &vault.vault_db_path,
         &sqlcipher_key,
-        &manifest_key,
+        &crate::crypto::ManifestKey::from_slice(&manifest_key),
         &vault.vault_id,
         &vault.cloud,
         staging_root.path(),

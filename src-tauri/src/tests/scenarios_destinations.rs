@@ -89,12 +89,14 @@ async fn test_destinations_receive_identical_blob_sets_after_sync() {
 
     // Open two independent metadata stores pointing at the same vault DB (simulating two
     // destination sessions reading the same local manifest).
-    let store_a = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store A must open");
-    let store_b = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store B must open");
+    let store_a =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store A must open");
+    let store_b =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store B must open");
     let staging_a = temp_dir();
     let staging_b = temp_dir();
 
@@ -166,9 +168,10 @@ async fn test_destination_blob_absent_after_delete_and_sync() {
     let kek = KeyEncryptionKey::from_bytes(derived.key_encryption_key);
     let sync_config = SyncConfig::default();
 
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let staging = temp_dir();
     let staging_pending = staging.path().join("pending");
     tokio::fs::create_dir_all(&staging_pending)
@@ -247,9 +250,10 @@ async fn test_sync_failure_on_one_destination_does_not_prevent_other_destination
     let manifest_key = ManifestKey::from_bytes(derived.manifest_key);
     let sync_config = SyncConfig::default();
 
-    let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-        .await
-        .expect("store must open");
+    let store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+            .await
+            .expect("store must open");
     let staging = temp_dir();
 
     let transport_a = MockCloudTransport::new();
@@ -340,9 +344,10 @@ impl VaultWithBackup {
     async fn create() -> Self {
         let vault = create_tier_one_vault().await;
         let derived = derive_vault_keys_tier_one(&vault);
-        let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &derived.sqlcipher_key)
-            .await
-            .unwrap();
+        let store =
+            SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &derived.sqlcipher_key)
+                .await
+                .unwrap();
         for (destination_id, is_primary) in [("primary-destination", true), (BACKUP_ID, false)] {
             insert_destination_session(&store, &destination(destination_id, is_primary))
                 .await
@@ -702,9 +707,10 @@ async fn test_backup_that_kept_deleted_files_loses_them_at_the_next_sync() {
         .unwrap();
 
     let keys = derive_vault_keys_tier_one(&vault.vault);
-    vault.store = SqlCipherMetadataStore::open(&vault.vault.vault_db_path, &keys.sqlcipher_key)
-        .await
-        .expect("the vault must still open");
+    vault.store =
+        SqlCipherMetadataStore::open_with_bytes(&vault.vault.vault_db_path, &keys.sqlcipher_key)
+            .await
+            .expect("the vault must still open");
 
     let mode_columns = vault.store.with_connection_blocking(|conn| {
         conn.query_row(
@@ -939,7 +945,7 @@ impl CloudTransport for SilentCloud {
 pub(super) struct StopsAnswering {
     cloud: MockCloudTransport,
     answers_left: std::sync::atomic::AtomicUsize,
-    has_stopped: tokio::sync::Notify,
+    pub(super) has_stopped: tokio::sync::Notify,
 }
 
 impl StopsAnswering {
@@ -1054,12 +1060,16 @@ async fn test_lock_stops_the_check_of_a_backup() {
     let session = &vault.vault.session;
 
     let backup = SilentCloud::default();
-    let check = session.run_until_locked(count_files_missing_from_backup(
-        &vault.store,
-        vault.staging.path(),
-        &backup,
-        &vault.vault.header,
-    ));
+    let open_vault = session.vault().unwrap();
+    let check = open_vault.run(async |_| {
+        count_files_missing_from_backup(
+            &vault.store,
+            vault.staging.path(),
+            &backup,
+            &vault.vault.header,
+        )
+        .await
+    });
     let lock = async {
         backup.asked.notified().await;
         session.lock().await;
@@ -1072,32 +1082,36 @@ async fn test_lock_stops_the_check_of_a_backup() {
     assert!(matches!(result, Err(AuthenticationError::SessionNotActive)));
 }
 
-/// A new primary storage and its login are saved in the vault. So that must finish before the lock does, and must
-/// not start after it.
+/// The check of a backup can take long. If the vault is locked and opened again meanwhile, the user doesn't expect that
+/// its storage still changes.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_nothing_is_changed_in_a_vault_that_is_locked() {
-    let vault = create_tier_one_vault().await;
-    let session = &vault.session;
-    let vault_id = vault.vault_id.to_uuid().to_string();
-    let another_vault_id = Uuid::new_v4().to_string();
-    assert!(
-        session
-            .begin_vault_operation(&another_vault_id)
+async fn test_storage_is_not_changed_by_a_command_from_before_a_lock() {
+    let vault = create_vault_on_disk(crate::auth::Tier::One).await;
+    let store = vault.open_store().await;
+    for (id, is_primary) in [("storage", true), ("backup", false)] {
+        insert_destination_session(&store, &destination(id, is_primary))
             .await
-            .is_err()
-    );
+            .unwrap();
+    }
+    drop(store);
+    let handle = vault.session.vault().unwrap();
+    vault.session.lock().await;
+    let session = vault.unlock(TEST_PASSWORD, None).await.unwrap();
 
-    let operation = session.begin_vault_operation(&vault_id).await.unwrap();
-    let mut lock = std::pin::pin!(session.lock());
-    let waited = tokio::time::timeout(Duration::from_millis(100), &mut lock).await;
-    assert!(waited.is_err(), "the lock must wait for what has started");
+    let result =
+        crate::ui::destination_commands::set_primary_destination("backup".to_owned(), true, handle)
+            .await;
+
     assert!(
-        session.begin_vault_operation(&vault_id).await.is_err(),
-        "nothing new may start once the vault is locking"
+        matches!(result, Err(crate::ui::error::IpcError::VaultLocked(_))),
+        "{result:?}"
     );
-
-    drop(operation);
-    lock.await;
-
-    assert!(session.begin_vault_operation(&vault_id).await.is_err());
+    let store = session.get_metadata_store().await.unwrap();
+    let primary = crate::storage::cloud::destination_session::get_primary_destination(&store)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(primary.destination_id, "storage");
+    drop(store);
+    session.lock().await;
 }

@@ -1,7 +1,7 @@
 # Decision-014: One open vault, and one way to lock it
 
 **Date**: 2026-12-29  
-**Status**: Accepted
+**Status**: Accepted. Corrected on 2026-12-30, while it was built: what `finish` is for, the timer, the keys and the updater
 
 ## Context
 
@@ -16,11 +16,19 @@ No part of the app owned the open vault. Its keys, database, login, ID and runni
 | | A lock | For |
 |---|---|---|
 | `run` | stops the work where it is, as a crash would | everything, unless it is in the next row |
-| `finish` | waits for it | short steps that belong together: the part of a key change on this computer, but not its upload, and making or removing the login of a share together with the note about it |
+| `finish` | waits for it | a few short steps on this computer that belong together, such as a key change without its upload. Never a cloud: it can take minutes, and the lock would wait |
+
+Only one `finish` runs at a time. So a file can't be saved with the old keys while the vault gets new ones, or into a database that is just being replaced.
 
 **There is one way to lock**, for the button, the timer, sleep, a removed USB drive, deleting the vault and the end of the app. Nobody can borrow the vault any more, the work is stopped, and the lock waits until the last key, the database and the login are really gone. Each of them holds a marker for that, also while another thread still uses it.
 
-**The timer** only counts while nothing is borrowed, so a long sync isn't stopped, and the 15 minutes start when it ends.
+**The timer** goes by the last sign that something happens, and by nothing else. A sign is a command, data that arrives from a file or a cloud, a pause that a cloud asks for, and the end of a command. So a long sync isn't stopped, and the 15 minutes start when it ends. That something is borrowed is no sign: reading from a network drive that is gone can take forever, and the vault would stay open.
+
+**The keys are shared, never copied.** Whoever works with one holds the same locked memory, and the lock waits until the last one is dropped.
+
+**The login of a share is made in `run`.** A lock can come between making it and the note about it, and then it is left in the cloud. That is harmless: nobody has got the package, on Backblaze B2 it ends after at most a week, and on Google Drive it only opens a folder with encrypted parts. When a share is revoked, its login goes first, so that the user sees that there is something left to do.
+
+**An update** is downloaded first, then the vault is locked, and then the installer starts.
 
 **The window starts over after a lock.** It loads itself again and asks the backend what to show. So nothing can be left in it, and an answer that comes too late has nowhere to go.
 
@@ -40,11 +48,12 @@ No part of the app owned the open vault. Its keys, database, login, ID and runni
 - **Repairing the old structure**, with one function around all commands that stops them. It would still have had five of the six kinds of mistakes in the simulation.
 - **Restarting the app at each lock.** It is little code and clears the most memory. But the app disappears for a moment, and an automatic lock could bring its window to the front.
 - **A session number in each call from the window**, so that an old call can't reach another vault. Not needed, because the window starts over.
-- **Packing small files when the vault is locked.** Not needed: they are safe in the database, and a sync packs them.
+- **Packing small files when the vault is locked.** Not needed: they are safe in the database, can be opened from there, and a sync packs them.
+- **Waiting up to ten seconds for a cloud** when the login of a share is made. A lock would be slow just when the connection is bad, and could still leave the login behind.
 
 ## Consequences
 
-- **A lock is now like a crash for the work that it stops.** So a gap that only a crash could hit before is hit more often. Each step that changes something in the cloud and notes it here needs a look: does it belong in `finish`, or can the note come first?
+- **A lock is now like a crash for the work that it stops.** So a gap that only a crash could hit before is hit more often. Each step that changes something in the cloud and notes it here needs a look: can the note come first, or can the next try find out?
 - A long sync keeps the vault open while nobody is at the computer. A very slow cloud can make that longer.
 - Removing the USB drive with the key file locks the vault, also during a sync. The next sync goes on. It can't work on macOS before issue 8 is fixed.
 - The memory of the window can't be wiped, only given back.

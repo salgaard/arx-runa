@@ -137,8 +137,9 @@ async fn finish_interrupted_change(
             Some(hex::encode(blake3::hash(key_file.as_slice()).as_bytes()));
     }
     // Before the old header is replaced, because an older version hasn't saved its salt.
-    if let Some(store) = session_manager.get_metadata_store().await
-        && let Err(error) = remember_replaced_salt(&store, replaced_salt).await
+    let store = session_manager.get_metadata_store().await;
+    if let Some(store) = &store
+        && let Err(error) = remember_replaced_salt(store, replaced_salt).await
     {
         tracing::warn!(?error, "Failed to save the salt of the old keys");
     }
@@ -148,5 +149,7 @@ async fn finish_interrupted_change(
             "Failed to put the vault header in place; the next unlock tries again"
         );
     }
-    note_cloud_keys(session_manager, false).await;
+    if let Some(store) = &store {
+        note_cloud_keys(store, false).await;
+    }
 }

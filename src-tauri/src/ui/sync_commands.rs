@@ -1,16 +1,13 @@
 //! Cloud sync commands.
 
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use secrecy::SecretBox;
 use tauri::State;
 use tauri::ipc::Channel;
-use zeroize::Zeroizing;
 
-use crate::auth::OperationGuard;
 use crate::auth::local_header::read_current_header;
-use crate::crypto::{ManifestKey, SqlcipherKey, VaultId};
+use crate::auth::session::{OpenVault, VaultHandle};
+use crate::crypto::VaultId;
 use crate::storage::SqlCipherMetadataStore;
 use crate::storage::cloud::backup::sync_to_destination;
 use crate::storage::cloud::destination_session::{
@@ -29,14 +26,13 @@ use crate::storage::cloud::{
 use crate::storage::device_id::get_or_create_device_id;
 use crate::storage::metadata_store::MetadataStore;
 use crate::ui::commands_common::{
-    ProgressChannel, connected_storage, connector, lock_out_sync, require_active_session,
+    ProgressChannel, connected_storage, lock_out_sync, require_active_session,
 };
 use crate::ui::error::IpcError;
 use crate::ui::state::AppState;
 use crate::ui::types::{
     DestinationHealth, ReconcileResult, SyncProgressUpdate, SyncResult, SyncStatus,
 };
-use crate::ui::vault_paths::{resolve_vault_by_id, vault_staging_dir};
 
 // ---------------------------------------------------------------------------
 // Private helpers
@@ -48,37 +44,24 @@ use crate::ui::vault_paths::{resolve_vault_by_id, vault_staging_dir};
 ///
 /// Shared by [`sync_to_cloud`] and the post-phrase-recovery auto-repair so both
 /// reconcile a stale cloud snapshot identically. The caller is responsible for
-/// session/`sync_mutex` guarding and for reading the vault header.
+/// keeping other syncs out, and for reading the vault header.
 pub(crate) async fn push_active_vault(
-    state: &AppState,
-    vault_id: &str,
-    db_path: &std::path::Path,
+    vault: &OpenVault,
     vault_header: &VaultHeader,
     progress_fn: &(dyn Fn(u32, u32, Option<&str>) + Send + Sync),
 ) -> Result<PushReport, IpcError> {
-    let staging_dir = vault_staging_dir(vault_id);
-
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db = &*db_store;
-    let cloud_transport = connected_storage(state).await?;
-
-    let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
-    let manifest_key = extract_manifest_key(&state.session_manager).await?;
-
-    state.session_manager.pack_small_files().await?;
-
+    let store = vault.store()?;
+    let keys = vault.keys();
+    let storage = connected_storage(vault).await?;
+    vault.pack_small_files().await?;
     push_vault(
-        db_path,
-        &sqlcipher_key,
-        &manifest_key,
-        db,
-        &*cloud_transport,
+        vault.database_path(),
+        &keys.sqlcipher_key,
+        &keys.manifest_key,
+        &store,
+        &*storage,
         vault_header,
-        &staging_dir,
+        vault.staging_directory(),
         &SyncConfig::default(),
         Some(progress_fn),
     )
@@ -117,34 +100,6 @@ fn now_iso8601() -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
-/// Builds `SqlcipherKey` inside the session closure — raw bytes never escape.
-async fn extract_sqlcipher_key(
-    session_manager: &crate::auth::SessionManager,
-) -> Result<SqlcipherKey, IpcError> {
-    session_manager
-        .with_sqlcipher_key(|k| {
-            let mut boxed = Box::new([0u8; 32]);
-            boxed.copy_from_slice(k);
-            SqlcipherKey::from_secret_box(SecretBox::new(boxed))
-        })
-        .await
-        .map_err(IpcError::from)
-}
-
-/// Builds `ManifestKey` inside the session closure — raw bytes never escape.
-async fn extract_manifest_key(
-    session_manager: &crate::auth::SessionManager,
-) -> Result<ManifestKey, IpcError> {
-    session_manager
-        .with_manifest_key(|k| {
-            let mut boxed = Box::new([0u8; 32]);
-            boxed.copy_from_slice(k);
-            ManifestKey::from_secret_box(SecretBox::new(boxed))
-        })
-        .await
-        .map_err(IpcError::from)
-}
-
 // ---------------------------------------------------------------------------
 // Tauri IPC commands
 // ---------------------------------------------------------------------------
@@ -156,24 +111,12 @@ async fn extract_manifest_key(
 #[tauri::command]
 pub async fn sync_to_cloud(
     progress: Channel<SyncProgressUpdate>,
+    vault: VaultHandle,
     state: State<'_, AppState>,
 ) -> Result<SyncResult, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
-    let _sync_guard = state
-        .sync_mutex
-        .try_lock()
-        .map_err(|_| IpcError::InternalError("Sync already in progress".into()))?;
-
-    let vault_id = state
-        .session_manager
-        .active_vault_id()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let (vault_id, db_path, header_path) = resolve_vault_by_id(&vault_id)?;
-
-    let vault_header = read_current_header(&header_path).await?;
+    let _sync_guard = vault
+        .lock_out_sync()
+        .ok_or_else(|| IpcError::InternalError("Sync already in progress".into()))?;
 
     // Wrap the Tauri channel in a ProgressChannel to gracefully handle
     // closed connections (M3: Streaming Progress Channel Validation)
@@ -191,15 +134,13 @@ pub async fn sync_to_cloud(
         }
     };
 
-    let push_report =
-        push_active_vault(&state, &vault_id, &db_path, &vault_header, &progress_fn).await?;
-
-    // Update cached sync status.
-    *state.sync_status.write().await = SyncStatus {
-        syncing: false,
-        last_synced_at: Some(now_iso8601()),
-        pending_changes: 0,
-    };
+    let push = vault.run(async |vault| {
+        let vault_header = read_current_header(&vault.header_path()?).await?;
+        let push_report = push_active_vault(vault, &vault_header, &progress_fn).await?;
+        vault.note_sync(now_iso8601());
+        Ok::<_, IpcError>(push_report)
+    });
+    let push_report = push.await??;
 
     crate::ui::events::emit_sync_status(&state).await;
 
@@ -212,29 +153,101 @@ pub async fn sync_to_cloud(
     })
 }
 
-/// Adds the files that only this device has to the list that was downloaded.
+/// Downloads the list of files in the cloud to the vault's staging folder.
+async fn fetch_list(
+    vault: &OpenVault,
+    progress: &Channel<SyncProgressUpdate>,
+) -> Result<FetchedManifest, IpcError> {
+    let staging_dir = vault.staging_directory();
+    let vault_header = read_current_header(&vault.header_path()?).await?;
+    let keys = vault.keys();
+    let cloud_transport = connected_storage(vault).await?;
+    // Nothing is written here, but with other keys in the cloud nothing can be read either.
+    let stored_copy = check_folder_before_writing(
+        &*cloud_transport,
+        staging_dir,
+        &vault_header,
+        &*vault.store()?,
+        &keys.manifest_key,
+        &keys.sqlcipher_key,
+    )
+    .await?;
+
+    let _ = progress.send(SyncProgressUpdate {
+        percent: 0,
+        current_file: Some("Downloading cloud manifest".to_owned()),
+        files_processed: 0,
+        files_total: 1,
+    });
+
+    // One from a pull that was stopped halfway.
+    remove_pulled_database(staging_dir).await?;
+    let crypto_vault_id = uuid::Uuid::parse_str(vault.id())
+        .map_err(|_| IpcError::InternalError("An error occurred".into()))
+        .map(VaultId::from_uuid)?;
+    download_manifest_to_pull(
+        &stored_copy,
+        &*cloud_transport,
+        staging_dir,
+        &keys.manifest_key,
+        &crypto_vault_id,
+        &vault_header.argon2_salt,
+        &pulled_database_path(staging_dir),
+        &keys.sqlcipher_key,
+    )
+    .await
+    .map_err(|e| IpcError::CloudError(format!("manifest download: {e}")))
+}
+
+/// Gives the vault the list that was downloaded, together with the files that only this device has. Returns the files
+/// that got another name.
 ///
-/// Returns the files that got another name, and a guard: the lock waits for it, so that it doesn't come in
-/// the middle of the replacement.
-///
-/// The user can have opened another vault during the download, or have given this one new keys with a
-/// recovery. Both must fail here. So this uses the key that the vault has now, which doesn't open a list
-/// with the old one.
-async fn complete_pull(
-    state: &AppState,
-    vault_id: &str,
+/// A lock must wait for this, or it would come in the middle of the replacement.
+async fn take_over_list(
+    vault: &OpenVault,
     fetched: &FetchedManifest,
-    staging_dir: &std::path::Path,
-) -> Result<(Vec<String>, OperationGuard), IpcError> {
-    let operation = state.session_manager.begin_vault_operation(vault_id);
-    let operation = operation.await?;
-    let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
-    let sqlcipher_key = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
-    // A pull only brings along files that have blobs.
-    state.session_manager.pack_small_files().await?;
-    let conflicts_renamed =
-        complete_pulled_database(fetched, operation.store(), &sqlcipher_key, staging_dir).await?;
-    Ok((conflicts_renamed, operation.close_store()))
+) -> Result<Vec<String>, IpcError> {
+    let staging_dir = vault.staging_directory();
+    let keys = vault.keys();
+    // Before the replacement, so that a failure leaves the vault as it was.
+    let completed = async {
+        // A pull only brings along files that have blobs.
+        vault.pack_small_files().await?;
+        let store = vault.store()?;
+        let completed =
+            complete_pulled_database(fetched, &store, &keys.sqlcipher_key, staging_dir).await?;
+        Ok::<_, IpcError>(completed)
+    }
+    .await;
+    if completed.is_err() {
+        discard_pulled_database(staging_dir).await;
+    }
+    let conflicts_renamed = completed?;
+
+    // Replace the local vault DB with the downloaded cloud manifest so that
+    // device2 adopts the authoritative cloud state (including its root node
+    // UUID and complete file hierarchy) rather than attempting a partial merge
+    // that fails when devices have divergent root UUIDs.
+    // Others may still have the database for a moment, so the replacement tries it several times.
+    vault.close_store();
+    let database_path = vault.database_path();
+    // A lock waits for this, but not until a virus scanner has closed the file.
+    let lock_is_waiting = || vault.is_locking();
+    if let Err(error) = replace_database(database_path, staging_dir, lock_is_waiting).await {
+        match reopen_after_failed_replacement(database_path, &keys.sqlcipher_key, staging_dir).await
+        {
+            Ok(recovered) => vault.replace_store(recovered),
+            Err(open_error) => {
+                tracing::error!(?open_error, "the vault's database can't be opened any more");
+            }
+        }
+        return Err(IpcError::InternalError(format!(
+            "replace vault DB: {error}"
+        )));
+    }
+    let store = SqlCipherMetadataStore::open(database_path, &keys.sqlcipher_key).await?;
+    vault.replace_store(store);
+    Ok(conflicts_renamed)
 }
 
 /// Replaces the list of files on this device with the one from the cloud, and adds the files that only
@@ -245,70 +258,14 @@ async fn complete_pull(
 #[tauri::command]
 pub async fn pull_and_reconcile(
     progress: Channel<SyncProgressUpdate>,
+    vault: VaultHandle,
     state: State<'_, AppState>,
 ) -> Result<ReconcileResult, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     // This replaces the database, so what others write to it meanwhile would be lost.
-    let _sync_guard = lock_out_sync(&state)?;
+    let _sync_guard = lock_out_sync(&vault)?;
 
-    let vault_id = state
-        .session_manager
-        .active_vault_id()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let (vault_id, vault_db_path, header_path) = resolve_vault_by_id(&vault_id)?;
-
-    let staging_dir = vault_staging_dir(&vault_id);
-    let probe_path = pulled_database_path(&staging_dir);
-
-    let vault_header = read_current_header(&header_path).await?;
-    let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
-    let manifest_key = extract_manifest_key(&state.session_manager).await?;
-    let cloud_transport = connected_storage(&state).await?;
-    let stored_copy = {
-        let operation = state.session_manager.begin_vault_operation(&vault_id);
-        let db_store = operation.await?.into_store();
-        // Nothing is written here, but with other keys in the cloud nothing can be read either.
-        check_folder_before_writing(
-            &*cloud_transport,
-            &staging_dir,
-            &vault_header,
-            &db_store,
-            &manifest_key,
-            &sqlcipher_key,
-        )
-        .await?
-    };
-
-    let manifest_key_bytes = Zeroizing::new(manifest_key.with_exposed(|bytes| *bytes));
-
-    let _ = progress.send(SyncProgressUpdate {
-        percent: 0,
-        current_file: Some("Downloading cloud manifest".to_owned()),
-        files_processed: 0,
-        files_total: 1,
-    });
-
-    // One from a pull that was stopped halfway.
-    remove_pulled_database(&staging_dir).await?;
-    let crypto_vault_id = uuid::Uuid::parse_str(&vault_id)
-        .map_err(|_| IpcError::InternalError("An error occurred".into()))
-        .map(VaultId::from_uuid)?;
-
-    let fetched = download_manifest_to_pull(
-        &stored_copy,
-        &*cloud_transport,
-        &staging_dir,
-        &manifest_key_bytes,
-        &crypto_vault_id,
-        &vault_header.argon2_salt,
-        &probe_path,
-        &sqlcipher_key,
-    )
-    .await
-    .map_err(|e| IpcError::CloudError(format!("manifest download: {e}")))?;
+    let fetch = vault.run(async |vault| fetch_list(vault, &progress).await);
+    let fetched = fetch.await??;
 
     let _ = progress.send(SyncProgressUpdate {
         percent: 25,
@@ -317,79 +274,37 @@ pub async fn pull_and_reconcile(
         files_total: 1,
     });
 
-    // Before the replacement, so that a failure leaves the vault as it was.
-    let completed = complete_pull(&state, &vault_id, &fetched, &staging_dir).await;
-    if completed.is_err() {
-        discard_pulled_database(&staging_dir).await;
-    }
-    let (conflicts_renamed, replacement_guard) = completed?;
-    let sqlcipher_key_bytes = Zeroizing::new(sqlcipher_key.with_exposed(|bytes| *bytes));
+    let replacement = vault.finish(async |vault| take_over_list(vault, &fetched).await);
+    let conflicts_renamed = replacement.await??;
 
-    // Replace the local vault DB with the downloaded cloud manifest so that
-    // device2 adopts the authoritative cloud state (including its root node
-    // UUID and complete file hierarchy) rather than attempting a partial merge
-    // that fails when devices have divergent root UUIDs.
-    // Drop the existing store — signals WAL checkpoint intent; outstanding Arc
-    // clones release naturally as handlers complete their in-flight ops.
-    state
-        .session_manager
-        .replace_metadata_store(None)
-        .await
-        .map_err(IpcError::from)?;
+    let end = vault.run(async |vault| {
+        // Read cloud_counter from the newly opened DB (it matches the manifest backup counter).
+        // The queue of deletions waits for the next push. Until the cloud has a list with those deletions,
+        // another device can add the files again.
+        let cloud_counter = vault
+            .store()?
+            .get_meta("snapshot_counter")
+            .await?
+            .ok_or_else(|| {
+                IpcError::InternalError("snapshot_counter missing from manifest".into())
+            })?
+            .parse::<u64>()
+            .map_err(|_| {
+                IpcError::InternalError("snapshot_counter is not a valid integer".into())
+            })?;
 
-    // A lock waits for the guard, but not until a virus scanner has closed the file.
-    let lock_is_waiting = || state.session_manager.begin_operation().is_err();
-    if let Err(error) = replace_database(&vault_db_path, &staging_dir, lock_is_waiting).await {
-        match reopen_after_failed_replacement(&vault_db_path, &sqlcipher_key_bytes, &staging_dir)
-            .await
-        {
-            Ok(recovered) => {
-                let _ = state
-                    .session_manager
-                    .replace_metadata_store(Some(Arc::new(recovered)))
-                    .await;
-            }
-            Err(open_error) => {
-                tracing::error!(?open_error, "the vault's database can't be opened any more");
-            }
-        }
-        return Err(IpcError::InternalError(format!(
-            "replace vault DB: {error}"
-        )));
-    }
+        let _ = progress.send(SyncProgressUpdate {
+            percent: 100,
+            current_file: None,
+            files_processed: 0,
+            files_total: 0,
+        });
 
-    let new_db = Arc::new(
-        SqlCipherMetadataStore::open(&vault_db_path, &sqlcipher_key_bytes)
-            .await
-            .map_err(IpcError::from)?,
-    );
-    state
-        .session_manager
-        .replace_metadata_store(Some(new_db.clone()))
-        .await
-        .map_err(IpcError::from)?;
-    drop(replacement_guard);
-
-    // Read cloud_counter from the newly opened DB (it matches the manifest backup counter).
-    // The queue of deletions waits for the next push. Until the cloud has a list with those deletions,
-    // another device can add the files again.
-    let cloud_counter = new_db
-        .get_meta("snapshot_counter")
-        .await
-        .map_err(IpcError::from)?
-        .ok_or_else(|| IpcError::InternalError("snapshot_counter missing from manifest".into()))?
-        .parse::<u64>()
-        .map_err(|_| IpcError::InternalError("snapshot_counter is not a valid integer".into()))?;
-
-    let _ = progress.send(SyncProgressUpdate {
-        percent: 100,
-        current_file: None,
-        files_processed: 0,
-        files_total: 0,
+        // Best-effort: revoke shares that have passed their expiry deadline.
+        crate::ui::sharing_commands::sweep_expired_shares(vault).await;
+        Ok::<_, IpcError>(cloud_counter)
     });
-
-    // Best-effort: revoke shares that have passed their expiry deadline.
-    crate::ui::sharing_commands::sweep_expired_shares(&state).await;
+    let cloud_counter = end.await??;
 
     crate::ui::events::emit_sync_status(&state).await;
 
@@ -414,43 +329,35 @@ pub async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, I
 pub async fn sync_backup(
     destination_id: Option<String>,
     progress: Channel<SyncProgressUpdate>,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<SyncResult, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
+    let _sync_guard = vault
+        .lock_out_sync()
+        .ok_or_else(|| IpcError::InternalError("Sync already in progress".into()))?;
+    let backup =
+        vault.run(async |vault| back_up(vault, destination_id.as_deref(), &progress).await);
+    backup.await?
+}
 
-    let _sync_guard = state
-        .sync_mutex
-        .try_lock()
-        .map_err(|_| IpcError::InternalError("Sync already in progress".into()))?;
-
-    let vault_id = state
-        .session_manager
-        .active_vault_id()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-
-    let (_, db_path, header_path) = resolve_vault_by_id(&vault_id)?;
-
-    let staging_dir = vault_staging_dir(&vault_id);
+async fn back_up(
+    vault: &OpenVault,
+    destination_id: Option<&str>,
+    progress: &Channel<SyncProgressUpdate>,
+) -> Result<SyncResult, IpcError> {
+    let staging_dir = vault.staging_directory();
 
     // Parse header once before the destination loop so sensitive fields can be stripped.
-    let vault_header = read_current_header(&header_path).await?;
+    let vault_header = read_current_header(&vault.header_path()?).await?;
 
-    let sqlcipher_key = extract_sqlcipher_key(&state.session_manager).await?;
-    let manifest_key = extract_manifest_key(&state.session_manager).await?;
-    let crypto_vault_id = uuid::Uuid::parse_str(&vault_id)
+    let keys = vault.keys();
+    let crypto_vault_id = uuid::Uuid::parse_str(vault.id())
         .map_err(|_| IpcError::InternalError("An error occurred".into()))
         .map(VaultId::from_uuid)?;
 
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+    let db_store = vault.store()?;
     let db = &*db_store;
 
-    state.session_manager.pack_small_files().await?;
+    vault.pack_small_files().await?;
 
     // Collect backup destinations, optionally filtered by ID.
     let all_sessions = list_destination_sessions(db)
@@ -461,11 +368,7 @@ pub async fn sync_backup(
     let backup_dests: Vec<DestinationSession> = all_sessions
         .into_iter()
         .filter(|d| !d.is_primary)
-        .filter(|d| {
-            destination_id
-                .as_ref()
-                .is_none_or(|id| &d.destination_id == id)
-        })
+        .filter(|d| destination_id.is_none_or(|id| d.destination_id == id))
         .filter(|d| {
             if d.destination_type == DestinationType::LocalPath {
                 let owned = d.device_id.as_deref() == Some(current_device_id.as_str());
@@ -499,14 +402,13 @@ pub async fn sync_backup(
         chunks.iter().map(|c| c.blob_name.clone()).collect();
 
     // Per-invocation temp directory — unique UUID prevents races with any concurrent call
-    // that somehow bypasses the sync_mutex (belt-and-suspenders), and also lets downloaded
+    // that somehow bypasses the guard (belt-and-suspenders), and also lets downloaded
     // blobs be reused across multiple backups without re-downloading from primary.
     let mirror_temp_dir = staging_dir
         .join("mirror-temp")
         .join(uuid::Uuid::new_v4().to_string());
 
-    let connector = connector(&state).await?;
-    let primary_transport = state.cloud_transport.read().await.clone();
+    let primary_transport = vault.storage();
 
     let mut total_uploaded: u32 = 0;
     let mut total_deleted: u32 = 0;
@@ -524,7 +426,7 @@ pub async fn sync_backup(
     };
 
     for dest in &backup_dests {
-        let transport = match connector.connect(dest) {
+        let transport = match vault.connector().connect(dest) {
             Ok(transport) => transport,
             // The vault was locked, so there is nobody to copy the next one for.
             Err(error @ CloudTransportError::ConnectionClosed) => {
@@ -545,29 +447,22 @@ pub async fn sync_backup(
             }
         };
 
-        let backup = sync_to_destination(
+        let result = sync_to_destination(
             &dest.destination_id,
             &all_blob_names,
             &*transport,
             &*primary_transport,
             db,
-            &db_path,
-            &sqlcipher_key,
-            &manifest_key,
+            vault.database_path(),
+            &keys.sqlcipher_key,
+            &keys.manifest_key,
             &crypto_vault_id,
             &vault_header,
-            &staging_dir,
+            staging_dir,
             &mirror_temp_dir,
             &report_progress,
-        );
-        // Otherwise it would go on after a lock, fail for every file that is left, and note all of them.
-        let result = match state.session_manager.run_until_locked(backup).await {
-            Ok(result) => result,
-            Err(error) => {
-                first_error.get_or_insert(error.into());
-                break;
-            }
-        };
+        )
+        .await;
 
         match result {
             Ok(counts) => {

@@ -17,5 +17,6 @@ pub use decrypt_file::{
     decrypt_epoch_file, decrypt_epoch_file_to_memory, decrypt_file, decrypt_file_range_to_memory,
     decrypt_file_to_memory,
 };
+pub(crate) use destination_file::save_contents;
 pub use encrypt_file::{encrypt_bytes, encrypt_file};
-pub(crate) use encrypted_file::{EncryptedChunk, EncryptedFile, LARGEST_BLOB_BYTES};
+pub(crate) use encrypted_file::{EncryptedChunk, EncryptedFile, LARGEST_BLOB_BYTES, Progress};

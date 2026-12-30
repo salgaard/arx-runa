@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 use std::path::Path;
 
 use crate::auth::local_header::read_current_header;
+use crate::auth::session::{OpenVault, VaultHandle};
 use crate::storage::cloud::backup::count_files_missing_from_backup;
 use crate::storage::cloud::chosen_storage::{ChosenStorage, StorageUse};
 use crate::storage::cloud::destination_session::{
@@ -22,16 +23,12 @@ use crate::storage::cloud::{
 };
 use crate::storage::{MetadataStore, SyncError};
 
-use crate::ui::commands_common::{
-    connect_primary_destination, connector, lock_out_sync, rclone_binary_path,
-    require_active_session,
-};
+use crate::ui::commands_common::{lock_out_sync, rclone_binary_path, require_active_session};
 use crate::ui::error::IpcError;
 use crate::ui::state::{AppState, OAuthSetupHandle, PendingDriveSelection};
 use crate::ui::types::{
     BeginOauthSetupResponse, DestinationEntry, DriveChoice, OauthPollResponse, SetPrimaryResult,
 };
-use crate::ui::vault_paths::{resolve_vault_by_id, vault_staging_dir};
 
 /// Returns `true` when the given rclone backend type supports file sharing.
 ///
@@ -179,87 +176,63 @@ pub async fn delete_destination(
 /// Changes nothing and says why if files are missing from the backup, unless
 /// `allow_missing_files` is set. The user decides, because the old primary may be gone for good.
 ///
-/// Also hot-swaps `AppState.cloud_transport` so subsequent syncs use the new
-/// primary without requiring a lock/unlock cycle.
+/// The next sync goes to the new primary, without a lock and unlock.
 #[tauri::command]
 pub async fn set_primary_destination(
     destination_id: String,
     allow_missing_files: bool,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<SetPrimaryResult, IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
-
     if destination_id.is_empty() {
         return Err(IpcError::InvalidInput(
             "Destination ID must not be empty".into(),
         ));
     }
 
-    let vault_id = state
-        .session_manager
-        .active_vault_id()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-
     // A sync queues files for the backups as they are when it starts.
-    let _sync_guard = lock_out_sync(&state)?;
+    let _sync_guard = lock_out_sync(&vault)?;
 
     if !allow_missing_files {
-        // Can take minutes, so the lock must not wait for it.
-        let check = count_files_missing_from(&state, &vault_id, &destination_id);
-        match state.session_manager.run_until_locked(check).await?? {
+        let check = vault.run(async |vault| count_files_missing_from(vault, &destination_id).await);
+        match check.await?? {
             Some(0) => {}
             Some(count) => return Ok(SetPrimaryResult::FilesMissing { count }),
             None => return Ok(SetPrimaryResult::NotChecked),
         }
     }
 
-    let operation = state
-        .session_manager
-        .begin_vault_operation(&vault_id)
-        .await?;
-    let db = operation.store();
-
-    set_primary_destination_in_db(db, &destination_id)
-        .await
-        .map_err(IpcError::from)?;
-    // If the new connection fails, no sync may go to the old storage any more.
-    state.reset_cloud_transport().await;
-
-    let new_primary = get_primary_destination(db)
-        .await
-        .map_err(IpcError::from)?
-        .ok_or_else(|| IpcError::InternalError("Primary destination missing after swap".into()))?;
-
-    connect_primary_destination(&state, db, &new_primary).await?;
-    Ok(SetPrimaryResult::Changed)
+    let change = vault.finish(async |vault| {
+        let store = vault.store()?;
+        set_primary_destination_in_db(&store, &destination_id).await?;
+        // Whatever fails after this, no sync may go to the old storage any more.
+        vault.connect_storage(None).await?;
+        let new_primary = get_primary_destination(&store).await?.ok_or_else(|| {
+            IpcError::InternalError("Primary destination missing after swap".into())
+        })?;
+        vault.connect_storage(Some(&new_primary)).await?;
+        Ok(SetPrimaryResult::Changed)
+    });
+    change.await?
 }
 
 /// Counts the files that would be lost if this backup became the primary storage. Returns
 /// `None` if the backup can't be checked.
 async fn count_files_missing_from(
-    state: &AppState,
-    vault_id: &str,
+    vault: &OpenVault,
     destination_id: &str,
 ) -> Result<Option<u32>, IpcError> {
-    let db = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+    let db = vault.store()?;
     let destination = list_destination_sessions(&db)
         .await?
         .into_iter()
         .find(|session| session.destination_id == destination_id)
         .ok_or_else(|| IpcError::NotFound("Destination not found".into()))?;
 
-    let (_, _, header_path) = resolve_vault_by_id(vault_id)?;
-    let vault_header = read_current_header(&header_path).await?;
+    let vault_header = read_current_header(&vault.header_path()?).await?;
 
-    let transport = connector(state).await?.connect(&destination)?;
-    let staging_dir = vault_staging_dir(vault_id);
-    match count_files_missing_from_backup(&db, &staging_dir, &*transport, &vault_header).await {
+    let transport = vault.connector().connect(&destination)?;
+    let staging_dir = vault.staging_directory();
+    match count_files_missing_from_backup(&db, staging_dir, &*transport, &vault_header).await {
         Ok(count) => Ok(Some(count)),
         Err(SyncError::Transport { source }) => {
             tracing::warn!(error = %source, "could not check the new primary destination");
@@ -313,23 +286,31 @@ fn leads_to_same_vault(found: Option<&str>, vault_id: &str, was_synced: bool) ->
 pub async fn replace_google_drive_login(
     destination_id: String,
     login: Login,
-    state: State<'_, AppState>,
+    vault: VaultHandle,
 ) -> Result<(), IpcError> {
-    state.session_manager.reset_timer().await;
-    require_active_session(&state).await?;
+    let _sync_guard = lock_out_sync(&vault)?;
 
-    let _sync_guard = lock_out_sync(&state)?;
+    let check =
+        vault.run(async |vault| destination_with_new_login(vault, &destination_id, &login).await);
+    let destination = check.await??;
 
-    let vault_id = state
-        .session_manager
-        .active_vault_id()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
-    let db_store = state
-        .session_manager
-        .get_metadata_store()
-        .await
-        .ok_or_else(|| IpcError::VaultLocked("Vault is locked".into()))?;
+    let change = vault.finish(async |vault| {
+        update_destination_login(&*vault.store()?, &destination).await?;
+        if destination.is_primary {
+            vault.connect_storage(Some(&destination)).await?;
+        }
+        Ok(())
+    });
+    change.await?
+}
+
+/// Returns the destination with the new login, after checking that it leads to this vault.
+async fn destination_with_new_login(
+    vault: &OpenVault,
+    destination_id: &str,
+    login: &Login,
+) -> Result<DestinationSession, IpcError> {
+    let db_store = vault.store()?;
     let db = &*db_store;
 
     let mut destination = list_destination_sessions(db)
@@ -338,10 +319,10 @@ pub async fn replace_google_drive_login(
         .into_iter()
         .find(|session| session.destination_id == destination_id)
         .ok_or_else(|| IpcError::NotFound("Destination not found".into()))?;
-    destination.login = with_new_google_login(&destination.login, &login)?;
+    destination.login = with_new_google_login(&destination.login, login)?;
 
-    let connection = connector(&state).await?.connect(&destination)?;
-    let found = read_cloud_vault_id(&*connection, &vault_staging_dir(&vault_id))
+    let connection = vault.connector().connect(&destination)?;
+    let found = read_cloud_vault_id(&*connection, vault.staging_directory())
         .await
         .map_err(|error| {
             tracing::warn!(error = %error, "could not check the new Google login");
@@ -355,7 +336,6 @@ pub async fn replace_google_drive_login(
                 ),
             }
         })?;
-    drop(connection);
 
     let was_synced = !destination.is_primary
         || db
@@ -363,25 +343,13 @@ pub async fn replace_google_drive_login(
             .await
             .map_err(IpcError::from)?
             .is_some();
-    if !leads_to_same_vault(found.as_deref(), &vault_id, was_synced) {
+    if !leads_to_same_vault(found.as_deref(), vault.id(), was_synced) {
         return Err(IpcError::InvalidInput(
             "This vault isn't in that Google account. Sign in with the account you used before."
                 .into(),
         ));
     }
-
-    // The check above can take a while, and the vault may have been locked meanwhile.
-    let operation = state
-        .session_manager
-        .begin_vault_operation(&vault_id)
-        .await?;
-    update_destination_login(operation.store(), &destination)
-        .await
-        .map_err(IpcError::from)?;
-    if destination.is_primary {
-        connect_primary_destination(&state, operation.store(), &destination).await?;
-    }
-    Ok(())
+    Ok(destination)
 }
 
 /// Begin a Google Drive OAuth setup flow with the user's own Google client ID.

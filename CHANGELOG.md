@@ -25,6 +25,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Everything in the cloud starts faster, because the program that talks to it (rclone) now stays ready while the vault is open.
 - After you delete many files, the next sync is much faster, because it deletes several of them in the cloud at the same time. Before, thousands of files could take hours. Stopping a share is faster too.
 - The bar on the "Sync" button moves with every part of a file that is uploaded or deleted. Before, it stood still until all of them were done.
+- In a vault that packs small files together, you can open, save and share a new small file at once. Before, you had to sync or lock the vault first.
 - If a cloud asks Arx Runa to wait after many requests, as OneDrive does, the bottom of the window says until when. Before, it looked as if the sync hung.
 
 **Fixed: problems that could lose files or lock you out**
@@ -44,6 +45,7 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Files from an interrupted sync never reached the backups. The next sync now copies what is missing.
 - If the new list of files couldn't be copied to a backup, the contents of deleted files were still removed from it. The old list there then had files that couldn't be opened.
 - "Pull latest" could run during a sync, and lose what the sync had just saved.
+- A file that you added during "Pull & Sync" could disappear without an error. So could one of the very first files of a vault, if you added two at the same moment.
 - Saving a file that somebody shared with you, for example as `photo.jpg`, deleted a file `photo.tmp` in the same folder.
 
 **Fixed: other problems**
@@ -53,6 +55,8 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - Files that you dropped on the window while others were still being added could be ignored without a word. A message now says that they weren't added.
 - A vault could be created without choosing where to store it, and then nothing could be synced. The form now says what is missing. If you have such a vault, a sync tells you how to add a storage.
 - In a vault with a key file, you couldn't change the password or the key file, or set up a recovery phrase, because Settings didn't ask for the key file.
+- The vault locked itself after 15 minutes without a click, also in the middle of a sync, a backup, a download or a video, and stopped it. It now stays open as long as something moves.
+- A sync, a download or sharing a file could go on for a while after you locked the vault. A lock now stops all of that at once.
 - A locked vault could still say that it would lock in a minute.
 - The clock at the bottom of the window is gone. It should have shown when the vault locks, but it stood still. You still get a message a minute before the vault locks.
 - If you chose OneDrive or Google Drive for a new vault, but didn't sign in, the vault was created in the storage that you had selected before.
@@ -77,7 +81,8 @@ What you notice in each version of Arx Runa, newest first. Versions before 0.1.9
 - When you opened a file that somebody shared with you, it was written unencrypted to the computer's temporary folder for a moment. It now stays in memory, like your own files. Older versions deleted it right after, but special software may still be able to restore it.
 - On Backblaze B2, files that you had deleted or replaced stayed in the cloud forever, also the old list of files. Somebody with an old password and access to the bucket could still open them. Arx Runa now removes old lists with every sync, and deleted files after 30 days. The first syncs can take a minute longer, and a long history can take a few of them. This doesn't work if you have connected B2 through its S3 address. On Google Drive and OneDrive, old lists can still stay for a while, see [issue 94](https://salgaard.github.io/arx-runa/known-issues.html).
 - After a change of the password or key file, the extra list of files that is uploaded for it is deleted for good from Google Drive, OneDrive and Backblaze B2. Before, it stayed in the trash.
-- While a vault is open, its keys are protected against being written to the system's swap file on the disk. After a change of the password or key file, that protection was gone. It now lasts until the vault is locked. Hibernation, crash dumps and copies that the app makes while it works aren't covered yet, see [issues 66, 111 and 113](https://salgaard.github.io/arx-runa/known-issues.html).
+- When you quit with Cmd+Q on a Mac, or when an update is installed, the vault is now locked first, as when you close the window. The automatic lock now also removes the encrypted parts of files that were downloaded to open them.
+- While a vault is open, its keys are protected against being written to the system's swap file on the disk. After a change of the password or key file, that protection was gone. It now lasts until the vault is locked. That now also covers the keys that an upload or a sync works with. Hibernation, crash dumps and some keys that are only needed for a moment aren't covered yet, see [issues 66, 111 and 113](https://salgaard.github.io/arx-runa/known-issues.html).
 - More copies of the vault's keys are wiped from memory after use.
 - The logins for your clouds are no longer in a file on the computer while the vault is open. They could also stay there after a crash, and are removed when you open the vault. Now they are only in memory, and gone when the vault is locked. Only while you sign in to OneDrive or Google Drive, there is still a temporary file, and it is now also removed right away if you cancel.
 - When you revoke a file that you shared from Backblaze B2, the other person's access key is now removed. Before, it worked until it expired, at most a week later.

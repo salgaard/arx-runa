@@ -89,9 +89,10 @@ mod tests {
     async fn vault_with_store() -> (TierOneVault, SqlCipherMetadataStore) {
         let vault = create_tier_one_vault().await;
         let keys = derive_vault_keys_tier_one(&vault);
-        let store = SqlCipherMetadataStore::open(&vault.vault_db_path, &keys.sqlcipher_key)
-            .await
-            .unwrap();
+        let store =
+            SqlCipherMetadataStore::open_with_bytes(&vault.vault_db_path, &keys.sqlcipher_key)
+                .await
+                .unwrap();
         (vault, store)
     }
 

@@ -6,7 +6,7 @@ use super::types::RotateKeyFileRequest;
 use crate::auth::TransportProvider;
 use crate::auth::error::AuthenticationError;
 use crate::auth::kdf::derive_master_key_into;
-use crate::auth::session::{SessionKeys, SessionManager};
+use crate::auth::session::{SessionKeys, VaultHandle};
 use crate::auth::staging;
 use crate::crypto::{VaultId, wrap_master_key_for_recovery};
 use crate::storage::cloud::vault_header::VaultHeader;
@@ -21,140 +21,142 @@ use crate::storage::cloud::vault_header::VaultHeader;
 /// file is changed on this computer, and the next sync updates the cloud.
 pub async fn rotate_key_file(
     request: RotateKeyFileRequest<'_>,
-    session_manager: &SessionManager,
+    vault: &VaultHandle,
     cloud_transport: &dyn TransportProvider,
     vault_header: &mut VaultHeader,
     vault_id: &VaultId,
 ) -> Result<bool, AuthenticationError> {
-    let _operation_guard = session_manager.begin_operation()?;
-
     if vault_header.tier != 2 {
         return Err(AuthenticationError::VaultHeaderInvalid);
     }
-    if session_manager.state().await != crate::auth::LifecycleState::Active {
-        return Err(AuthenticationError::SessionNotActive);
-    }
     check_place_for_new_key_file(&request.target_new_key_file_path).await?;
-    check_storage_before_key_change(cloud_transport, session_manager, vault_header).await?;
-
-    let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
-    let current_params = argon2_parameters_from_json(&vault_header.argon2_params);
-    let resolved_argon2_params = resolve_existing_vault_argon2(
-        &current_params,
-        &request.argon2_params,
-        request.argon2_migration_intent,
-    )?;
-
-    let current_key_file: Zeroizing<[u8; 32]> = {
-        let bytes = request
-            .current_key_source
-            .read_key()
-            .map_err(|_| AuthenticationError::InvalidCredentials)?;
-        let mut buffer: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-        buffer.copy_from_slice(bytes.as_slice());
-        buffer
-    };
-
-    let mut current_master_key: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-    derive_master_key_into(
-        request.password_bytes,
-        Some(&current_key_file),
-        &current_salt,
-        &current_params,
-        &mut current_master_key,
-    )?;
-    let current_session_keys = SessionKeys::from_master_key_bytes(&current_master_key)?;
-    drop(current_master_key);
-
-    let parent = request
-        .target_new_key_file_path
-        .parent()
-        .ok_or(AuthenticationError::VaultHeaderInvalid)?;
-    if !tokio::fs::try_exists(parent)
-        .await
-        .map_err(|_| AuthenticationError::VaultHeaderInvalid)?
-    {
-        return Err(AuthenticationError::VaultHeaderInvalid);
-    }
-    let mut new_key_file: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-    rand::rng().fill_bytes(new_key_file.as_mut_slice());
-    let new_key_file_blake3 = hex::encode(blake3::hash(new_key_file.as_slice()).as_bytes());
-
-    let (will_remove_slots, recovery_key_for_rewrap) =
-        match resolve_recovery_slot_action(vault_header, request.recovery_phrase, vault_id)? {
-            RecoverySlotAction::KeepAndRewrap(key) => (false, Some(key)),
-            RecoverySlotAction::Remove => (true, None),
-            RecoverySlotAction::NoSlots => (false, None),
-        };
-    staging::write_owner_only_new(&request.target_new_key_file_path, new_key_file.as_slice())
-        .await?;
-
-    let mut new_salt: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-    rand::rng().fill_bytes(new_salt.as_mut_slice());
-    let mut new_master_key: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
-    derive_master_key_into(
-        request.password_bytes,
-        Some(&new_key_file),
-        &new_salt,
-        &resolved_argon2_params,
-        &mut new_master_key,
-    )?;
-    let new_session_keys = SessionKeys::from_master_key_bytes(&new_master_key)?;
-
-    let mut new_header = vault_header.clone();
-    new_header.argon2_salt = encode_base64(new_salt.as_slice());
-    new_header.argon2_params = argon2_parameters_to_json(&resolved_argon2_params);
-    new_header.key_file_blake3 = Some(new_key_file_blake3);
-    if will_remove_slots {
-        new_header.recovery_slots.clear();
-    } else if let Some(recovery_key) = recovery_key_for_rewrap.as_ref() {
-        let master_key = master_key_from_array(&new_master_key);
-        let rewrapped = wrap_master_key_for_recovery(&master_key, recovery_key, vault_id)
-            .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
-        drop(master_key);
-        if let Some(slot) = new_header
-            .recovery_slots
-            .iter_mut()
-            .find(|slot| slot.method == "bip39")
+    // Everything that uses the keys is in `run` or `finish`, so that a lock waits until they are gone.
+    let preparation = vault.run(async |vault| {
+        check_storage_before_key_change(cloud_transport, vault, vault_header).await?;
+        let parent = request
+            .target_new_key_file_path
+            .parent()
+            .ok_or(AuthenticationError::VaultHeaderInvalid)?;
+        if !tokio::fs::try_exists(parent)
+            .await
+            .map_err(|_| AuthenticationError::VaultHeaderInvalid)?
         {
-            slot.wrapped_master_key = encode_base64(rewrapped.as_bytes());
+            return Err(AuthenticationError::VaultHeaderInvalid);
         }
-    }
-    drop(recovery_key_for_rewrap);
-    drop(new_master_key);
 
-    if let Err(failure) = change_vault_keys(
-        &request.vault_db_path,
-        &current_session_keys,
-        &new_session_keys,
-        std::slice::from_ref(&vault_header.argon2_salt),
-        &new_header,
-        vault_id,
-    )
-    .await
-    {
-        if failure.nothing_changed {
-            remove_file_if_exists(&request.target_new_key_file_path).await;
+        let current_salt = decode_base64_32(&vault_header.argon2_salt)?;
+        let current_params = argon2_parameters_from_json(&vault_header.argon2_params);
+        let resolved_argon2_params = resolve_existing_vault_argon2(
+            &current_params,
+            &request.argon2_params,
+            request.argon2_migration_intent,
+        )?;
+
+        let current_key_file: Zeroizing<[u8; 32]> = {
+            let bytes = request
+                .current_key_source
+                .read_key()
+                .map_err(|_| AuthenticationError::InvalidCredentials)?;
+            let mut buffer: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+            buffer.copy_from_slice(bytes.as_slice());
+            buffer
+        };
+
+        let mut current_master_key: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+        derive_master_key_into(
+            request.password_bytes,
+            Some(&current_key_file),
+            &current_salt,
+            &current_params,
+            &mut current_master_key,
+        )?;
+        let current_session_keys = SessionKeys::from_master_key_bytes(&current_master_key)?;
+        vault.hold_back_lock_for(&current_session_keys);
+        drop(current_master_key);
+
+        let mut new_key_file: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(new_key_file.as_mut_slice());
+        let new_key_file_blake3 = hex::encode(blake3::hash(new_key_file.as_slice()).as_bytes());
+
+        let (will_remove_slots, recovery_key_for_rewrap) =
+            match resolve_recovery_slot_action(vault_header, request.recovery_phrase, vault_id)? {
+                RecoverySlotAction::KeepAndRewrap(key) => (false, Some(key)),
+                RecoverySlotAction::Remove => (true, None),
+                RecoverySlotAction::NoSlots => (false, None),
+            };
+
+        let mut new_salt: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(new_salt.as_mut_slice());
+        let mut new_master_key: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+        derive_master_key_into(
+            request.password_bytes,
+            Some(&new_key_file),
+            &new_salt,
+            &resolved_argon2_params,
+            &mut new_master_key,
+        )?;
+        let new_session_keys = SessionKeys::from_master_key_bytes(&new_master_key)?;
+        vault.hold_back_lock_for(&new_session_keys);
+
+        let mut new_header = vault_header.clone();
+        new_header.argon2_salt = encode_base64(new_salt.as_slice());
+        new_header.argon2_params = argon2_parameters_to_json(&resolved_argon2_params);
+        new_header.key_file_blake3 = Some(new_key_file_blake3);
+        if will_remove_slots {
+            new_header.recovery_slots.clear();
+        } else if let Some(recovery_key) = recovery_key_for_rewrap.as_ref() {
+            let master_key = master_key_from_array(&new_master_key);
+            let rewrapped = wrap_master_key_for_recovery(&master_key, recovery_key, vault_id)
+                .map_err(|_| AuthenticationError::VaultHeaderInvalid)?;
+            drop(master_key);
+            if let Some(slot) = new_header
+                .recovery_slots
+                .iter_mut()
+                .find(|slot| slot.method == "bip39")
+            {
+                slot.wrapped_master_key = encode_base64(rewrapped.as_bytes());
+            }
         }
-        return Err(failure.into());
-    }
+        drop(recovery_key_for_rewrap);
+        Ok::<_, AuthenticationError>((
+            current_session_keys,
+            new_session_keys,
+            new_header,
+            new_key_file,
+        ))
+    });
+    let (current_session_keys, new_session_keys, new_header, new_key_file) = preparation.await??;
+
+    let change = vault.finish(async |vault| {
+        // Together with the change, so that a lock before it leaves no key file that opens nothing. The drive has just
+        // answered, and these are 32 bytes, so a lock can wait for it.
+        staging::write_owner_only_new(&request.target_new_key_file_path, new_key_file.as_slice())
+            .await?;
+        if let Err(failure) = change_vault_keys(
+            vault.database_path(),
+            &current_session_keys,
+            &new_session_keys,
+            std::slice::from_ref(&vault_header.argon2_salt),
+            &new_header,
+            vault_id,
+        )
+        .await
+        {
+            if failure.nothing_changed {
+                remove_file_if_exists(&request.target_new_key_file_path).await;
+            }
+            return Err(failure.into());
+        }
+        *vault_header = new_header;
+        vault
+            .replace_keys(new_session_keys, (&*vault_header).into())
+            .await
+    });
+    change.await??;
     drop(current_session_keys);
-    *vault_header = new_header;
+    let cloud_has_new_keys =
+        send_changed_keys(vault, vault_header, cloud_transport, vault_id).await;
 
-    session_manager
-        .swap_active_session(new_session_keys, (&*vault_header).into())
-        .await?;
-    let cloud_has_new_keys = upload_changed_keys(
-        vault_header,
-        &request.vault_db_path,
-        session_manager,
-        cloud_transport,
-        vault_id,
-    )
-    .await;
-
-    drop(new_salt);
-    drop(current_key_file);
     drop(new_key_file);
 
     Ok(cloud_has_new_keys)
@@ -278,11 +280,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -340,11 +341,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -374,11 +374,10 @@ mod tests {
             )),
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let phrase = setup_recovery(
             setup_request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -400,11 +399,10 @@ mod tests {
             recovery_phrase: Some(phrase_string.as_bytes()),
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -448,11 +446,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let result = rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -479,11 +476,10 @@ mod tests {
             )),
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let _phrase = setup_recovery(
             setup_request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -510,11 +506,10 @@ mod tests {
             recovery_phrase: Some(wrong_phrase.as_bytes()),
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let result = rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -539,11 +534,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let result = rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -576,11 +570,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let result = rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -607,12 +600,11 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
 
         let result = rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut header,
             &vault.vault_id,
@@ -651,11 +643,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let result = rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &failing_cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -740,11 +731,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         let result = rotate_key_file(
             request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -770,11 +760,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: test_parameters(),
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::MigrateToRequested,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         rotate_key_file(
             migrate_request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
@@ -799,11 +788,10 @@ mod tests {
             recovery_phrase: None,
             argon2_params: crate::auth::Argon2Params::DEFAULT,
             argon2_migration_intent: crate::auth::Argon2MigrationIntent::PreserveTrusted,
-            vault_db_path: vault.vault_db_path.clone(),
         };
         rotate_key_file(
             preserve_request,
-            &vault.session,
+            &vault.session.vault().unwrap(),
             &vault.cloud,
             &mut vault.header,
             &vault.vault_id,
