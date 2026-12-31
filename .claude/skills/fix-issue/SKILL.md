@@ -41,7 +41,7 @@ The goal is the best design for the problem: optimal, simple, and fitting the re
 
 With several issues, do them one at a time, the most important first. If one that you added yourself is bigger than it looked, leave it in the list and say so.
 
-**Don't build what a later step of the plan replaces.** Write what you learned in the text of that step instead. There are two exceptions, and then the smallest safe fix is enough:
+**Don't build a temporary fix that another known issue will make unnecessary.** If the planned solution clearly removes the problem, write what you learned in that issue instead. There are two exceptions, and then the smallest safe fix is enough:
 
 - this change causes the problem or makes it worse
 - it can lose files or let the wrong person in, and there can be a release before that step
