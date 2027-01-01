@@ -13,6 +13,7 @@ A user wants their encrypted vault backed up to more than one cloud provider sim
 
 - User has Arx Runa installed and has at least one vault configured with a primary destination
 - User has credentials for a second cloud provider (e.g., Backblaze B2 account, Google Drive Service Account)
+- For a new backup, choose a separate empty folder. A missing or unreadable header can hide another vault whose files the backup could delete ([issues 45 and 150](../known-issues.md)).
 
 ## Main Flow — Add a Backup
 
@@ -22,7 +23,7 @@ A user wants their encrypted vault backed up to more than one cloud provider sim
 4. User clicks "Add Destination" — Arx Runa registers the new destination
 5. User triggers sync
 6. Arx Runa encrypts and uploads all pending chunks to every active destination
-7. Both destinations now hold an identical set of encrypted blobs
+7. Check that the files open from the backup before relying on it. A successful sync can miss a failed upload or a truncated file (issue 151)
 8. If the backup can't be reached, Arx Runa shows the backup failure and tries again at the next sync. If the primary can't be reached, the sync stops there, and the next one continues with both
 
 ## Alternate Flows
@@ -43,9 +44,9 @@ A user wants their encrypted vault backed up to more than one cloud provider sim
 **Steps**:
 1. User adds the new provider as a destination
 2. User syncs — Arx Runa uploads all encrypted blobs to the new destination (UUID names and content unchanged; no re-encryption needed)
-3. User verifies the new destination is healthy (no backup failures shown)
+3. User checks the backup for failures. Keep the old storage until you have opened the files from the new copy. A damaged blob with the right name can pass the check (issue 151 in [Known Issues](../known-issues.md))
 4. User clicks "Set as Primary" on the new destination — Arx Runa checks that no files are missing from it, promotes it and demotes the old primary. If files are missing, or the destination can't be checked, it says so first. The user can sync and try again, or go on anyway if the old storage is gone
-5. User deletes the old destination once confident the migration is complete
+5. User removes the old destination from the list once confident the migration is complete
 6. No re-encryption required at any step — the same opaque blobs work across providers
 
 ### Backup Failure Recovery
@@ -66,13 +67,13 @@ A user wants their encrypted vault backed up to more than one cloud provider sim
 **Steps**:
 1. User clicks "Delete" on a non-primary destination
 2. Arx Runa asks for confirmation
-3. User confirms — Arx Runa removes the destination from the list; existing blobs on the remote are not deleted by Arx Runa
+3. User confirms. Arx Runa removes the destination from the list. The local or cloud folder keeps its encrypted files, header and list. A complete copy still opens with the credentials it had when last updated. Wait for any running sync to finish before removal, because it can still change that copy (issue 154)
 4. Primary destinations cannot be deleted; user must first promote another destination to primary
 
 ## Success Criteria
 
 - Sync pushes identical encrypted blobs to every active destination in a single operation
-- After a sync, every backup reflects the current vault state (deleted files are removed)
+- A complete backup reflects the current vault state, including deletions
 - Exactly one destination is marked "primary" at all times; it cannot be deleted without first promoting another
 - Backup failures are surfaced per-destination and cleared automatically on the next successful sync
 - No re-encryption is required when migrating between providers
@@ -81,7 +82,7 @@ A user wants their encrypted vault backed up to more than one cloud provider sim
 
 ### Threats Addressed
 
-- **Single provider failure**: Data survives the loss of any one provider when a backup is configured
+- **Single provider failure**. A complete copy on a second provider can be used if the first is lost
 - **Provider lock-in**: Migration between providers never requires decrypting and re-encrypting; blobs are provider-agnostic
 
 ### Assumptions

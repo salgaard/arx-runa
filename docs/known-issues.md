@@ -4,7 +4,7 @@ This is a list of everything known to be wrong or worth improving in Arx Runa. I
 
 Every point was checked against `master` with pull request #51 included. Line numbers are from that version, so search for the function name if they have moved. Issues 53-66 were added on 26 December 2026 from a review of the code structure, and checked against `master` with pull request #65.
 
-**How to use it:** each issue has a number, so `/fix-issue 3` starts on issue 3. Without a number, `/fix-issue` takes the first step of the [plan](#next-in-this-order).
+**How to use it.** Each issue has a number. Use the command in the first column of the [plan](#next-in-this-order). Without a number, `/fix-issue` takes the first step.
 
 **How sure is it?**
 
@@ -28,7 +28,7 @@ This list is also the plan, and there is no other one. So it must be right after
 
 **The order of the steps:** first what a later step needs, and what can still change a later step, such as a trial or a design review. So nothing is built twice. After that, the most important first.
 
-**A new issue** gets the next number, which is **150**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
+**A new issue** gets the next number, which is **157**. Then the number here goes up by one. It never goes down, so no number is used twice. Give the issue its place in the overview, and describe it below in number order. The repo is public, so a security hole isn't described here: write it down in `.claude/reviews/`, and add it to issue 15.
 
 **When an issue is fixed**, delete its text and its place in the overview in the same pull request. Leave the other numbers as they are. If something is left, change the text to describe that. When a step is done, do the same for the issues in its third column: the ones that aren't solved get a place of their own.
 
@@ -40,18 +40,27 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | Start with | What | Also solves or decides | Size |
 |------------|------|------------------------|------|
-| `/fix-issue 134` | The other commands borrow the open vault too | 144 | Medium |
-| `/fix-issue 141` | The backend signs in to a cloud, and saves renewed logins | 57, 63 | Medium |
-| `/fix-issue 135` | The window starts over after a lock | 70, 71, 125 | Small |
-| `/fix-issue 41` | Starting the app twice | | Small |
-| `/fix-issue 66` | Lock when the computer sleeps or the USB drive is removed | 59 | Medium |
-| `/fix-issue 111` | Some keys are for a moment in memory that isn't locked | | Small |
-| `/fix-issue 94` | A vault key of its own, in keyrings that are never overwritten | 4, 22, 38, 45, 49, 67, 72, 80, 105, 107, 112, 118, 123, 145 | Large |
-| `/design-review 121` | Sharing, and if Backblaze B2 stays | 19, 20, 64, 65, 98, 109, 114, 146, part of 15 | Review |
-| `/fix-issue 95` | Lists of files that are never overwritten, and one way to merge them. In three parts | 2, 5, 23, 52, 54, 84, 87, 130 | Large |
+| `/fix-issue 150` | Stop a backup from overwriting the wrong folder or a newer copy | 45, 72, 130, 131 | Large |
+| `/fix-issue 41` | Stop a second instance from deleting an upload in progress | | Small |
+| `/fix-issue 151` | Check the files before reporting success or switching primary storage | 78, 116 | Medium |
+| `/fix-issue 122` | Keep recovery working when a phrase is replaced | 124, 126, part of 15 | Medium |
+| `/fix-issue 136` | Save packed files to disk before giving up the originals | | Small |
+| `/fix-issue 134` | Make all commands use the open vault and protect changes during a pull or backup | 54, 84, 144, 154 | Medium |
+| `/fix-issue 141` | Let the backend stop a cloud sign-in and save renewed logins | 57, 63 | Medium |
+| `/fix-issue 135` | Clear the window and stop a file drop from continuing in another vault after lock | 70, 71, 125 | Medium |
+| `/fix-issue 66` | Lock on sleep or removal of the drive with the key file | 8, 59 | Medium |
+| `/fix-issue 111` | Keep temporary keys in locked memory | | Small |
+| `/fix-issue 94` | Give the vault its own keys and save each keyring under a new name | 4, 22, 38, 49, 50, 67, 80, 101, 105, 107, 112, 118, 123, 145 | Large |
+| `/design-review 121` | Decide how sharing works and whether to keep Backblaze B2 | 19, 20, 64, 65, 98, 109, 114, 146, part of 15 | Review |
+| `/fix-issue 95` | Merge changes across devices and save each file list under a new name, in three parts | 2, 5, 23, 52, 87 | Large |
+
+**Why this order.** First protect the last copy of a file and the last way into a vault. A second instance can delete an upload before there is a backup to check. A false success can cost the user a file when they retire the old storage. The power cut affects only vaults that pack small files.
+
+The backend must finish or cancel work in the right vault before the window can safely restart on lock. Try that restart before adding more ways to lock. Settle how keys are held before changing the keyring. Sharing uses those keys, and its rules for contacts and revoked shares affect how two devices merge changes.
 
 ### Before a release
 
+- **Before running release-mode window tests**, use a disposable profile until issue 152 is fixed. The default debug tests are isolated.
 - **Before version 1.0:** the steps above, the first two groups below and all of issue 15 are done. Then try the whole app by hand on two real devices, one of them a Mac or a Linux computer.
 - **Before an earlier release:** do the part of issue 15 that `.claude/reviews/issue-15-state.md` names for it.
 
@@ -59,17 +68,14 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 131 | The same storage can be in a vault twice, and a sync can then delete new files of another device | Read | Small |
-| 122 | A password change refuses a second recovery phrase | Tested | Small |
-| 101 | A vault with a damaged database can't be fetched again | Read | Small |
-| 136 | Small files that are packed together can be lost in a power cut | Read | Small |
+| 152 | Release-mode window tests can delete a developer's real vault | Tested | Small |
 | 15 | Some points that aren't described here | Read | Large |
 
 ### Everything else: breaks something that people rely on, or weakens the protection
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 78 | A new backup says "In sync" before anything was copied to it | Partly tested | Small |
+| 153 | One unsupported name stops the rest of a file drop | Read | Medium |
 | 74 | HDR photos lose their HDR effect | Read | Medium |
 | 24 | Videos, HEIC and TIFF files keep their metadata | Read | Medium |
 | 44 | OneDrive still depends on rclone's shared login | Read | Medium |
@@ -83,17 +89,12 @@ This list is also the plan, and there is no other one. So it must be right after
 
 | No. | Issue | How sure | Size |
 |-----|-------|----------|------|
-| 116 | The first folder of an older vault isn't backed up after another storage becomes the primary | Read | Small |
 | 115 | The code of the window isn't optimized, also in the releases | Partly tested | Small |
 | 147 | After a pause that a cloud asks for, everything stays slow for several times as long | Tested | Small |
 | 149 | The app doesn't always know how long a pause of a cloud lasts | Tested | Small |
 | 110 | A crash while a file is saved leaves a part of it in the folder | Read | Small |
 | 143 | The progress of dropped files disappears when a sync ends | Tested | Small |
-| 8 | Key files aren't detected on macOS | Read | Medium |
-| 50 | Key files aren't detected on a new device | Read | Small |
-| 124 | A new recovery phrase is never shown if you leave Settings too early | Read | Small |
 | 113 | A crash dump can have the keys and decrypted files | Read | Small |
-| 126 | Passwords and the recovery phrase aren't always wiped from memory | Read | Small |
 | 69 | Data after the picture in a photo is kept | Read | Small |
 | 75 | Some damaged JPEG files keep their metadata without a warning | Read | Small |
 | 16 | Decrypted files are sent to the window as text | Read | Medium |
@@ -113,7 +114,7 @@ This list is also the plan, and there is no other one. So it must be right after
 | 10 | Clean-up after a failed photo upload isn't waited for | Read | Small |
 | 13 | Wrong comments and outdated docs | Read | Small |
 
-Numbers 26-37, 86, 96, 97, 100 and 117 are [ideas for later](#ideas-for-later).
+Numbers 26-37, 86, 96, 97, 100, 117, 155 and 156 are [ideas for later](#ideas-for-later).
 
 ---
 
@@ -123,7 +124,7 @@ Each one is done with `/design-review` and its number. It changes nothing before
 
 ### 121. Sharing, and if Backblaze B2 stays
 
-**Why:** issues 19, 20, 64, 65, 98, 109 and 114 and a part of issue 15 are all about packages, contacts and the logins in them. Several change the format of a package, and that should happen only once. It comes after issue 94, because that changes the keys that shares use.
+**Why.** Issues 19, 20, 64, 65, 98, 109, 114, 146 and part of issue 15 concern packages, contacts and the logins in them. Several change the package format. Do this once, after issue 94 settles the keys that shares use and before issue 95 merges contacts and revoked shares (M8 and M9). Include any remaining work on importing and removing received shares from issue 4. If B2 stays, include a bucket with a folder prefix in the tests (issue 146).
 
 **It also decides if the app keeps Backblaze B2.** `.claude/reviews/issue-15-state.md` says what speaks for and against it, and has a design for the login in a package. The new way to sync works on B2 too: it passed the same trial as the other two, and was the fastest (see the result in [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)).
 
@@ -137,24 +138,17 @@ Each one is done with `/design-review` and its number. It changes nothing before
 
 ### 2. After a password change, other devices must fetch the vault again
 
-**Don't fix this on its own:** issues 94 and 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The app then asks for the new password, and the next sync brings the files of both devices together. So the two buttons below aren't needed.
+**Fix in two steps** under [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md). Issue 94 lets the device accept the new credentials and open the old local copy. Issue 95 merges the changes from both devices.
 
-**What happens:** you use the same vault on two devices and change the password or key file on device A, or recover the vault there. Device B still has the old keys. When B syncs, it is stopped, and the cloud isn't changed. But you can't enter the new password on B, or choose in the app which copy to keep. You have to save the files that you added there lately, delete the vault from B, and fetch it again. If you forget to save them, they are lost. If B has the newest vault instead, for example after a change with version 0.1.10 or older, you have to delete `vault-header.json` in the storage folder by hand. The same goes for A, if B synced new files with the old keys before the change reached the cloud: A is stopped too, and you have to choose.
+**What happens.** Change the password or key file on A, or recover the vault there. B still has the old keys. Its sync stops, leaving the cloud alone, and there is nowhere on B to enter the new password. If B synced new files before A's change reached the cloud, A can also be stopped. Either device can have the only copy of a file. Deleting the local vault to fetch it again loses any unsynced files. Preserve both copies until the files from each are accounted for.
 
 **Why:** `check_folder_before_writing` (`src-tauri/src/storage/cloud/folder_check.rs`) finds keys that the vault never had, or a copy with old keys that it hasn't seen, and stops. But nothing can take that copy over. "Recover Vault from Cloud" refuses a vault that is already on the computer.
 
-**Suggested fix:** a window with two buttons instead of the long messages (`KEYS_CHANGED_ELSEWHERE` and `OLD_KEYS_SYNCED_ELSEWHERE` in `src-tauri/src/ui/error.rs`). The app does the rest, and no files get lost with either button:
-
-- **"Keep the one on this computer":** the sync replaces the copy in the cloud, as it does now when `vault-header.json` has been deleted by hand.
-- **"Use the one in the cloud":** the app asks for the password or key file of that copy, because it can't open it without. It fetches the copy and puts it in place of the vault here. The files that only this computer has must come along: their keys are encrypted again with the new key. "Pull & Sync" does something similar for files that wait to be uploaded, but it loses other changes (issue 5). The new header and database must be put in place so that the vault opens wherever it stops, as `change_vault_keys` does.
-
-If the other device hasn't sent everything yet (`KEY_CHANGE_UNFINISHED_ELSEWHERE`), the copy in the cloud usually opens with the new password, but files that wait on that device are missing from it. The window should say so. A copy that version 0.1.10 or older left halfway can't be opened, so then it can't offer the second button.
-
-**How to test:** two devices with one shared test cloud, as in `scenarios_two_devices.rs`. After a change on A, use the copy in the cloud on B: B must open with the new password, a file that only B has must be there, and the next sync must work. With a wrong password, nothing may change on B. Then the same with "Keep the one on this computer": the cloud must have B's copy, and A must get the window.
+**How to test.** Use two devices with one shared test cloud, as in `scenarios_two_devices.rs`. Change the password on A while B has an unsynced file. A wrong password must change nothing on B. The right one must let B open its local file. After both devices sync, both must open the files from A and B. Repeat with an interrupted key change.
 
 ### 4. Shared files stop working after a new password, new key file or recovery
 
-**Don't fix this on its own:** issue 94 will solve the first two points ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)), because a password change then no longer encrypts the file keys again. Importing a package again and deleting a received share is left after that.
+**Fix the first two points with issue 94** ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). A password change then leaves the file keys alone. Move the remaining question about importing a package again and deleting a received share to review 121.
 
 **What happens:**
 
@@ -171,14 +165,7 @@ People who already have a share package from you aren't affected.
 
 **Tested:** for all three cases. Both things worked before. Afterwards, opening a received file gave `DecryptionFailed`, and adding a person gave `share file key unwrap failed`. Importing again gave `UNIQUE constraint failed: received_shares.share_id`.
 
-**Suggested fix:**
-
-- Re-encrypt both columns in the same transaction as the others.
-- Vaults that already have the problem hold keys that can't be recovered. Skip those with a warning, as the code does for `epoch_blobs`, so the password change doesn't fail.
-- Let a new import replace the old entry, and add a way to delete a received share.
-- When the key of your own share is lost, make a new share copy of the file.
-
-**How to test:** share and receive a file, run each of the three, then open the received file and add a person. Also run them on a vault that is already broken.
+**How to test.** Share and receive a file, run each of the three changes, then open the received file and add a person. Test removal and reimport separately once review 121 decides how they work.
 
 ### 5. "Pull & Sync" throws away local changes
 
@@ -193,11 +180,13 @@ People who already have a share package from you aren't affected.
 
 **Why:** `pull_and_reconcile` (`src-tauri/src/ui/sync_commands.rs`) swaps the database, and `complete_pulled_database` (`src-tauri/src/storage/cloud/pull.rs`) only adds files with blobs to the new one.
 
-**Suggested fix:** as a first step, say in the dialog what will be lost. The full fix is to let `complete_pulled_database` merge the other tables too. It works on the downloaded database before the swap, so a failure changes nothing. The list has the IDs of all deleted files and folders (`src-tauri/src/storage/list_history.rs`), so the pull can add empty files and folders, and delete here what was deleted there.
+**Fix in part 1 of issue 95.** Merge changes by field and keep deletion and revocation records. Keep local destinations and logins on this device. A separate merge inside the old database swap would be thrown away in that step.
 
 **How to test:** make one change of each kind on device B, sync from A, then use "Pull & Sync" on B and check that each change is still there.
 
 ### 8. Key files aren't detected on macOS
+
+**Fix with issue 66.** The USB lock in issue 59 needs the removal event on a Mac. Picking a key file when fetching a vault on a new computer is a separate problem (issue 50).
 
 **What happens:** on a Mac, the app doesn't notice when a USB drive is plugged in or removed. The key file has to be picked by hand.
 
@@ -253,9 +242,6 @@ None of these change how the app works.
 
 - `docs/research/file-sharing-cryptography.md` credits CMT-1 and CMT-4 to the wrong paper. The names are from Bellare and Hoang (2022), not Chan and Rogaway.
 - `docs/guides/glossary.md` and `docs/guides/security-model.md` (three places) describe a file called `local-vault-params.json`, which the cloud's header is compared with. The app has no such file. A vault that is on the computer is protected in another way: it is unlocked with the header saved there, never with the one in the cloud.
-- `docs/how-it-works/cloud-sync.md`, `docs/how-it-works/unlocking.md` and the glossary say or suggest that the vault header in the cloud holds the key file's fingerprint, but it is removed before the upload.
-- `docs/how-it-works/cloud-sync.md` says that the header only shows the Argon2id settings. It also shows what issue 22 describes.
-- The diagram in `docs/how-it-works/cloud-sync.md` says that a sync stops when the cloud has an older copy, but it doesn't, see issue 23.
 
 **Leftover code:** 27 `allow(dead_code)`, and `VaultHeaderTrustPolicy::ExistingDevice`, `AuthUserStore` and `delete_vault_from_cloud`, which only the tests use.
 
@@ -269,11 +255,11 @@ The lock file belongs to the open vault, `OpenVault` in `src-tauri/src/auth/sess
 
 **Suggested fix:**
 
-- The open vault holds a lock file in the vault's folder (`File::try_lock` in Rust's standard library). The system releases it when the app ends, also after a crash. Who can't get it says that the vault is open in another window.
+- Take an exclusive lock for the vault before opening its database or cleaning its folder. `OpenVault::new` already calls `prepare_folder`. Taking the lock afterwards is too late. Keep it until the last work on the vault finishes. If another window holds it, tell the user. The system releases the lock after a crash.
 - A second start shows the window that is already open, with Tauri's single-instance plugin. The plugin alone isn't enough: without D-Bus on Linux, the app starts a second time anyway.
-- Deleting or fetching a vault must let go of the lock file before the folder is moved.
+- Use a stable place for the lock, for example a file named after the vault ID outside the folder that moves. Fetch, recovery and deletion need the same protection throughout the move.
 
-**How to test:** open a vault, and try to open it from a second session: it must be refused. After the first one is dropped, it must work. Then start the app twice, and open the same vault in both.
+**How to test.** Pause an upload after it writes a part but before the database knows about it. A second session must be refused and the part must still be there. Try again during replacement of the vault folder. After a normal close and after a crash, another process must be able to open the vault.
 
 ### 44. OneDrive still depends on rclone's shared login
 
@@ -285,13 +271,13 @@ Google Drive uses a client ID that each user makes, so nobody else can cut off t
 
 ### 45. A vault header that can't be read is replaced
 
-**Don't fix this on its own:** issue 94 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). Nothing is replaced any more, and a device stops when it finds a newer format (rule L10).
+**Fix with issue 150.** A damaged header can already cost someone a file. A newer format is only one possible reason why a header can't be read.
 
-Before writing to a storage folder, the app checks which vault is in it (`read_folder_contents` in `src-tauri/src/storage/cloud/folder_check.rs`). If the header there can't be read, the app takes it for a damaged one and replaces it, because that repairs the vault. But it could also belong to another vault, made by a newer version of the app.
+**Tested with two vaults and a mock cloud.** Replace A's header with a single `{` and use the folder as B's backup. The first run replaced the list and header but deleted nothing. On the second run, B recognised its own header and deleted A's only blob. Both runs reported success. With a missing header the first run already deletes it (issue 150).
 
-On Backblaze B2, the old versions of the header and the list used to be a way back. Now they are removed right after the new ones are sent, as on S3 and in folders.
+**Why.** In `storage/cloud/backup.rs`, `DamagedHeader` blocks deletion for one run but allows replacement of the list and header. Invalid JSON proves nothing about who owns the files.
 
-There is no newer header format today, so this can't happen yet. **Fix it before the format changes:** stop if the header has an unknown `schema_version`, and only replace it if it isn't valid JSON. **Test:** a header with a higher version must still be there afterwards.
+**How to test.** Check that both runs leave A's header, list and files untouched. Repeat with an unknown `schema_version`. Keep that refusal when issue 94 changes the format ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), L10).
 
 ### 46. Three cloud steps haven't been tried on a real cloud
 
@@ -319,13 +305,13 @@ Try the first one after issue 141, because that changes it.
 
 ### 50. Key files aren't detected on a new device
 
+**Fix with issue 94.** Its new format keeps the fingerprint on the device next to the keyring. Make sure a fetch saves it too.
+
 **What happens:** you fetch a vault with a key file on a new device, using the password and key file. From then on, that device doesn't fill in the key file when the USB drive is plugged in. It has to be picked by hand at every unlock.
 
 **Why:** the app finds the key file by its fingerprint (`key_file_blake3`), which is removed from the header before it is sent to the cloud. `recover_vault` (`src-tauri/src/auth/ceremonies/recover_vault.rs`) saves the cloud's header on the new device without adding it again. Recovery with the phrase does add it.
 
-**Suggested fix:** calculate the fingerprint from the key file that was used, and save it in the local header when the recovery has worked.
-
-**How to test:** fetch a key file vault on a new device. The saved header must have the fingerprint, and the one in the cloud must not.
+**How to test.** Fetch a key file vault on a new device. The fingerprint must be saved locally and absent from the cloud. The next unlock should recognise the drive.
 
 ### 52. A fetched vault doesn't use the storage you chose
 
@@ -341,13 +327,13 @@ Try the first one after issue 141, because that changes it.
 
 **Until it's fixed:** if the storage is already under destinations, make that one the primary. Otherwise add it first. Never add one that is already there: see issue 131.
 
-**Suggested fix:** compare the chosen storage with the saved one. If they differ, ask which one to use from now on.
+**Fix in issue 95.** Keep the storage the user chose when fetching. Never merge another device's local destination or login over it.
 
 **How to test:** fetch a vault from a backup destination while the primary one is unreachable. Files must open, and the next sync must go to the storage that was chosen.
 
 ### 54. A change during "Pull & Sync" can disappear
 
-**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The database is then never replaced, only changed row by row. Issue 134 already makes it rarer: commands that work in `finish` wait until the database has been replaced.
+**Fix with issue 134.** The pull already replaces the database inside `finish`. Once all short writes use it too, a writer that arrives during replacement must wait and use the new database. Changes made before the pull are a different case (issue 5).
 
 **What happens:** you make a folder, or delete, rename or move something, just when "Pull & Sync" or "Pull latest" replaces the local database. It seems to work, but afterwards the change isn't there. That is a moment of normally less than a second. A file that you add then isn't lost any more. Only if its folder is gone after the pull, an error says that it wasn't added.
 
@@ -369,11 +355,11 @@ Try the first one after issue 141, because that changes it.
 
 **Fix it with issue 66** ([Decision-014](architecture-decisions/014-one-open-vault.md)). Both only have to call the one way to lock.
 
-**What happens:** `docs/how-it-works/unlocking.md` (the text and the diagram) says that a vault with a key file locks at once when the USB drive is removed. It doesn't. The vault stays open until you lock it or 15 minutes have passed.
+**What happens:** the vault stays open after you remove the drive. Lock it yourself. The automatic lock only runs after 15 minutes of inactivity.
 
 **Why:** the app sends a `device-event` when a drive is removed, but the only code that listens (`src/auth.rs:98`) is on the login page and ignores it.
 
-**Decided on 29 December 2026:** the vault locks, as the page says. It also stops a sync, and the next one goes on. So a user can't put the drive away while they work.
+**Decided on 29 December 2026:** removing the drive should lock the vault. It should also stop a sync, and the next one should go on. Update the text and diagram in `docs/how-it-works/unlocking.md` when this works.
 
 **Suggested fix:** when the vault is opened with a key file, remember the drive that it is on. If that one is removed, lock. If the key file isn't on a removable drive, nothing changes. It can't work on macOS before issue 8 is fixed, so say that on the page until then.
 
@@ -451,7 +437,7 @@ Smaller points about the structure:
 
 ### 66. Sleep doesn't lock the vault, and memory can end up on disk
 
-All that is needed is to call the one way to lock, `SessionManager::lock` ([Decision-014](architecture-decisions/014-one-open-vault.md)).
+Use `SessionManager::lock` ([Decision-014](architecture-decisions/014-one-open-vault.md)) after issue 135 makes the window safe to restart. Try the sleep events first. For the USB lock (issue 59), first make macOS report drive changes (issue 8). Track the drive used to unlock so removing an unrelated drive leaves the vault open.
 
 **What happens:** the vault stays open when the computer goes to sleep. If the computer hibernates, everything in memory is saved to disk, also the keys. Decrypted files can be saved to disk without that, because the system may move memory to the disk when it runs low. The app doesn't write any of this itself.
 
@@ -468,7 +454,7 @@ Explain in `docs/guides/security-model.md` what the app can't control. Encryptin
 
 **Try first:** a small program that only writes down these messages, on Windows, macOS and Linux. The user must put each computer to sleep and wake it, because nobody else can. Newer laptops with "Modern Standby" [may not say it at all](https://learn.microsoft.com/en-us/answers/questions/882272/event-that-gets-triggered-on-modern-standby). If a system doesn't say it in time, only the second way is built for that one, and the security model says so.
 
-**How to test:** send the "going to sleep" event in a test and check that the vault is locked. By hand: put the computer to sleep with an open vault and wake it.
+**How to test.** Simulate sleep and removal of the key drive during a sync. Check that the vault locks and the window clears. Unlock it and check that the next sync finishes the interrupted work. Removing an unrelated drive must leave the vault open. Try sleep, wake and unplugging a real drive on each supported system.
 
 ### 67. A key file that couldn't be written completely is left behind
 
@@ -490,7 +476,7 @@ If the drive is full or is removed while a new key file is written, the unfinish
 
 ### 72. A backup to a drive that isn't mounted lands on the computer's own disk
 
-**Don't fix this on its own:** issue 94 will solve it with rule F3 ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)).
+**Fix with issue 150.** Distinguish a new empty folder from one that has lost its contents before writing the first header (F3 in [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)).
 
 **What happens:** on Linux and macOS, a drive or network share is a folder. If it isn't connected, that folder can still be there, but empty and on the computer's own disk. If you can write to it, the next sync puts the backup there: the whole encrypted vault. The app shows the backup as up to date, although it is on the same disk as the vault. When the drive is mounted again, the copy is hidden and still takes up space.
 
@@ -500,7 +486,7 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 **Tested:** rclone creates a missing folder, and fails if the drive letter is missing. The case with a mounted folder was only read.
 
-**Suggested fix:** remember that a backup has been filled once. If a folder or drive that was filled has no header any more, show a failure ("The backup is empty. Is the drive connected?") and let the user choose to fill it again.
+**Suggested fix.** Remember that a backup has been filled once. If that folder is now empty, ask the user to check the drive before offering to fill it again. A folder that still has files but no header needs the ownership check in issue 150. Keep the record of a previous copy even after a failed sync.
 
 **How to test:** fill a backup, empty the folder and sync. Nothing may be written there before the user has said so. `test_backup_that_was_emptied_is_filled_but_a_missing_drive_is_not` expects the opposite today.
 
@@ -526,15 +512,13 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 ### 78. A new backup says "In sync" before anything was copied to it
 
-**What happens:** you add a backup on the Destinations page. It says "In sync" right away, although nothing has been copied to it. If you don't sync after that, you may think that you have a backup while the folder is empty.
+**What happens:** add a backup to an empty vault. It says "In sync" right away, although the folder has neither the header nor the list needed to fetch the vault. This was seen in the app.
 
-**Why:** `get_backup_health` (`src-tauri/src/ui/sync_commands.rs`) only returns backups with failed or waiting files. Files from before the backup was added are only found missing at the next sync. The page (`src/destinations.rs`) shows "In sync" for every backup that isn't in that list.
+**Why:** `get_backup_health` (`src-tauri/src/ui/sync_commands.rs`) only returns backups with failed or waiting files. The page (`src/destinations.rs`) shows "In sync" for every backup that isn't in that list, even when the request failed. With existing blobs, `add_destination` queues them immediately, so the page can show "pending". It ignores an error from filling the queue.
 
-**Partly tested:** seen in the app with an empty vault. That it's the same for a vault with files comes from reading the code.
+**Fix with issue 151.** Record the last confirmed success for each destination. Until then, show "Not synced yet". A failed health request means "Unknown". A missing device assignment, queued work or a failed attempt must take precedence over a past success. A folder that was filled before can be incomplete, so keep that fact separate from success (issue 72).
 
-**Suggested fix:** save when a backup last finished without failures. Until then, show "Not synced yet".
-
-**How to test:** sync a file, add a backup, and check that its health says that it has never been synced. After a sync it must say "In sync".
+**How to test:** add a backup to an empty vault and to one with a synced file. Neither may say "In sync" before the first successful backup. Also try a failed health request.
 
 ### 79. Errors on the Settings page can appear out of sight
 
@@ -550,27 +534,25 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 
 ### 80. A recovery says that it worked, also if the cloud refused the vault
 
-**Don't fix this on its own:** issue 94 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The cloud can't refuse a recovery any more.
+**Fix with issue 94.** Its keyrings change how devices reconcile their credentials ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). A successful local recovery still needs a separate result for the sync.
 
 **What happens:** you change the password on device A, and then recover the vault with the phrase on device B. The vault on B opens, and the app says "Vault recovered successfully". But the cloud keeps the copy from A, and nothing says so until you sync. Until then, you may think that the files you added on B are in the cloud.
 
 **Why:** `recover_vault_with_phrase` (`src-tauri/src/ui/auth_commands.rs`) only writes the error of the sync after the recovery to the log, because the next sync would normally repair it. But `KeysChangedElsewhere`, `KeyChangeUnfinishedElsewhere` and `OldKeysSyncedElsewhere` stay until the user has chosen a copy.
 
-**Suggested fix:** return the refusal together with the result, and show it in the window. It belongs with the two buttons from issue 2.
+**Suggested fix.** Tell the user when the vault has opened here but its new keys have yet to reach the cloud. Show what they can do next.
 
 **How to test:** change the password on one device, and recover the vault with the phrase on another one. The app must say that the cloud wasn't changed.
 
 ### 84. A full disk during "Pull & Sync" can damage the vault's database
 
-**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). The database is then never replaced.
+**Fix with issue 134.** Protect the old database while changing how a pull excludes other writes (issue 54). Issue 95 will remove the replacement altogether.
 
-**What happens:** "Pull & Sync" renames the downloaded database to the name of the vault's own one. If Windows refuses that, for example because a virus scanner has the file open, the app copies it over the old one instead. If the copy stops halfway, because the disk is full or the app is closed, the vault can't be opened any more on this computer. A complete copy is then in the vault's `staging` folder as `probe-reconcile.db`, but the app doesn't use it.
+**What happens.** In `src-tauri/src/storage/cloud/pull.rs`, `replace_database` retries a rename while Windows reports the file in use. If that still fails with an in-use error, it stops safely. For other errors it tries `tokio::fs::copy` over the live database. If that copy starts but stops halfway, for example on a full disk, the vault can no longer open.
 
-**Why:** `replace_database` (`src-tauri/src/storage/cloud/pull.rs`) calls `tokio::fs::copy` with the path of the vault's database.
+**Suggested fix.** Remove the copy over the live file. If the rename fails, reopen the old database and report the failure.
 
-**Suggested fix:** never write into the old file. Try the rename again for this error too, as for a file that is in use. If a copy is really needed, make it next to the old file under another name and rename that.
-
-**How to test:** make the rename fail, and let the copy stop halfway. The vault must still open.
+**How to test.** Force a rename error outside the in-use case while the old file is writable. Verify the old vault still opens with its unsynced changes. Keep the tests for a busy database too.
 
 ### 87. Encrypted leftovers can stay in the cloud
 
@@ -606,7 +588,8 @@ Most drives aren't affected. Their folder disappears or can't be written to, and
 - A window that asks for the new password when it was changed on another device, and for both if two were changed at the same moment.
 - Whether a keyring is there may only be judged by a listing or a lookup, never by an upload that worked. Those always look without rclone's memory (C5 in [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)).
 - When a device waits before it syncs, the window says why: the password was changed on another device and must be typed here (K1), or the keyring isn't in the cloud, and another device may have changed it (K8).
-- Fetching a vault first tries the copy that is still on the computer (`find_fitting_header` in `src-tauri/src/auth/ceremonies/fetched_vault.rs`). It then has to try all keys in the keyring instead of the saved headers. If the local database is locked with one of them, a copy from before a password change opens, and is no longer put aside.
+- When fetching, try the local copy with the available keys (`find_fitting_header` in `src-tauri/src/auth/ceremonies/fetched_vault.rs`). Preserve local changes from before a password change. Handle a damaged database here too (issue 101). A wrong password, a busy file or an I/O error is no proof of damage. Save the key file fingerprint locally after a successful fetch (issue 50).
+- Keep the backup checks from issue 150. Use the same question about an emptied folder for the primary (issue 118). F2 allows an immediate replacement keyring only where one device writes. Until issue 95 establishes that, protect changes from other devices too.
 - A password change sends the keyring to the vault's storage and all backups of this device, and starts a sync there. The window names the backups that still open with the old password, also those that another device updates.
 - Fix issues 67, 107 and 112 with it. They are small and in the same code.
 - An empty or incomplete keyring counts as damaged (K7), and not as an error of the cloud: OneDrive shows every file as empty while it is uploaded, and an interrupted upload can leave it like that. rclone then says "corrupted on transfer".
@@ -630,12 +613,14 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 
 ### 95. Lists of files that are never overwritten, and one way to merge them
 
-**What happens today:** all devices share one list, and each sync replaces it. So "Pull & Sync" has to exchange the whole database, and loses what it doesn't know about (issues 5, 23, 52, 54, 71, 84 and 87).
+**What happens today.** All devices share one list and each sync replaces it. "Pull & Sync" can discard local changes made before the pull (issue 5). Even after issue 134 protects writes during replacement, we still need to merge changes, recognise older copies and keep storage choices local.
 
 **What to build:** the parts "Lists and blobs" and "Merging" of [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md), with rules L1 to L12 and M1 to M9, and F1 to F3 for the lists in backups. Issue 94 must be done first. Build it in this order, with `/fix-issue 95` for each part. Each part works on its own:
 
-1. **Versions and merging in the database:** a version for each field, marks for deleted files and revoked shares, and one function that merges rows into any table. "Pull & Sync" uses it instead of exchanging the database.
+1. **Versions and merging in the database.** Use a version for each field and marks for deleted files and revoked shares. Merge rows according to M1 to M9 and the decisions from review 121. "Pull & Sync" uses this instead of exchanging the database. Keep this device's destinations, renewed logins and queues out of the merge (L11). Fetch uses the storage the user chose (issue 52).
 2. **Lists with new names:** the sync reads all, merges, writes one and removes the others, with the part that issue 94 built for keyrings. Don't build it a second time. A list then never has files that still wait for upload (L2), so a fetch no longer needs `add_waiting_blobs` (`fetched_vault.rs`) and `take_over_newer_files` (`recover_with_phrase.rs`). "Pull & Sync", the checks for conflicts and the history from Decision-012 go away.
+
+   Leave device-specific storage, paths, logins and queues out of the new format from its first use (L11). Include the backup descriptions needed by part 3 so a new device can tell what must be set up again.
 
    What the trial showed for this part (see "Result of the trial" in the decision):
 
@@ -643,9 +628,9 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
    - Keep the list small: file keys without a second encryption, and folders as numbers. A list of 100,000 files then has 26 MB.
    - Merge the folders before the files. SQLite otherwise looks through all files for each folder, because `parent_id` has no index.
    - An empty or incomplete list counts as damaged (L4), and one that is gone before the download is left out. Both are normal, and not an error.
-3. **Backups** (L11 and F1 to F3): their logins and folders stay on the device. The list gets the name of each backup, which device updates it, and which vault key it got last. For that, each device needs a name that the user recognises. A new device then says which backups must be added again. If such a backup already has a list, merge it before anything is deleted there (issue 130).
+3. **Backups** (L11 and F1 to F3). Give each backup one device that updates it. Show its name, its device and which vault key it last received. If a backup is added again, merge its existing list before cleanup. Until the merge is safe, keep the refusal from issue 150. Use the checks from issue 151 to publish only the files confirmed in that backup, even when the primary has every file.
 
-**Rule L12 is there already in part:** the copies are only removed when the sync is done, and all blobs were seen in the storage. What is left is the waiting time of K8, after which it is sent again. The same goes for lists: whether one is there may only be judged by a listing or a lookup, because a running rclone can remember a folder that is in the trash (C5 in [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)). Today each sync downloads its own list again after the upload, because it replaces one that often has the same size. That can be 100 MB for 100,000 files. Once a list has a name of its own, looking at its size is enough (`confirm` in `src-tauri/src/storage/cloud/confirmed_upload.rs`).
+**Rule L12 is there already in part.** Local copies are removed only when sync finishes and all blobs have been seen. Add the wait from K8 before sending a missing blob again. Check visibility with a fresh listing or lookup (C5 in [Decision-015](architecture-decisions/015-rclone-runs-in-the-background.md)). Before removing an older list, download and open its replacement, even if this device wrote it (L4). Size alone cannot detect a damaged list of the same length. Only reuse the result for a list already opened successfully.
 
 **How to test:** a scenario test for each of the rules L1 to L12 and M1 to M9, with the same steps as the situation in the simulation. L9 only saves work, so there it is enough that no blob is uploaded twice. For L11, look for logins and folders in a list, and fetch a vault with two backups on a new device: both must be named. For L12, let a blob never show up in the mock cloud: its copy must stay on the device, and it must be sent again. For M5, pack two files together and delete one on each device. After the first deletion the other file must still open, and after both devices have synced, the key must be gone. For F1, sync a file to the vault's storage and let its upload to the backup fail: the list in the backup must not have the file. Then turn the random part of the simulation into a test of the real code with a mock cloud, with the same bad luck and the same checks after every step, and remove the Python version. The mock cloud must also do what the trial found: a new file is empty at first, and a listed file is gone before the download. Update the invariants 10 and 20 and `.claude/rules`.
 
@@ -653,15 +638,17 @@ Also: a file that was shared before the change opens afterwards, and the phrase 
 
 ### 101. A vault with a damaged database can't be fetched again
 
+**Fix with issue 94.** Its fetch must decide which keys fit the local database. Use the same check here, before deciding that a readable header means the vault already works.
+
 **What happens:** if a vault's database is damaged but its `vault-header.json` isn't, the app still shows the vault, but it can't be opened. The same goes for a header that can be read but has a wrong salt. "Recover vault from cloud" stops with "This vault is already on this computer", although the copy in the cloud is fine. It is rare, because something must have damaged the file, for example a full disk (issue 84).
 
 **Why:** `refuse_vault_on_this_computer` (`src-tauri/src/auth/ceremonies/fetched_vault.rs`) only looks if there is a database and a header that can be read. It doesn't try to open the vault.
 
-**Until it's fixed:** remove `vault-header.json` from the vault's folder, and fetch the vault. The damaged copy is then kept in the folder `replaced-vaults`.
+**Until it's fixed**, preserve the whole local vault, including its header and pending files. Verify recovery from the cloud on another computer before changing anything in the damaged copy.
 
 **Suggested fix:** the rest of the fetch already handles a damaged database. So let `find_fitting_header` also try the header that is there, and only refuse the vault if that one fits. Someone who types the new password from another device then needs a message of its own, because the old header is fine and the vault may not be put aside.
 
-**How to test:** damage the database of a vault that has its header, and fetch the vault. It must open, and the damaged copy must be in `replaced-vaults`.
+**How to test.** Fetch a vault with a readable header and damaged local database. It must open, and the damaged copy must be in `replaced-vaults`. A busy database, a failed read or a wrong password must leave the local vault in place.
 
 ### 102. Unlocking says "Invalid credentials" while another program uses the vault
 
@@ -739,7 +726,7 @@ None of these is known to have exposed anyone's files. Some are limits of the de
 
 ### 15. Some points that aren't described here
 
-The repo is public, so a few security points are only described on the maintainer's computer until they are fixed. They are in the files from December 2026 in `.claude/reviews/`, which git ignores.
+The repo is public, so a few security points are only described on the maintainer's computer until they are fixed. They are in `.claude/reviews/`, which git ignores.
 
 **It is fixed in parts.** `.claude/reviews/issue-15-state.md` says which parts are done, and which one comes next. Read it first, do one part, and update it. The commits have the line `Part of known issue 15.`
 
@@ -787,7 +774,7 @@ The setting `p=4` is part of the calculation, but the `argon2` 0.5.3 package run
 
 A sync only stops when the list in the cloud has a sync that this device doesn't know (`read_manifest_contents` in `src-tauri/src/storage/cloud/folder_check.rs`). If the cloud has an older copy than last time, for example after a restore at the provider, it is overwritten without a message.
 
-**Fix:** save the counter of the last list that this device saw there, and tell the user if the cloud has a lower one. Forget the counter when another storage is chosen (`forget_seen_manifest` in `folder_check.rs`), because that can be an older backup. **Test:** put an old manifest back in a test cloud and sync.
+**How to test.** Put an old list back in a test cloud and sync. Newer changes must survive, and deleted files and revoked shares must stay deleted or revoked.
 
 ### 24. Videos, HEIC and TIFF files keep their metadata
 
@@ -891,17 +878,17 @@ The last piece of a large file that was added, up to 2 MB, can be in it too, als
 
 **Suggested fix:** use `trunk build --release`, but keep the quick build for the e2e tests and `run-app`, which use the same setting. `index.html` asks for `wasm-opt`, which Trunk only downloads for an optimized build. Add it to `scripts/download-tools.js`, so it is checked like the other tools. Without that the CI stops, because Trunk is offline there.
 
-**How to test:** the `.wasm` file in `dist` is about 10 MB or smaller, and the e2e tests pass with `E2E_RELEASE=1`.
+**How to test.** The `.wasm` file in `dist` is about 10 MB or smaller, and the e2e tests pass with `E2E_RELEASE=1`. Until issue 152 is fixed, use a disposable profile for that run.
 
 ### 116. The first folder of an older vault isn't backed up after another storage becomes the primary
+
+**Check with issues 151 and 78.** A backup with no device responsible for it cannot have a current success. Cover it in the status check without adding a migration for old vaults.
 
 **What happens:** in version 0.1.10 and older, you make a vault in a folder, add another storage and make that one the primary. The first folder then becomes a backup, but nothing is ever copied to it again. The Destinations page still says "In sync" for it.
 
 **Why:** a backup to a folder only runs on the device that has the folder (`sync_backup` in `src-tauri/src/ui/sync_commands.rs`). Those versions didn't save which device that is for the first folder of a vault, so no device feels responsible. Vaults that are made now do save it.
 
 **Until it's fixed:** delete the folder on the Destinations page, and add it again.
-
-**Suggested fix:** show such a backup as "Not used on any device", with a button that connects it to this device. The app can't guess it, because another device may have made the vault.
 
 **How to test:** save a folder as a backup without a device. The page must not say "In sync".
 
@@ -923,7 +910,7 @@ The last piece of a large file that was added, up to 2 MB, can be in it too, als
 
 **Why, the fix and the test** are in `.claude/reviews/recovery-phrase-20261229.md`, because it belongs together with a part of issue 15.
 
-It doesn't wait for issue 94, because it is small, and somebody can lose their only way in.
+**Do this before issue 94.** Someone can lose their only way in. Handle an interrupted setup in the same step (issue 124). The separate problem of a second device putting an older header back still needs issue 94 (issue 123).
 
 ### 123. A sync from another device removes a new recovery phrase from the cloud
 
@@ -945,9 +932,9 @@ It doesn't wait for issue 94, because it is small, and somebody can lose their o
 
 **It also happens if the vault locks or the app stops** before the words are shown (read). After issue 135, the window starts over then.
 
-**Suggested fix:** show the words first, and let the vault take them only after a click on "I have written them down". Then no phrase can be valid that nobody has seen, wherever it stops. For the other results, keep the user on the page while the keys change, for example with the window that shows the progress of an upload (`ProgressModal`). Issue 94 adds more messages after a password change, so they need a place that stays too.
+**Decide with issue 122.** Keeping the user on the page protects against navigation. A lock or crash can still interrupt setup. Activating a phrase only after the user confirms writing it down would change the current rule in `.claude/rules/auth-ceremonies.md` that both copies must be saved before the words are returned. Agree on the order first. Preserve a working way in at every interruption, show the words once and never save them. Keep automatic lock working.
 
-**How to test:** an e2e test that delays the answer of `setup_recovery`, as `vault_settings.spec.js` does for `change_password`. The words must be shown.
+**How to test.** Delay the answer of `setup_recovery` as `vault_settings.spec.js` does for `change_password`. Try navigating away, locking and restarting during setup and replacement. Check which phrase works after each interruption and what Settings reports. Also check the result of a password or key file change.
 
 ### 125. A new vault that has locked itself is shown as open
 
@@ -963,6 +950,8 @@ It doesn't wait for issue 94, because it is small, and somebody can lose their o
 
 ### 126. Passwords and the recovery phrase aren't always wiped from memory
 
+**Fix with issue 122.** Check the copies in the forms and the answer from the backend when changing how a phrase reaches the user. Test cancellation and validation errors too.
+
 **What happens:** the app wipes passwords and the recovery phrase from memory after use, but it forgets some copies. They stay there until something else uses that memory, so they could end up in the system's swap file.
 
 **Why:**
@@ -976,27 +965,29 @@ It doesn't wait for issue 94, because it is small, and somebody can lose their o
 
 **What happens:** after each run, there are new empty folders in `arx-runa-test` on Google Drive and OneDrive. On 29 December 2026 there were 101 and 86. The six that were opened had no files in them.
 
-**Why:** `cleanup_transport` (`src-tauri/src/tests/scenarios_real_cloud.rs`) only deletes files.
+**Why:** `cleanup_transport` (`src-tauri/src/tests/scenarios_real_cloud.rs`) only deletes visible files. It ignores listing and deletion errors. A test that stops before that call can leave files too. Two Google Drive tests already remove their own folders. The Google Drive trash test leaves its test blob in the trash.
 
-**Suggested fix:** at the end of each test, delete its own folder `ci-…` for good, with `rclone purge`. The old folders can be deleted by hand.
+**Suggested fix:** keep the exact folder or prefix each test created and clean up even on failure. Report cleanup errors. Only remove that test's files, versions and folders. Never empty the account's trash. The B2 sharing test uses a separate `shared/<uuid>/` prefix and creates a login that also needs removing.
 
-**How to test:** run the tests on the real clouds, and look into `arx-runa-test` afterwards.
+**How to test:** check the test prefixes before and after a passing run and a deliberate failure. An unrelated file beside them must stay. For the separate risk in release-mode window tests see issue 152.
 
 ### 130. A device with an older list of files can clean up too much in a backup
 
-**Don't fix this on its own:** issue 95 will solve it ([Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)). Then only one device updates each backup (L11). A backup that is added again on another device can already have a list, so that one must be merged first.
+**Fix with issue 150.** Stop before overwriting a backup whose changes the device hasn't seen. Issue 95 will make it possible to merge those changes and give each backup one device that updates it (L11 in [Decision-013](architecture-decisions/013-no-file-in-the-cloud-is-overwritten.md)).
 
-**What happens:** a backup in the cloud can be updated by all devices. Each one replaces the list there with its own, and deletes the contents of all files that aren't on it. Normally that is right, because a sync with the vault's storage comes first, and it stops if the list there is newer. But that storage can be gone. If you then fetch the vault from an older copy and sync, the newer files are deleted from the backup. On Google Drive, OneDrive and Backblaze B2 their contents are in the trash for 30 days, but on S3 they are gone at once. A device that still has the newer list can then no longer open those files.
+**What happens.** Two devices can write to the same backup. Normally the primary warns the older device that its list is behind. If the devices use different primary copies, the older device can sync successfully with its own primary and replace the newer backup. It then deletes files it has never seen. A local backup can be the last copy.
 
 **Why:** `check_backup_before_writing` (`src-tauri/src/storage/cloud/folder_check.rs`) only compares the keys. It doesn't look if the list in the backup is newer, as `check_folder_before_writing` does for the vault's storage.
 
 **Until it's fixed:** if the storage of your vault is lost, fetch the vault from the backup that was synced last, or go on with the device that was synced last.
 
-**How to test:** sync a file from the first device to a backup. Then sync the backup from a second device that doesn't know the file, with an empty storage. The file must still be in the backup.
+**How to test.** Give two devices the same vault and backup, with separate working primary copies. Add a file on A and back it up. Sync B. The backup must keep both A's list and its file. Also test a normal retry after an interrupted backup.
 
 ### 131. The same storage can be in a vault twice, and a sync can then delete new files of another device
 
-**What happens:** nothing stops you from adding a storage that the vault already has. If one of the two is the primary, each sync also treats that folder as a backup, and deletes what isn't on this device's list. If another device is uploading files at that moment, its list isn't there yet, so the new files are deleted. That device has already removed its own copies, so the files are on the list but can't be opened. On S3 and in folders they are gone for good.
+**Fix with issue 150.** Both checks belong before a backup can write to a folder.
+
+**What happens.** Nothing stops you from adding the primary storage as a backup. The backup treats every blob missing from its own list as a leftover. Another device can have uploaded a new file and checked that it arrived while the backup is still running. If the backup deletes it after that check, the other device can finish its sync and remove its local copy. The file can then be on the list with no contents left.
 
 It is easy to get there: you lose the storage, fetch the vault from a backup, and add that backup's storage again to make it the primary (issue 52).
 
@@ -1004,9 +995,9 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **Until it's fixed:** look at the Destinations page. If a storage is there twice, delete the one that isn't the primary. That only removes it from the list, not the files.
 
-**Suggested fix:** let `sync_backup` skip a folder that is also the primary one. The logins can differ, so don't compare those. The list in the folder shows it: each upload is encrypted differently, so if a backup has exactly the list that this device just sent to the primary (`last_seen_manifest`), it is the same folder. Then tell the user to delete the second one. Also refuse to add a folder on this computer, or a bucket, that is already there.
+**Suggested fix.** Refuse a duplicate when it is added and check existing destinations before writing. Compare the actual folder, including the account, bucket and prefix where applicable. Different paths or logins can lead to the same folder. Two different folders can also hold identical copies of the list. Only delete files known to have been removed from this backup's previous contents. A blob missing from the current list can be an upload in progress.
 
-**How to test:** add the storage of a vault as a backup too. Put a blob there that isn't on the list yet, and sync. The blob must stay.
+**How to test.** Try adding the primary twice, also through another path to the same folder. With an existing duplicate, pause a second device after it confirms a new blob, run the backup and finish the other sync. The file must still open after both finish. Also check a genuine deletion.
 
 ### 134. The other commands borrow the open vault too
 
@@ -1016,9 +1007,10 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **Steps:**
 
-1. Give all commands in `src-tauri/src/ui` that need an open vault a `VaultHandle`, a file at a time. Commands that change the database use `finish`, the others `run`. Only one `finish` runs at a time, so nothing can be written to a database that a pull is replacing (issue 54), and a first folder and a first file can't each make a top folder (`get_or_create_root`).
+1. Give all commands in `src-tauri/src/ui` that need an open vault a `VaultHandle`, a file at a time. Commands that change the database obtain it inside `finish`, the others use `run`. Only one `finish` runs at a time, so nothing can be written to a database that a pull is replacing (issue 54), and a first folder and a first file can't each make a top folder (`get_or_create_root`). Leave the old database intact if replacement fails (issue 84).
 2. Remove `get_metadata_store`, `active_vault_id`, `unlock_methods` and `reset_timer` from `SessionManager`, and `require_active_session` from `commands_common.rs`. Tests get the database from the handle.
 3. Send the receipts for shared files in the background (issue 144). In the same command: a lock just after a shared file was saved, while its encrypted parts are removed, gives an error although the file is there.
+4. Take the same sync lock as promotion before checking and removing a destination (issue 154). A backup runs in `run`, so `finish` alone doesn't do this. Test removal while another backup is running.
 
 `replace_store` and `replace_keys` in `open_vault.rs` stay until issues 94 and 95 are done.
 
@@ -1045,7 +1037,9 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **Why:** `pack_into_blob` (`src-tauri/src/storage/vault_ops/epoch_flush.rs`) writes the packed blob with `tokio::fs::write`, which doesn't wait until it is really on the drive. The database does wait, and removes its own copy of the files in the same step. Large files don't have this problem: `write_owner_only` waits for each part.
 
-**Suggested fix:** write the blob with `write_owner_only` in `src-tauri/src/storage/staging.rs`, as `encrypt_file` does. **How to test:** a test can't cut the power, so check by reading that nothing else writes blobs without waiting.
+**Suggested fix.** Use `write_owner_only` in `src-tauri/src/storage/staging.rs`, as `encrypt_file` does. Wait for the file and its directory entry to be durable before committing the database change.
+
+**How to test.** Make the final flush fail after the bytes have been written. Reopen the vault and check that the originals still open and can be packed again. Also check the order of writes and flushes on each platform.
 
 ### 137. A dropped folder with a named pipe stops the upload without an error
 
@@ -1062,7 +1056,7 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 - **The sign-in:** one object in the app with its own rclone. It asks rclone's questions with `config/create` and `config/update`, waits for the browser, and keeps the login until it is used. The page gets an ID and what to show. `ChosenStorage` gets that ID in the place of a login. Today the page asks every two seconds, holds the whole login, and gives up after five minutes, while the backend does after three.
 - **Stopping** is dropping it: on a lock, a new sign-in, "Cancel" and the end of the app.
 - **The link** for when the browser doesn't open is a button that calls `open_url` (issue 63).
-- **Renewed logins:** after the first command of a connection, and when work with it ends, the open vault compares the login and saves a new one (C9). A lock may lose the last one: Microsoft still accepts the one before it for 90 days.
+- **Renewed logins.** After the first command and when work with a connection ends, save its renewed login only if the stored login still matches the one the connection started with (C9). Compare and save in one transaction so a new sign-in always wins.
 - **An expired login:** `invalid_grant` becomes an error of its own. The window says that the login has expired, and offers "Sign in again" there and on the Destinations page, for Google Drive and OneDrive. `replace_google_drive_login` becomes one command for both, and still refuses an account without this vault. For a pasted login, the user pastes a new one.
 - Leave a place for the user's own client ID for OneDrive (issue 44).
 - **What goes then:** the temporary folder for a sign-in with its clean-up at the start of the app (`src-tauri/src/lib.rs`), `src-tauri/src/storage/cloud/rclone_subprocess.rs`, and the part of the invariant 7 about them. Only the sign-in still uses these.
@@ -1147,6 +1141,71 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 
 **How to test:** with `ImitatedOneDrive` (`src-tauri/src/tests/imitated_onedrive.rs`), ask for a pause, look at the storage after it, and check that nothing says any more that the app waits.
 
+### 150. A backup can delete another vault's files if its header is missing
+
+**Tested with two vaults and a mock cloud.** Sync a file from vault A. Remove just `vault-header.json` from its storage. Use that folder as a backup of an empty vault B. The backup reported success, replaced A's list and deleted A's only blob. In a local folder that deletion is permanent. A missing header alone can be repaired from A. After the backup, A can have the file on its list with no contents anywhere.
+
+**Why it comes first.** This can destroy the last copy in a single sync. A readable header from another vault is already refused. But `read_folder_contents` in `src-tauri/src/storage/cloud/folder_check.rs` returns `Empty` as soon as the header is missing. In `storage/cloud/backup.rs`, `sync_to_destination` writes B's header before it even lists the blobs. It then removes every recognised blob outside B's list. Issue 45 reaches the same result in two runs.
+
+**Until it's fixed**, give each vault its own empty backup folder. Keep a folder with a missing header for recovery, even when the app can't find a vault there.
+
+**Suggested fix.** Use one check before writing to a backup or making it primary. Start with missing and damaged headers.
+
+1. Inspect the folder before the first write. If the header is missing or damaged and vault data remains, stop unless earlier evidence proves this is the right vault. Allow a safe retry of this vault's own interrupted backup. A new header written by this run proves nothing. A failed listing leaves the contents unknown.
+2. Fill a new empty folder. If a previously filled backup is empty, stop and check the drive (issue 72).
+3. Reject duplicate destinations (issue 131). Even with matching keys, stop before replacing an unfamiliar or newer list (issue 130). Recheck before cleanup and only remove blobs known to have been deleted. Another device can upload between checks.
+
+Keep these checks through the format changes in issues 94 and 95. Merging a newer list belongs to issue 95.
+
+**How to test.** Repeat the two-vault case in `scenarios_destinations.rs`. Check that A's list and blob are unchanged, that B wrote no header and that A can repair the folder. Also try a missing header with only blobs left, a failed listing and a genuinely empty new folder. Run the tests from issues 45, 72, 130 and 131 for both backup and promotion where applicable.
+
+### 151. A backup can pass its checks with missing or damaged files
+
+**Tested twice with a mock cloud.** Both cases used a synced file with one blob.
+
+- Let the storage accept uploads to `vault/` but show none of them. Let it keep the header and list. The backup counted one upload, zero failures and nothing waiting. The next sync can repair this if the primary still works. The existing test loses the header and list too, which the app does notice.
+- Replace a backed-up blob with one byte under the same name. The next backup copied nothing and reported no failures. The check for “Set as Primary” counted **zero missing files**. If the user then gives up the old storage, the file can be lost.
+
+**What was already known.** [Invariant 23](architecture/design-invariants.md#23-an-upload-only-counts-when-the-storage-shows-it) leaves missing uploads to the next backup. Issue 78 covers the badge before the first backup. Issue 95 will keep unconfirmed files off each backup's list (F1 and L2). Neither a retry nor promotion currently detects a truncated file.
+
+**Why.** In `src-tauri/src/storage/cloud/backup.rs`, `sync_to_destination` clears the queue as soon as an upload returns success. Both the next backup and `count_files_missing_from_backup` check names alone. A partial file keeps its name. The window also ignores the count of failures in a successful response from `sync_backup` (`src/state/sync_context.rs`).
+
+**Until it's fixed**, keep the original storage until you have opened the files from the new copy. A green badge alone can't verify a migration.
+
+**Suggested fix.** Check new uploads, existing blobs and promotion the same way. Reuse the lookups in `confirmed_upload.rs` and compare encrypted sizes. Its `is_shown` accepts a name alone when the size is unknown. In that case read and verify the contents or report the file as unverified. Retry missing or short blobs, check the source checksum when copying, and leave failures visible in the queue and the window (issue 78). A full checksum check before retiring the old storage also catches damage of the same size, at the cost of reading every file. Update invariant 23 and reuse the per-backup results in issue 95.
+
+**How to test.** In `scenarios_destinations.rs` use `lose_uploads_to(Some("vault/"))` and the one-byte case above. Both must show a failure or repair the file, and promotion must warn while it is missing or damaged. Try a storage without sizes too. Restore from the repaired backup with the primary disconnected.
+
+### 152. Release-mode window tests can delete a developer's real vault
+
+**Tested with a simulated filesystem.** With `E2E_RELEASE=1`, the tests use the real vault directory. Before and after a run, `cleanupTestVaults` in `src-tauri/tests/e2e/helpers/vault.js` deletes entire folders based only on the name in the header. It selected a pre-existing vault named `files-test-vault` for deletion. This can lose unsynced files even if the tests never start. `run-app.js` calls the same helper.
+
+**Until it's fixed**, use the default debug tests. Run release tests only in a disposable profile.
+
+**Suggested fix.** Run each release test suite in its own OS profile or isolated app data directory and refuse to start if isolation can't be verified. Remove the scan by display name. Only clean up a directory created for the run. Keep the release app's normal data directory rules. Update the cleanup instructions in `.claude/skills/add-e2e-test/SKILL.md` too. This is separate from the cloud test folders in issue 129.
+
+**How to test.** Use a fake profile with all four reserved names and an unrelated vault. Run setup and cleanup, also after a failed test. Every pre-existing folder must remain untouched. Never try this against personal data.
+
+### 153. One unsupported name stops the rest of a file drop
+
+**What happens.** Drop a folder containing `Invoice (1).pdf` or `R&D`. The app reports an unsupported character without naming the item. Earlier entries can already be in the vault, later entries are skipped and the view only refreshes on success. Retrying the whole folder can create duplicates. The file picker uses the same upload check.
+
+**Why.** `validate_vault_path` in `src-tauri/src/ui/validation.rs` allows letters, numbers, spaces, dots, underscores, hyphens and path separators. Even a combining accent can fail. The first error ends `upload_directory` and `upload_dropped_paths` in `src/vault.rs`. Changing just the request's destination name won't rename a file. `upload_file` in `src-tauri/src/ui/file_commands.rs` saves the source name.
+
+**Suggested fix.** After issue 135 stops a drop at lock, validate the parent ID and each name separately. Allow ordinary punctuation and combining marks while keeping the path protections in invariant 5. If a name must change, let the user approve a unique replacement. For a recoverable name error, report the skipped item, continue with siblings and refresh after partial success. Never continue in a different vault (issue 70). A drop that hangs on a named pipe is issue 137.
+
+**How to test.** Drop a nested folder with parentheses, an ampersand, a decomposed accent and two names that would become identical after replacement. Check the names and contents after reopening, the count of skipped items and the result of retrying. Keep the traversal and control character tests.
+
+### 154. A running backup can still change a destination after its removal
+
+**What is intended.** “Delete” removes a backup from the list. The encrypted files, header and list stay in the local or cloud folder ([use case 5](use-cases/use-case-5-multi-destination-backup.md#delete-a-destination)). A complete copy can still be fetched with the credentials it had then. Later password changes won't reach a disconnected copy. The confirmation in `src/destinations.rs` doesn't say any of this. Issue 103 is about deleting the vault on this computer.
+
+**What can go wrong.** `back_up` in `src-tauri/src/ui/sync_commands.rs` takes the whole destination list before it starts copying. `delete_destination` in `ui/destination_commands.rs` doesn't take the sync lock. Remove the second backup while the first one runs and the second can still get new files and lose deleted ones after it disappears from the page.
+
+**Fix with issue 134.** Use the same sync lock as promotion, check the primary and remove the backup in one transaction. Call the action “Remove destination” and say what stays in the folder. Keep erasing stored data a separate decision.
+
+**How to test.** Pause the first of two backups. Try to remove the second. Once removal reports success, no more writes or deletions may reach it. Fetch the retained copy and open a file from it.
+
 ## Ideas for later
 
 | No. | Idea | Note |
@@ -1168,6 +1227,8 @@ It is easy to get there: you lose the storage, fetch the vault from a backup, an
 | 96 | Encrypt everything again | For when somebody else knows the password and may have copied the old lists. New keys for all files, and every file is uploaded again. Builds on idea 29 and issue 94. |
 | 97 | Send only the changes in a sync | Makes syncs of very large vaults faster. The simulation of it found no mistakes, but each device must remember what it has sent. Lists already say whether they are complete (rule L10 in Decision-013), so it can be added later. |
 | 100 | Recently deleted | Decided on 27 December 2026: not this. Deleted means deleted (rules M4 and M5 in Decision-013). |
+| 155 | Rename a vault or a primary or backup destination | Let users edit the vault's local display name and each destination's label. Keep the vault ID and storage paths unchanged. Moving a folder affects other devices and needs a separate operation with a check of the new location (idea 32). |
+| 156 | Create and edit text files in the vault | Keep drafts in memory and clear them on lock. Save encrypted changes atomically, keeping the previous file if saving fails. Decide how to handle unsaved changes at automatic lock and conflicting edits on two devices (issue 95). Include a check for plaintext in temporary files and logs. |
 
 **Limits that are chosen, not bugs:**
 
