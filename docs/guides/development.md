@@ -342,13 +342,15 @@ $env:E2E_SKIP_BUILD=1; npm test       # PowerShell
 npm test -- --spec specs/storage_choice.spec.js
 ```
 
-Tests stay away from your own vaults:
+### Where test vaults go
 
 - In `cargo test`, each backend test gets its own folder in the system's temporary folder (`arx_runa_unit_test_…`), and removes it when it is done. So the tests can run at the same time, also in several test runs. If you stop a run halfway, its folders stay behind, and you can delete them.
-- The e2e tests and `run-app.js` set `ARX_RUNA_DATA_DIR` to `target/e2e-data`, and delete that folder before and after each run. You can set the variable yourself to try something in a debug build without touching your vaults.
-- Release builds ignore the variable. With `E2E_RELEASE=1`, the tests therefore use the app's real folder, and only remove the vaults with the tests' own names.
+- By default the e2e tests and `run-app.js` set `ARX_RUNA_DATA_DIR` to `target/e2e-data` and delete that folder before and after each run. Keep anything you want to save outside it.
+- The [real cloud tests](#cloud-integration-tests-envtest) can leave folders and files in test accounts. Cleanup errors can go unnoticed (issue 129 in [Known Issues](../known-issues.md)).
 
-> **Important:** Only `cargo tauri build` puts the frontend inside the app. After `cargo test`, a plain `cargo build` or the VS Code debug build (F5), the window stays blank, so don't use `E2E_SKIP_BUILD=1` with those.
+> **Risk of data loss.** Only use `E2E_RELEASE=1` in a disposable OS profile. Release builds ignore `ARX_RUNA_DATA_DIR`. The tests and `run-app.js` scan the real vault folder and delete any vault named `e2e-test-vault`, `loading-state-test-vault`, `key-file-test-vault` or `files-test-vault`, even before a run starts (issue 152).
+
+> **Important.** Only `cargo tauri build` puts the frontend inside the app. After `cargo test`, a plain `cargo build` or the VS Code debug build (F5), leave `E2E_SKIP_BUILD` unset. The debug profile uses a running Trunk server which the e2e tests don't start.
 
 The tests take ~30–60 seconds once the app is built; the app window will open and close automatically.
 
@@ -457,9 +459,16 @@ Run `cargo geiger` after adding any dependency to verify no new unsafe surfaces 
 
 ## Debugging
 
-Set breakpoints in `src-tauri/src/**`, then press `F5` or open **Run and Debug** and select
-**`[Debug] Backend core (Windows)`**. This builds the binary via `build:tauri-debug`, then
-launches it under `cppvsdbg` with `RUST_LOG=debug` and `RUST_BACKTRACE=1`.
+On Windows, install the VS Code C/C++ extension (`ms-vscode.cpptools`). Use a disposable vault and test files. The debugger can show sensitive values. The launch profile uses your normal app folder unless you add an `ARX_RUNA_DATA_DIR` entry to its `environment` array, for example `{ "name": "ARX_RUNA_DATA_DIR", "value": "${workspaceFolder}/target/debug-data" }`. Choose a separate storage folder for the test vault too.
+
+1. In `src-tauri/src/ui/file_commands.rs`, set a breakpoint with **F9** on `validate_vault_path(vault_path)?;` inside `upload_file`. If Rust breakpoints are unavailable, enable **Debug: Allow Breakpoints Everywhere** in VS Code settings.
+2. In **Run and Debug**, select **[Debug] Backend core (Windows)** and press **F5**. The task starts Trunk on port 1420, builds `target/debug/arx-runa.exe` and launches it under `cppvsdbg`. If the window is blank, check the `ui:dev` terminal for a failed build or a busy port.
+3. Open the test vault and drop a file called `Invoice (1).pdf`. When the debugger pauses, press **F11** to step into `validate_vault_path`. Look for `path` in **Variables**. Use **Watch** to follow it across steps. Select the `upload_file` frame in **Call Stack** to see the caller's variables.
+4. Return to the validation frame. Press **F10** to step over each check until you reach `vault_path_regex()`. Watch how the parentheses cause the check to fail. **Shift+F11** steps out, **F5** continues and **Shift+F5** stops debugging.
+
+The [stepping keys](https://code.visualstudio.com/docs/debugtest/debugging) are the same as in Visual Studio with C#. Rust can show extra frames or take you into runtime code at `.await`. To see what happens after an async call, put a breakpoint on the next executable line and press **F5**. Use a valid filename for that run so validation succeeds.
+
+This profile steps through native Rust in `src-tauri/src/`. The frontend in `src/` runs as WebAssembly in the webview. None of the three profiles attaches a frontend debugger.
 
 Other profiles in `.vscode/launch.json`:
 

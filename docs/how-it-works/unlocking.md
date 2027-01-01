@@ -10,9 +10,9 @@ The two factors are not stacked — they are combined into a single input before
 
 ## Finding your key file automatically
 
-You never need to navigate to the key file or remember where you put it. When you plug in your USB drive, Arx Runa detects the mount event and scans the drive for any file that is exactly 32 bytes. For each candidate, it computes a [BLAKE3](../guides/glossary.md) hash and compares it against a fingerprint stored in your vault header. When the fingerprints match, the key file field in the login screen fills automatically. You only need to enter your password and confirm.
+On the login screen, Arx Runa can scan a newly connected drive for files that are exactly 32 bytes. For each candidate, it computes a [BLAKE3](../guides/glossary.md) hash and compares it against the fingerprint in the vault header on this computer. When the fingerprints match, the key file field fills automatically. On macOS or after fetching a vault without a local fingerprint, choose the file yourself (issues 8 and 50 in [Known Issues](../known-issues.md)).
 
-The fingerprint in the vault header is public information — it is a verifier, not a secret. Knowing the hash does not help an attacker reconstruct the 32-byte file it was derived from. The file content is what matters; the fingerprint only identifies which file to use.
+Arx Runa leaves the fingerprint out of the header it uploads. The fingerprint identifies which file to use. Unlocking still requires the contents of that file.
 
 ## Argon2id: the slow step
 
@@ -24,7 +24,9 @@ This is why unlocking takes a moment — typically about a second. That pause is
 
 After Argon2id finishes, [HKDF](../guides/glossary.md) expands the output into your session keys (as described in [The Vault](the-vault.md)). Those keys are immediately locked into physical RAM — the operating system is instructed not to write them to its swap file on the disk. The glossary has [what this doesn't cover](../guides/glossary.md#mlock). If memory locking fails for any reason, Arx Runa refuses to open the session rather than silently operating with weaker protection.
 
-Your session stays open while you're active. After 15 minutes of inactivity, Arx Runa zeroes every session key and closes your vault. As long as files are being added, saved or synced, or a video plays, the vault stays open, and the 15 minutes start when that ends. If nothing moves any more, for example because a network drive is gone, it locks anyway. You can also lock manually at any time. That stops everything that still runs: a file that is being added has to be added again, and the next sync goes on where this one stopped. Closing the app does the same. For Tier 2 vaults, removing the USB drive triggers an immediate lock — the physical key must be present to keep the vault open.
+**Lock the vault before removing the USB drive.** Arx Runa reads the key file at unlock. Removing the drive leaves the session open (issue 59 in [Known Issues](../known-issues.md)).
+
+After 15 minutes of inactivity, Arx Runa zeroes every session key and closes your vault. Adding, saving or syncing files and playing a video can keep the session active. You can lock manually at any time. That stops work in progress. Add an interrupted file again. The next sync continues where the last one stopped. Closing the app also locks the vault.
 
 ```mermaid
 sequenceDiagram
@@ -48,9 +50,9 @@ sequenceDiagram
     App->>Mem: mlock(session keys)
     App-->>You: Vault open
 
-    note over App,Mem: 15 min inactivity or USB removal
+    note over App,Mem: Manual lock or 15 minutes of inactivity
     App->>Mem: zeroize(session keys)
-    App-->>You: Vault locked — re-enter password to continue
+    App-->>You: Vault locked — password and key file needed again
 ```
 
 ## What an attacker faces offline

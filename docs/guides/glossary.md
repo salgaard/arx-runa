@@ -27,14 +27,15 @@ The cloud provider sees blob count, uniform blob sizes, and access timing - neve
 
 ## Vault Header
 
-A plaintext JSON file stored at the cloud root (`vault-header.json`). It contains only public parameters needed to bootstrap key derivation on a new device:
+A plaintext JSON file called `vault-header.json`. The copy in storage lets a new device start unlocking the vault. It includes the following fields.
 
 - `vault_id` - UUID v4 identifying the vault
 - `tier` - authentication tier selected at vault creation: `1` (password only) or `2` (password + USB key file)
 - `argon2_salt` - 32-byte Argon2id salt (CSPRNG-generated at vault creation)
 - `argon2_params` - Argon2id cost parameters (memory, iterations, parallelism)
-- `key_file_blake3` - BLAKE3 fingerprint of the USB key file (Tier 2 only; `null` for Tier 1; preimage-resistant, does not reveal key material)
-- `recovery_slot` - optional `wrapped_master_key` for recovery-phrase access
+- `recovery_slots` - an empty list until recovery is set up. Each entry holds an encrypted master key and the settings for using a recovery phrase
+
+The local header can also have the vault name and a USB key file fingerprint (`key_file_blake3`). Arx Runa removes both fields before upload.
 
 The vault header is intentionally unencrypted: it must be downloadable before any keys exist, so a new device can derive the correct keys without prior authentication.
 
@@ -100,7 +101,7 @@ XChaCha20-Poly1305 is also used to wrap `master_key` in the `recovery_slot`.
 A cryptographic hash function used in Arx Runa for two purposes:
 
 1. **Blob integrity** — a BLAKE3 checksum is computed over each encrypted blob after encryption and stored in the manifest. On download the checksum is verified before decryption begins, catching bit rot or storage corruption immediately.
-2. **USB key file fingerprint** — the vault header stores the BLAKE3 hash of the 32-byte key file. The hash identifies which file to use; it is preimage-resistant and reveals nothing about the key file bytes.
+2. **USB key file fingerprint** — the local vault header can store the BLAKE3 hash of the 32-byte key file to identify which file to use.
 
 ---
 
@@ -179,7 +180,7 @@ A temporary local directory used during sync. Encrypted blobs are written to sta
 
 ## USB Key File
 
-A 32-byte file of cryptographically random entropy stored on a physical USB drive. Used as the hardware second factor in Tier 2 authentication. The key file is identified by its BLAKE3 fingerprint stored in the vault header - the filename is irrelevant.
+A file containing 32 random bytes, often kept on a USB drive. Tier 2 authentication requires this file as well as a password. Arx Runa can recognise it by its BLAKE3 fingerprint in the local vault header, regardless of its name.
 
 Losing the USB key file without a backup means permanent loss of access to Tier 2 vaults. See [Use Case 3](../use-cases/use-case-3-hardware-mfa-and-key-loss.md).
 

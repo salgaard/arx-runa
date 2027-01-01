@@ -28,7 +28,7 @@ An observer with full read access to your cloud storage can see:
 | Each blob's size | Nothing — all blobs are padded to exactly the same size before encryption |
 | Blob names | Nothing — each is a random UUID with no connection to file identity |
 | Upload and download timing | When you are active; upload order is randomised, so which blobs belong to the same file cannot be inferred from timing alone |
-| `vault-header.json` contents | Only public parameters needed to re-derive keys: the Argon2id salt, memory settings, and a BLAKE3 fingerprint of your USB key file — no key material, no decryptable content |
+| `vault-header.json` contents | The vault ID, format version, Argon2id settings and salt, whether a key file is required and whether recovery is enabled |
 | `manifest/manifest-backup.blob` | That a manifest backup exists; the content is AEAD-encrypted and unreadable without your master key |
 | `manifest/manifest-backup-<id>.blob` | That a change of the password or key file is being uploaded, or was interrupted; the content is encrypted in the same way, and the id is made from the public salt |
 | File names, folder structure, file content | Nothing — all of this lives inside encrypted ciphertext |
@@ -51,13 +51,17 @@ Your cloud logins are stored in your vault's encrypted database, with the same p
 
 ## Multiple destinations
 
-You can configure one primary destination and any number of backup destinations. Every sync first goes to the primary, and then copies what is new to the backups. It also compares each backup with the vault and copies files that are missing, for example after an interrupted sync. If something can't be copied, the backup shows a failure until it works. Files that you delete are also deleted from the backups, so a backup doesn't help against deleting a file by mistake. Because the blobs are already encrypted before they leave your device, copying them to a second cloud provider requires no re-encryption — the same XChaCha20-Poly1305 ciphertext lands verbatim on the backup. Losing your primary provider does not mean losing your data.
+You can configure one primary destination and any number of backups. Each sync goes to the primary first, then copies the encrypted files to the backups. Files you delete from the vault are also deleted from its backups at the next sync.
 
-Each vault needs its own folder, because two vaults in the same folder would overwrite each other. Arx Runa checks this before it creates, syncs or backs up a vault, and before it changes the password, key file or recovery phrase. If the folder already holds another vault, it stops and changes nothing.
+**Give every destination its own folder.** Use an empty folder for a new backup. Keep a folder with a missing or damaged header for recovery. A backup from another vault can replace its list and delete its files, even if the first run reports success (issues 45, 131 and 150 in [Known Issues](../known-issues.md)).
+
+**Keep the old storage until you've checked the new copy.** A backup compares file names and retries missing files on the next sync. It can miss a failed upload or accept a damaged file with the right name, even when you make the backup primary (issue 151). Check that you can open your files from the new storage.
+
+On the Destinations page, “Delete” removes the backup from the list. The encrypted copy stays in its folder. Wait for any running sync to finish first. A disconnected copy keeps the password and key file it used when last updated.
 
 ## The vault header in the cloud
 
-One file in the cloud is intentionally readable before you authenticate: `vault-header.json`. It contains the Argon2id salt and parameters your device needs to re-derive your keys on a new machine, and the BLAKE3 fingerprint that identifies your USB key file. It contains no key material and no decryptable content. Anyone who downloads it learns only that Arx Runa is being used and which Argon2id parameters were chosen — the same information that would be visible on the login screen of any app.
+Your device reads `vault-header.json` before you authenticate. It uses the Argon2id salt and settings to derive your keys. If you enabled recovery, the header also contains an encrypted copy of the master key for that recovery method. Arx Runa leaves your vault name and USB key file fingerprint out of the uploaded header.
 
 Storing the header in the cloud is what makes new-device recovery possible without any server on Arx Runa's side. See [Recovery: If You Lose Your Key](recovery.md) for the full flow.
 
@@ -79,7 +83,7 @@ The device with the new password or key file is careful too. It may replace a co
 - **Keep the new password or key file:** save the files you have added on the other device lately, delete `vault-header.json` in the storage folder, and sync this computer again. Then fetch the vault again on the other device.
 - **Keep the old one:** save the files you have added on this computer lately, delete the vault from it, and fetch it again.
 
-A backup is often an older copy, so there Arx Runa only looks at the salt. A backup with a salt that the vault never had isn't changed. If you are sure that it is an old copy, delete `vault-header.json` in its folder and sync again. The files in it don't have to be copied again.
+A backup can be older than the primary. Arx Runa stops if the backup header belongs to another vault or uses a salt this vault never had. Keep that folder intact while you check which copy has the latest files. If you need a new backup in the meantime, choose a separate empty folder.
 
 Every device needs a version of Arx Runa with this check: 0.1.10 and older versions overwrite the cloud.
 
@@ -214,8 +218,8 @@ sequenceDiagram
     RT->>Cloud: read vault-header.json
     Cloud-->>RT: vault-header.json
     RT-->>Sync: temp file
-    Sync->>Sync: parse VaultHeader #45;#62; salt, params, key_file_blake3
-    Sync-->>User: prompt: password + USB key file
+    Sync->>Sync: parse VaultHeader #45;#62; salt, parameters, tier
+    Sync-->>User: Ask for password and key file if required
     User->>Sync: password + key_file_path
     Sync->>Sync: Argon2id(password || key_file, salt) #45;#62; master_key
     Sync->>Sync: HKDF #45;#62; key_encryption_key, sqlcipher_key, manifest_key
